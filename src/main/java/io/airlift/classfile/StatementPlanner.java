@@ -17,10 +17,12 @@ import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.constant.MethodTypeDesc;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -578,7 +580,21 @@ final class StatementPlanner
             LinkedHashSet<Variable> writes = new LinkedHashSet<>();
             blocks.forEach(block -> collectWrittenVariables(block, writes));
             writes.removeAll(declarations);
-            if (writes.size() < 2 || writes.stream().anyMatch(variable -> !hasInitializer(method.body(), variable))) {
+            // An outer local declared here without an initializer is scratch when every block writes it
+            // before reading it and the return value does not read it.
+            LinkedHashSet<Variable> scratch = writes.stream()
+                    .filter(variable -> hasUninitializedDeclaration(method.body(), variable))
+                    .collect(Collectors.toCollection(LinkedHashSet::new));
+            if (scratch.stream().anyMatch(variable -> ExpressionPlanner.locals(returnValue.orElseThrow()).stream().anyMatch(local -> same(local, variable)) ||
+                    blocks.stream().anyMatch(block -> readsBeforeWrite(block, variable)))) {
+                return Optional.empty();
+            }
+            writes.removeAll(scratch);
+            // a write to any other local must be of one declared with an initializer in this body
+            if (writes.stream().anyMatch(variable -> !hasInitializer(method.body(), variable))) {
+                return Optional.empty();
+            }
+            if (writes.size() < 2) {
                 return Optional.empty();
             }
 
@@ -586,6 +602,7 @@ final class StatementPlanner
             blocks.forEach(block -> locals.addAll(ExpressionPlanner.locals(block)));
             locals.addAll(ExpressionPlanner.locals(returnValue.orElseThrow()));
             locals.removeAll(declarations);
+            locals.removeAll(scratch);
             Optional<Variable> receiver = hiddenReceiver(method, locals);
             if (hasUnsupportedOwnerLocal(locals, receiver)) {
                 return Optional.empty();
@@ -653,14 +670,15 @@ final class StatementPlanner
 
                 LinkedHashSet<Variable> regionWrites = new LinkedHashSet<>();
                 region.forEach(block -> collectWrittenVariables(block, regionWrites));
+                LinkedHashSet<Variable> regionScratch = new LinkedHashSet<>(regionWrites);
+                regionScratch.retainAll(scratch);
                 regionWrites.retainAll(writes);
                 LinkedHashMap<String, Integer> localNames = new LinkedHashMap<>();
+                for (Variable variable : regionScratch) {
+                    replacements.put(variable, helper.body().declare(variable.type(), stateName(localNames, variable)));
+                }
                 for (Variable variable : regionWrites) {
-                    String base = sanitize(variable.name()) + "State";
-                    int occurrence = localNames.merge(base, 1, Integer::sum);
-                    Variable helperVariable = helper.body().declare(
-                            occurrence == 1 ? base : base + occurrence,
-                            replacements.get(variable));
+                    Variable helperVariable = helper.body().declare(stateName(localNames, variable), replacements.get(variable));
                     replacements.put(variable, helperVariable);
                 }
                 for (CodeBlock block : region) {
@@ -895,18 +913,29 @@ final class StatementPlanner
             LinkedHashSet<Variable> declarations = new LinkedHashSet<>();
             region.forEach(block -> collectDeclarations(block, declarations));
 
-            LinkedHashSet<LocalValue> locals = new LinkedHashSet<>();
-            region.forEach(block -> locals.addAll(ExpressionPlanner.locals(block)));
-            locals.removeAll(declarations);
-            Optional<Variable> receiver = hiddenReceiver(method, locals);
-            if (hasUnsupportedOwnerLocal(locals, receiver)) {
-                return Optional.empty();
-            }
-
             LinkedHashSet<Variable> writes = new LinkedHashSet<>();
             region.forEach(block -> collectWrittenVariables(block, writes));
             writes.removeAll(declarations);
+            // An outer local declared without an initializer is helper-local scratch when every block
+            // writes it before reading it and later code does not observe its value.
+            LinkedHashSet<Variable> scratch = writes.stream()
+                    .filter(variable -> hasUninitializedDeclaration(method.body(), variable))
+                    .collect(Collectors.toCollection(LinkedHashSet::new));
+            if (scratch.stream().anyMatch(variable -> region.stream().anyMatch(block -> readsBeforeWrite(block, variable)) ||
+                    isLiveAtStart(liveAfter, liveAfterBody, variable))) {
+                return Optional.empty();
+            }
+            writes.removeAll(scratch);
             if (writes.stream().anyMatch(variable -> !hasInitializer(method.body(), variable))) {
+                return Optional.empty();
+            }
+
+            LinkedHashSet<LocalValue> locals = new LinkedHashSet<>();
+            region.forEach(block -> locals.addAll(ExpressionPlanner.locals(block)));
+            locals.removeAll(declarations);
+            locals.removeAll(scratch);
+            Optional<Variable> receiver = hiddenReceiver(method, locals);
+            if (hasUnsupportedOwnerLocal(locals, receiver)) {
                 return Optional.empty();
             }
             LinkedHashSet<Variable> liveWrites = writes.stream()
@@ -953,11 +982,15 @@ final class StatementPlanner
                 Variable helperOutput = helper.body().declare("result", replacements.get(variable));
                 replacements.put(variable, helperOutput);
             });
+            LinkedHashMap<String, Integer> localNames = new LinkedHashMap<>();
+            for (Variable variable : scratch) {
+                replacements.put(variable, helper.body().declare(variable.type(), stateName(localNames, variable)));
+            }
             for (Variable variable : writes) {
                 if (output.filter(value -> same(value, variable)).isPresent()) {
                     continue;
                 }
-                Variable helperLocal = helper.body().declare(sanitize(variable.name()) + "State", replacements.get(variable));
+                Variable helperLocal = helper.body().declare(stateName(localNames, variable), replacements.get(variable));
                 replacements.put(variable, helperLocal);
             }
             for (CodeBlock block : region) {
@@ -1431,6 +1464,15 @@ final class StatementPlanner
                 .anyMatch(declaration -> same(declaration, variable));
     }
 
+    private static boolean hasUninitializedDeclaration(CodeBlock body, Variable variable)
+    {
+        return body.statements().stream()
+                .filter(Statements.Declaration.class::isInstance)
+                .map(Statements.Declaration.class::cast)
+                .map(Statements.Declaration::variable)
+                .anyMatch(declaration -> same(declaration, variable));
+    }
+
     private static void collectWrittenVariables(Statement statement, Set<Variable> writes)
     {
         switch (statement) {
@@ -1455,6 +1497,58 @@ final class StatementPlanner
                  Statements.Jump _,
                  Statements.LabelBinding _ -> {}
         }
+    }
+
+    // True when a goto, or a break or continue of a loop outside the statement, can leave it.
+    private static boolean jumpsOut(Statement statement)
+    {
+        Set<Object> loops = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<Object> targets = Collections.newSetFromMap(new IdentityHashMap<>());
+        return collectJumps(statement, loops, targets) || !loops.containsAll(targets);
+    }
+
+    // Records loops and loop-jump targets; returns true on a goto.
+    private static boolean collectJumps(Statement statement, Set<Object> loops, Set<Object> targets)
+    {
+        return switch (statement) {
+            case CodeBlock block -> block.statements().stream().anyMatch(item -> collectJumps(item, loops, targets));
+            case IfStatement value -> collectJumps(value.ifTrue(), loops, targets) || collectJumps(value.ifFalse(), loops, targets);
+            case ForLoop value -> {
+                loops.add(value.target());
+                yield collectJumps(value.initializer(), loops, targets) || collectJumps(value.update(), loops, targets) || collectJumps(value.body(), loops, targets);
+            }
+            case WhileLoop value -> {
+                loops.add(value.target());
+                yield collectJumps(value.body(), loops, targets);
+            }
+            case DoWhileLoop value -> {
+                loops.add(value.target());
+                yield collectJumps(value.body(), loops, targets);
+            }
+            case SwitchStatement value -> value.cases().stream().anyMatch(item -> collectJumps(item.body(), loops, targets)) ||
+                    collectJumps(value.defaultCase(), loops, targets);
+            case TryCatch value -> collectJumps(value.tryBlock(), loops, targets) ||
+                    value.catches().stream().anyMatch(item -> collectJumps(item.body(), loops, targets)) ||
+                    value.finallyBlock().map(item -> collectJumps(item, loops, targets)).orElse(false);
+            case LoopJump jump -> {
+                targets.add(jump.target());
+                yield false;
+            }
+            case Statements.Jump _ -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean readsBeforeWrite(CodeBlock block, Variable variable)
+    {
+        return isLiveAtStart(List.of(block), List.of(), variable);
+    }
+
+    private static String stateName(Map<String, Integer> names, Variable variable)
+    {
+        String base = sanitize(variable.name()) + "State";
+        int occurrence = names.merge(base, 1, Integer::sum);
+        return occurrence == 1 ? base : base + occurrence;
     }
 
     private static boolean isLiveAtStart(
@@ -1494,10 +1588,11 @@ final class StatementPlanner
                 yield body != FirstAccess.NONE ? body : firstAccess(value.condition(), variable);
             }
             case Statements.ConstructorInvocation value -> firstAccessExpressions(value.arguments(), variable);
+            // A jump out of the statement continues at code the walk cannot see, so it counts as a read.
             case ForLoop _,
                  SwitchStatement _,
                  TryCatch _,
-                 WhileLoop _ -> ExpressionPlanner.locals(statement).stream().anyMatch(local -> same(local, variable)) ? FirstAccess.READ : FirstAccess.NONE;
+                 WhileLoop _ -> ExpressionPlanner.locals(statement).stream().anyMatch(local -> same(local, variable)) || jumpsOut(statement) ? FirstAccess.READ : FirstAccess.NONE;
             case LoopJump _,
                  Statements.Jump _ -> FirstAccess.READ;
             case Statements.Comment _,

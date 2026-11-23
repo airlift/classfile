@@ -19,7 +19,9 @@ import java.lang.classfile.ClassFile;
 import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandles;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.IntUnaryOperator;
 
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
@@ -40,6 +42,9 @@ class TestScopedBlockOutputSplitting
             .targetMethodCodeLimit(100)
             .hardMethodCodeLimit(1_000)
             .build();
+
+    private static final int BLOCKS = 100;
+    private static final int BLOCK_SUM = BLOCKS * (BLOCKS - 1) / 2;
 
     @Test
     void testScopedBlocksWithOneOutputSplit()
@@ -88,6 +93,62 @@ class TestScopedBlockOutputSplitting
 
         assertThat(operator.applyAsInt(0)).isEqualTo(100);
         assertThat(operator.applyAsInt(-1)).isEqualTo(-1);
+    }
+
+    @Test
+    void testUninitializedScratchLocalDoesNotBlockSplit()
+            throws ReflectiveOperationException
+    {
+        assertScratchSplit(false);
+    }
+
+    @Test
+    void testUninitializedScratchLocalDoesNotBlockTrailingContinuation()
+            throws ReflectiveOperationException
+    {
+        assertScratchSplit(true);
+    }
+
+    private static void assertScratchSplit(boolean twoOutputs)
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(TestScopedBlockOutputSplitting.class)
+                .access(PUBLIC, FINAL)
+                .addInterface(IntUnaryOperator.class);
+        definition.defaultConstructor().access(PUBLIC);
+
+        Parameter input = arg("input", int.class);
+        MethodDefinition apply = definition.method("applyAsInt", int.class, input).access(PUBLIC);
+        Variable first = apply.body().declare("first", input);
+        Variable second = apply.body().declare("second", input);
+        // assigned in every block before it is read, so it can become a helper-local value
+        Variable scratch = apply.body().declare(int.class, "scratch");
+        for (int index = 0; index < 100; index++) {
+            CodeBlock.Builder field = blockBuilder();
+            field.append(scratch.set(input.add(constantInt(index))));
+            field.append(first.set(first.add(scratch)));
+            if (twoOutputs) {
+                field.append(second.set(second.add(scratch).add(scratch)));
+            }
+            apply.body().append(field.build());
+        }
+        apply.body().ret(twoOutputs ? first.multiply(constantInt(31)).add(second) : first);
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget())
+                .policy(SPLITTING_POLICY)
+                .compileUnit(definition.build());
+        assertThat(unit.report().classes().stream()
+                .flatMap(classInfo -> classInfo.methods().stream())
+                .filter(method -> method.name().contains(twoOutputs ? "$continuation$" : "$blocks$")))
+                .isNotEmpty();
+        IntUnaryOperator operator = definer.defineUnit(unit)
+                .primaryClass(IntUnaryOperator.class)
+                .getConstructor()
+                .newInstance();
+
+        // first = 3 + sum(3 + index) = 5253 and second = 3 + 2 * sum(3 + index) = 10503
+        assertThat(operator.applyAsInt(3)).isEqualTo(twoOutputs ? 173_346 : 5_253);
     }
 
     @Test
@@ -143,7 +204,8 @@ class TestScopedBlockOutputSplitting
     }
 
     @Test
-    void testScopedBlocksWithUninitializedOutputAreNotExtracted()
+    void testUninitializedOutputSplitsOnlyBlocksThatLaterBlocksOverwrite()
+            throws ReflectiveOperationException
     {
         ClassDefinition definition = ClassDefinition.define(TestScopedBlockOutputSplitting.class).access(PUBLIC, FINAL);
         MethodDefinition evaluate = definition.method("evaluate", int.class).access(PUBLIC, STATIC);
@@ -153,9 +215,7 @@ class TestScopedBlockOutputSplitting
         }
         evaluate.body().ret(result);
 
-        StatementPlanner.Result planned = StatementPlanner.plan(definition.build(), SPLITTING_POLICY, Set.of(), true);
-
-        assertThat(planned.generatedMethods()).isEmpty();
+        assertThat(evaluate(definition, "$blocks$")).isEqualTo(99);
     }
 
     @Test
@@ -275,7 +335,8 @@ class TestScopedBlockOutputSplitting
     }
 
     @Test
-    void testTrailingMultipleOutputsRequireInitializers()
+    void testTrailingMultipleOutputsWithUninitializedFirstOutputKeepFinalValues()
+            throws ReflectiveOperationException
     {
         ClassDefinition definition = ClassDefinition.define(TestScopedBlockOutputSplitting.class).access(PUBLIC, FINAL);
         MethodDefinition evaluate = definition.method("evaluate", int.class).access(PUBLIC, STATIC);
@@ -288,9 +349,110 @@ class TestScopedBlockOutputSplitting
         }
         evaluate.body().ret(first.add(second));
 
-        StatementPlanner.Result planned = StatementPlanner.plan(definition.build(), SPLITTING_POLICY, Set.of(), true);
+        assertThat(evaluate(definition, "$blocks$")).isEqualTo(199);
+    }
 
-        assertThat(planned.generatedMethods()).isEmpty();
+    @Test
+    void testScratchLocalReadBeforeWriteIsNotSplit()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(TestScopedBlockOutputSplitting.class).access(PUBLIC, FINAL);
+        MethodDefinition evaluate = definition.method("evaluate", int.class).access(PUBLIC, STATIC);
+        Variable result = evaluate.body().declare("result", constantInt(0));
+        Variable carry = evaluate.body().declare(int.class, "carry");
+        evaluate.body().append(carry.set(constantInt(0)));
+        // each block reads the value the previous block left in carry, so it is not scratch
+        for (int index = 0; index < 100; index++) {
+            evaluate.body().append(block(result.set(result.add(carry)), carry.set(constantInt(index))));
+        }
+        evaluate.body().ret(result);
+
+        // sum of 0..98
+        assertThat(evaluateUnsplit(definition)).isEqualTo(4_851);
+    }
+
+    @Test
+    void testBackwardJumpFromLoopKeepsScratchLocalLive()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(TestScopedBlockOutputSplitting.class).access(PUBLIC, FINAL);
+        MethodDefinition evaluate = definition.method("evaluate", int.class).access(PUBLIC, STATIC);
+        Variable result = evaluate.body().declare("result", constantInt(0));
+        Variable round = evaluate.body().declare("round", constantInt(0));
+        Variable scratch = evaluate.body().declare(int.class, "scratch");
+        evaluate.body().append(scratch.set(constantInt(1_000)));
+        CodeLabel top = evaluate.body().label("top");
+        evaluate.body().mark(top);
+        evaluate.body().append(result.set(result.add(scratch)));
+        for (int index = 0; index < BLOCKS; index++) {
+            evaluate.body().append(block(scratch.set(constantInt(index)), result.set(result.add(scratch))));
+        }
+        // the loop jumps back above the blocks, where scratch is read again
+        CodeBlock.Builder jump = blockBuilder();
+        jump.append(round.increment());
+        jump.jump(top);
+        evaluate.body().append(WhileLoop.builder()
+                .condition(round.lessThan(constantInt(1)))
+                .body(jump.build())
+                .build());
+        evaluate.body().ret(result);
+
+        // 1000 + 4950, then the jump re-reads scratch = 99 and the blocks run again: + 99 + 4950
+        assertThat(evaluate(definition, "$blocks$")).isEqualTo(1_000 + 2 * BLOCK_SUM + (BLOCKS - 1));
+    }
+
+    @Test
+    void testForwardJumpFromLoopKeepsScratchLocalLive()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(TestScopedBlockOutputSplitting.class).access(PUBLIC, FINAL);
+        MethodDefinition evaluate = definition.method("evaluate", int.class).access(PUBLIC, STATIC);
+        Variable result = evaluate.body().declare("result", constantInt(0));
+        Variable scratch = evaluate.body().declare(int.class, "scratch");
+        for (int index = 0; index < BLOCKS; index++) {
+            evaluate.body().append(block(scratch.set(constantInt(index)), result.set(result.add(scratch))));
+        }
+        CodeLabel end = evaluate.body().label("end");
+        CodeBlock.Builder jump = blockBuilder();
+        jump.jump(end);
+        evaluate.body().append(WhileLoop.builder()
+                .condition(BytecodeExpressions.constantTrue())
+                .body(jump.build())
+                .build());
+        // skipped by the jump, so scratch still holds 99 at the return
+        evaluate.body().append(scratch.set(constantInt(7)));
+        evaluate.body().mark(end);
+        evaluate.body().ret(result.add(scratch));
+
+        assertThat(evaluate(definition, "$blocks$")).isEqualTo(BLOCK_SUM + (BLOCKS - 1));
+    }
+
+    // Compiles with the splitting policy, checks that a helper with the marker exists, and runs `evaluate`.
+    private static Object evaluate(ClassDefinition definition, String helperMarker)
+            throws ReflectiveOperationException
+    {
+        return run(definition, names -> assertThat(names).anyMatch(name -> name.contains(helperMarker)));
+    }
+
+    private static Object evaluateUnsplit(ClassDefinition definition)
+            throws ReflectiveOperationException
+    {
+        return run(definition, names -> assertThat(names).isEmpty());
+    }
+
+    private static Object run(ClassDefinition definition, Consumer<List<String>> helperCheck)
+            throws ReflectiveOperationException
+    {
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget())
+                .policy(SPLITTING_POLICY)
+                .compileUnit(definition.build());
+        helperCheck.accept(unit.report().classes().stream()
+                .flatMap(classInfo -> classInfo.methods().stream())
+                .map(CompilationReport.MethodInfo::name)
+                .filter(name -> name.contains("$"))
+                .toList());
+        return definer.defineUnit(unit).primaryClass().getMethod("evaluate").invoke(null);
     }
 
     @Test
