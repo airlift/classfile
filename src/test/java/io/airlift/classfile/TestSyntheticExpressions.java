@@ -35,6 +35,7 @@ import static io.airlift.classfile.BytecodeExpressions.constantTrue;
 import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
 import static io.airlift.classfile.BytecodeExpressions.newArray;
 import static io.airlift.classfile.ClassfileTestUtils.defineHidden;
+import static io.airlift.classfile.Parameter.arg;
 import static java.lang.constant.ConstantDescs.CD_Object;
 import static java.lang.constant.ConstantDescs.CD_boolean;
 import static java.lang.constant.ConstantDescs.CD_int;
@@ -196,6 +197,30 @@ class TestSyntheticExpressions
         assertThat(generated.getMethod("statements").invoke(null)).isEqualTo(42);
         assertThat(generated.getMethod("conditions", int.class).invoke(null, 0)).isEqualTo(false);
         assertThat(generated.getMethod("conditions", int.class).invoke(null, 1)).isEqualTo(true);
+    }
+
+    @Test
+    void testSetupWritingEnclosingLocalKeepsItsFinalValue()
+            throws Exception
+    {
+        ClassDefinition definition = ClassDefinition.define(generatedClass("OuterLocalSetup")).access(PUBLIC, FINAL);
+        Parameter input = arg("input", int.class);
+        MethodDefinition method = definition.method("value", int.class, input).access(PUBLIC, STATIC);
+        Variable flag = method.body().declare("flag", constantInt(-1));
+        Variable total = method.body().declare("total", new OuterLocalSetup(flag, input, 200));
+        method.body().ret(total.add(flag));
+
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        CompilationPolicy policy = CompilationPolicy.builder()
+                .targetMethodCodeLimit(100)
+                .build();
+        CompiledUnit unit = ClassCompiler.forTarget(CompilationTarget.forLookup(lookup))
+                .policy(policy)
+                .compileUnit(definition.build());
+
+        Class<?> generated = HiddenClassDefiner.builder(lookup).build().defineUnit(unit).primaryClass();
+        // the sum of 1 + i for 200 blocks, plus the last value written to flag
+        assertThat(generated.getMethod("value", int.class).invoke(null, 1)).isEqualTo(20_100 + 200);
     }
 
     @Test
@@ -606,6 +631,27 @@ class TestSyntheticExpressions
         public String toString()
         {
             return "setupThen";
+        }
+    }
+
+    private record OuterLocalSetup(Variable flag, Parameter input, int statements)
+            implements SyntheticExpression
+    {
+        @Override
+        public ClassDesc type()
+        {
+            return CD_int;
+        }
+
+        @Override
+        public ExpressionPlan expansion(ExpansionContext context)
+        {
+            CodeBlock.Builder setup = CodeBlock.blockBuilder();
+            Variable state = setup.declare("state", constantInt(0));
+            for (int index = 0; index < statements; index++) {
+                setup.append(CodeBlock.block(flag.set(input.add(constantInt(index))), state.set(state.add(flag))));
+            }
+            return new ExpressionPlan(setup.build(), state);
         }
     }
 
