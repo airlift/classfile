@@ -327,7 +327,9 @@ exact physical boundary is not a public contract.
 The planner scans the top-level statements in the method body. It recognizes
 sequential expression regions, ordered early-boolean-return regions, and eligible nested
 `CodeBlock` regions. Other structured statements remain in place, although their
-nested expressions may already have been split by the expression pass.
+nested expressions may already have been split by the expression pass. If the method
+is still above the budget afterwards, general continuations cut the remaining
+top-level body into helpers that are called in sequence or nested as a chain.
 
 ### Sequential Expression Regions
 
@@ -357,8 +359,8 @@ visible to the caller.
 
 A candidate is not extracted when its captured locals exceed 255 parameter slots. A
 sequence that writes more than one distinct local is divided at the first safe
-boundary when possible; a remaining non-trailing multi-output region stays in the
-original method.
+boundary when possible. A remaining non-trailing multi-output region stays in the
+original method unless general continuations can move it as a segment or a tail.
 
 The planner groups estimated regions up to:
 
@@ -390,13 +392,15 @@ of the region writes it before reading it and later code does not read it before
 so a shared temporary such as a per-field hash value does not block extraction. A jump
 out of a later loop, `switch`, or `try` counts as a read. Regions that assign any other
 local declared without an initializer, or produce more than one live local,
-remain in place. Mutations visible through a captured reference, such as filling an
+remain in place for this pass, although a general
+continuation may still move them. Mutations visible through a captured reference, such as filling an
 array or invoking a mutating method, do not need a returned value and remain eligible.
 
 This form supports generators that construct one independently scoped block per
 field. Authors can retain field-local declarations and conditional setup without
 manually grouping fields into helper methods. Loops, exception regions, switches,
-explicit jumps, and non-local exits terminate eligibility.
+explicit jumps, and non-local exits terminate eligibility for this pass. General
+continuations can move such statements whole.
 
 ### Trailing Multi-Output Continuations
 
@@ -419,13 +423,65 @@ before a value return. An uninitialized outer local that every block writes befo
 and that the return value does not read, is scratch inside each helper. A non-trailing
 region, a void method, an uninitialized output that is read later,
 unsupported control flow, an owner-typed hidden-class local, or a descriptor above
-255 slots remains in the logical method.
+255 slots remains in the logical method for this pass. The general tail continuations
+described below may still move such code.
 
 The compiler bounds the continuation chain to 256 helpers. If an unusually small
 target would create a deeper chain, adjacent regions are coarsened while retaining a
 conservative estimate below the hard method limit. Compilation fails with a planning
 diagnostic when no bounded allocation-free plan fits. This bounds compiler-added
 frames; it does not guarantee safety for every caller depth or Java stack size.
+
+### General Tail Continuations
+
+When the other statement passes leave a method above the budget, the planner cuts
+its top-level body between statements. No structured statement spans a cut. The
+method keeps the first chunk and moves each later chunk into a helper in one of two
+forms.
+
+A **segment** is a plain call. A chunk qualifies when it is not the last chunk,
+contains no `return`, and leaves at most one value that later statements read. The
+caller assigns that value, and declares it first if the chunk declared it:
+
+```text
+evaluate: ...; total = evaluate$segment$1(values, total); total =
+evaluate$segment$2(values, total); ...
+```
+
+A **tail** helper runs its chunk and then everything after it, and returns what the
+rest of the method would have returned. The caller ends with `return
+evaluate$tail$1(...)`,
+or the call followed by `return;` for a `void` method. Tail helpers can hold early
+returns and writes to any number of locals. A chunk becomes a tail helper when it
+contains a `return` or leaves several values for later code. It also becomes one when
+the caller has no budget left for another segment call. In that case the new helper
+starts with only calls, so each nesting level holds a full budget of segment calls.
+Segments and tails may both contain loops, `switch`,
+`try`/`catch`/`finally`, and `throw`. A chunk that fits neither form stays inline.
+
+A helper receives the parameters, the receiver, and the variables declared before its
+chunk that it reads before writing them. A variable that the chunk writes before
+reading is declared again inside the helper instead of passed. A cut is rejected when
+such a read-first variable may be unassigned. The planner treats a variable as
+assigned only when a top-level initializer or top-level assignment comes earlier in
+the code the caller actually keeps, including the assignments from segment calls.
+Cuts are also rejected when the method contains explicit labels or jumps, when a
+hidden class would need an owner-typed local or return type in a helper descriptor,
+or when the carried values exceed 255 slots.
+
+This is the structured form of the "direct" split used by the
+[Endive](https://github.com/bytecodealliance/endive) WebAssembly compiler (Endive is
+the continuation of Chicory), extended with sequential calls to limit nesting. A
+method whose chunks cannot return early usually needs at most one tail helper, the
+chunk holding the final `return`, because the caller has room for the segment calls
+in between. Only tail helpers nest on the call stack, so only they count against the
+256-helper bound. The planner first makes the same decisions without defining helpers.
+If more than 256 tail helpers would be needed, it leaves the method as it is, subject
+to the usual hard-limit check. Any number of segments may be called in sequence. The
+last chunk may itself end in a trailing multi-output continuation chain, which has its
+own 256-helper bound, so nesting can reach 512 across the tail chain and a trailing
+chain. Chunks are not cut after a `return` or `throw`, and a last chunk too small to
+be worth a call stays with the previous chunk.
 
 ### Repeated Early Boolean Returns
 
@@ -469,17 +525,19 @@ early return behavior.
 
 ### Structured Control Flow
 
-The statement planner does not independently extract an arbitrary `if`, loop,
-`switch`, `try`, catch, or `finally` region. An `if` may move as part of an eligible
-normally completing scoped block or an ordered scoped early-boolean-return region. Explicit
-labels, jumps, `break`, and `continue` remain in the logical method, while expression
-planning can still reduce large conditions, selectors, updates, and values nested
-inside them.
+The statement planner does not extract an arbitrary `if`, loop, `switch`, `try`,
+catch, or `finally` region from the middle of a method. An `if` may move as part of an
+eligible normally completing scoped block or an ordered scoped early-boolean-return
+region. Any top-level structure may move whole into a general continuation, either
+as a segment called in sequence or as a tail helper together with everything after it.
+Explicit labels and jumps prevent general continuations. Expression planning can still
+reduce large conditions, selectors,
+updates, and values nested inside any structure.
 
 This conservative boundary avoids inventing a protocol for non-local exits or moving
-code across exception handlers. A large method dominated by one indivisible control
-structure may remain above the target and produce a warning, or may fail if it exceeds
-the hard limit.
+code across exception handlers. A single top-level control structure is never divided,
+so a method dominated by one may remain above the target and produce a warning, or may
+fail if it exceeds the hard limit.
 
 ## Companion Classes
 
@@ -562,7 +620,12 @@ Generated method names are derived from the logical method:
 
 - `evaluate$expression$1` for an expression helper;
 - `evaluate$statements$1` for a sequential statement helper;
-- `identical$conditions$1` for an early-boolean-return continuation helper.
+- `identical$conditions$1` for an early-boolean-return continuation helper;
+- `evaluate$continuation$1` for a trailing multi-output continuation helper;
+- `evaluate$segment$1` for a general continuation segment called in sequence;
+- `evaluate$tail$1` for a general tail continuation helper;
+- `evaluate$blocks$1` for a scoped-block helper;
+- `evaluate$branches$1` for an extracted `if` branch.
 
 Characters that are not Java identifier parts are replaced with underscores, so a
 constructor helper begins with `_init_$expression$`.
@@ -645,18 +708,19 @@ skipped when captured locals would create a helper descriptor above that limit.
 ### Non-Trailing Multiple Live Outputs
 
 A sequential statement or non-trailing scoped-block helper carries at most one
-modified local value back to its caller. A trailing scoped-block sequence ending in
-the method's value return can instead use the allocation-free continuation chain
-described above. Other regions that must return several independently modified locals
-are not moved as one unit. The planner may still find smaller zero-output or
-one-output regions around them.
+modified local value back to its caller. A region followed by more code that reads
+several of its modified locals is not moved by itself. A general tail continuation
+can still move it together with everything after it, because nothing needs to come
+back to the caller except the method's result.
 
 ### Indivisible Control Flow
 
-Whole loops, exception regions, switches, and arbitrary jumps are not extracted.
-An `if/else` may move only as part of an eligible normally completing scoped block or
-an ordered scoped early-boolean-return region. Large expressions inside pinned structures can
-still split, but the structure itself remains in the logical method.
+Whole loops, exception regions, and switches are extracted only into general tail
+continuations, and only when they are top-level statements of the method body. Methods
+with explicit labels or jumps are not cut. An `if/else` may otherwise move only as
+part of an eligible normally completing scoped block or an ordered scoped
+early-boolean-return region. A single structure is never divided. Large expressions
+inside it can still split.
 
 ### Class Sharding Constraints
 
@@ -707,6 +771,9 @@ The main executable splitting examples are:
 - `TestScopedBlockOutputSplitting.testScopedBlocksWithOneOutputSplit`;
 - `TestScopedBlockOutputSplitting.testTrailingScopedBlocksWithMultipleOutputsSplit`;
 - `TestScopedBlockOutputSplitting.testMultiOutputContinuationHelpersCanBeSharded`;
+- `TestTailContinuationSplitting.testLoopsAndEarlyReturnsMoveIntoContinuations`;
+-
+  `TestTailContinuationSplitting.testVoidInstanceMethodWithTryCatchMovesIntoContinuations`;
 - `TestScopedConditionSplitting.testScopedEarlyReturnConditionsSplit`;
 - `TestHiddenClassReceiverSplitting.testScopedConditionHelperUsesHiddenReceiver`.
 
@@ -736,7 +803,11 @@ performance testing.
 
 ### General Control-Flow Results
 
-A helper could return a structured result describing normal completion, return,
+General continuations already move loops, switches, exception regions, and early
+returns, as segments that need no result or as tails that carry the rest of the
+method. For code in the middle of
+a method, a helper could return a structured result describing normal completion,
+return,
 break, or continue. That would permit extraction across more control-flow boundaries,
 but it would make generated Java semantics and stack traces harder to understand.
 

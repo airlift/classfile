@@ -821,6 +821,9 @@ classes that were not present in the logical model. The compiler performs:
 - extraction of normally completing scoped blocks containing local declarations and
   `if/else`, while preserving captured-reference mutations;
 - boolean continuation helpers for repeated early-false returns;
+- continuations that move chunks of a method body, including loops, `switch`, `try`,
+  and early returns, into helpers called in sequence or nested as a chain that returns
+  the method's result;
 - static extraction of constructor expressions both before receiver initialization
   and after it; completed-model validation prevents pre-initialization receiver capture;
 - readable helper naming derived from the logical method and descriptions;
@@ -849,7 +852,8 @@ boundaries:
 - **Method parameters are not packed.** JVM parameter/local-slot limits are validated
   directly. A method taking 500 arguments is invalid and remains the author's problem.
 - **Statement extraction carries at most one live local result.** A region producing
-  several values needed later is left in place. Generated record or state carriers
+  several values needed later is left in place, unless a general continuation moves
+  it together with the rest of the method. Generated record or state carriers
   are deliberately not synthesized.
 - **Complex control flow may pin a region.** Loops, exception regions, non-local
   transfers, receiver-sensitive constructor code, and caller-sensitive operations
