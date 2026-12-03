@@ -17,12 +17,14 @@ import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.constant.MethodTypeDesc;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static io.airlift.classfile.Identity.different;
@@ -164,6 +166,9 @@ final class StatementPlanner
                 }
             }
             CodeBlock body = extract(plannedMethod, List.of(), !ordinaryPlanning);
+            if (ordinaryPlanning && ExpressionPlanner.estimate(body) > triggerBudget) {
+                body = extractTailContinuations(plannedMethod, body);
+            }
             if (same(body, plannedMethod.body())) {
                 return plannedMethod;
             }
@@ -729,6 +734,284 @@ final class StatementPlanner
                     .formatted(method.name(), method.methodType().descriptorString(), desiredDepth, MAX_CONTINUATION_DEPTH));
         }
 
+        // Cuts the top-level body between statements, so no structured statement spans a cut. A chunk
+        // that cannot return and leaves at most one value for later code becomes a plain call (a
+        // segment). Any other chunk becomes a tail helper that also runs everything after it and
+        // returns the method's result, so loops, switches, try/catch, early returns and any writes
+        // can move. Nesting therefore grows only with the chunks that need the tail form.
+        private CodeBlock extractTailContinuations(MethodDefinition.Model method, CodeBlock body)
+        {
+            List<Statement> statements = body.statements();
+            if (statements.stream().anyMatch(StatementPlanner::containsRawJump) ||
+                    (hiddenClass && referencesOwner(method.returnType()))) {
+                return body;
+            }
+
+            ArrayList<Integer> cuts = new ArrayList<>();
+            int estimated = 0;
+            for (int index = 0; index < statements.size(); index++) {
+                int candidateEstimate = ExpressionPlanner.estimate(statements.get(index));
+                if (estimated > 0 && (long) estimated + candidateEstimate > regionBudget) {
+                    List<Statement> prefix = statements.subList(0, index);
+                    if (chunkEntry(method, statements, index, statements.size(), variable -> isAssignedAtTopLevel(prefix, variable)).isPresent()) {
+                        cuts.add(index);
+                        estimated = 0;
+                    }
+                }
+                estimated += candidateEstimate;
+            }
+            if (cuts.isEmpty()) {
+                return body;
+            }
+            // Only tail helpers nest, so only they count against the depth bound. The dry run makes the
+            // same decisions without defining helpers.
+            // shortcut: gives up instead of coarsening deep chains; coarsen like extractTrailingContinuation if workloads hit it
+            if (appendChunks(method, body, cuts, 0, new ArrayList<>(statements.subList(0, cuts.getFirst())), Set.of(), false, true) > MAX_CONTINUATION_DEPTH) {
+                return body;
+            }
+
+            int helperCount = helpers.size();
+            ArrayList<Statement> result = new ArrayList<>(statements.subList(0, cuts.getFirst()));
+            appendChunks(method, body, cuts, 0, result, Set.of(), false, false);
+            return helpers.size() == helperCount ? body : body.withStatements(result);
+        }
+
+        // Appends chunks from cuts[first] to the end of the body to `emitted`, whose variables in
+        // `assignedAtStart` are definitely assigned before its first statement.
+        // Returns the number of tail helpers, which is the added nesting depth. A dry run defines no helpers.
+        private int appendChunks(
+                MethodDefinition.Model method,
+                CodeBlock body,
+                List<Integer> cuts,
+                int first,
+                List<Statement> emitted,
+                Set<Variable> assignedAtStart,
+                boolean freshCaller,
+                boolean dryRun)
+        {
+            List<Statement> statements = body.statements();
+            // Judged on the emitted code: a chunk moved into a helper no longer assigns in the caller.
+            Predicate<Variable> assigned = variable -> assignedAtStart.contains(variable) || isAssignedAtTopLevel(emitted, variable);
+            for (int index = first; index < cuts.size(); index++) {
+                int start = cuts.get(index);
+                int end = index + 1 < cuts.size() ? cuts.get(index + 1) : statements.size();
+                Optional<SegmentPlan> segment = segmentPlan(method, statements, start, end, assigned);
+                // A fresh caller always takes its first call, so nesting always makes progress.
+                int remaining = methodBudget - emitted.stream().mapToInt(ExpressionPlanner::estimate).sum();
+                if (segment.isPresent() && ((freshCaller && index == first) || segment.orElseThrow().callEstimate() <= remaining)) {
+                    emitted.addAll(emitSegment(method, body, start, end, segment.orElseThrow(), dryRun));
+                    continue;
+                }
+                Optional<ChunkEntry> tail = chunkEntry(method, statements, start, statements.size(), assigned);
+                if (tail.isEmpty()) {
+                    emitted.addAll(statements.subList(start, end));
+                    continue;
+                }
+                ChunkEntry entry = tail.orElseThrow();
+                ArrayList<Statement> chunk = new ArrayList<>();
+                entry.redeclared().forEach(variable -> chunk.add(new Statements.Declaration(variable)));
+                Set<Variable> carried = Collections.newSetFromMap(new IdentityHashMap<>());
+                entry.locals().stream()
+                        .filter(Variable.class::isInstance)
+                        .map(Variable.class::cast)
+                        .forEach(carried::add);
+                // Inner helpers are defined first, so every generated call points to an earlier helper.
+                int nested;
+                if (segment.isPresent()) {
+                    // The caller is full: continue with only calls in a fresh caller.
+                    nested = appendChunks(method, body, cuts, index, chunk, carried, true, dryRun);
+                }
+                else {
+                    chunk.addAll(statements.subList(start, end));
+                    nested = appendChunks(method, body, cuts, index + 1, chunk, carried, false, dryRun);
+                }
+                Continuation target = defineChunkHelper(method, "tail", method.returnType(), entry, body.withStatements(chunk), dryRun);
+                BytecodeExpression call = invokeChunk(target, entry);
+                if (method.returnType().equals(CD_void)) {
+                    emitted.add(new Statements.Expression(call));
+                    emitted.addAll(CodeBlock.blockBuilder().ret().build().statements());
+                }
+                else {
+                    emitted.addAll(CodeBlock.blockBuilder().ret(call).build().statements());
+                }
+                return nested + 1;
+            }
+            return 0;
+        }
+
+        // Plans statements [start, end) as a plain call, possible when they cannot return and leave at
+        // most one value that later statements read.
+        private Optional<SegmentPlan> segmentPlan(MethodDefinition.Model method, List<Statement> statements, int start, int end, Predicate<Variable> assigned)
+        {
+            List<Statement> segment = statements.subList(start, end);
+            // The final chunk may end in a throw instead of a return, so a call there could fall off the end.
+            if (end == statements.size() || segment.stream().anyMatch(StatementPlanner::containsReturn)) {
+                return Optional.empty();
+            }
+            Optional<ChunkEntry> found = chunkEntry(method, statements, start, end, assigned);
+            if (found.isEmpty()) {
+                return Optional.empty();
+            }
+            ChunkEntry entry = found.orElseThrow();
+
+            List<Statement> rest = statements.subList(end, statements.size());
+            LinkedHashSet<LocalValue> later = new LinkedHashSet<>();
+            rest.forEach(statement -> later.addAll(ExpressionPlanner.locals(statement)));
+            // Top-level declarations used later must stay declared in the caller.
+            ArrayList<Variable> declaredLater = new ArrayList<>();
+            for (Statement statement : segment) {
+                switch (statement) {
+                    case Statements.Declaration declaration when later.contains(declaration.variable()) -> declaredLater.add(declaration.variable());
+                    case Statements.InitializedDeclaration declaration when later.contains(declaration.variable()) -> declaredLater.add(declaration.variable());
+                    default -> {}
+                }
+            }
+            LinkedHashSet<Variable> writes = new LinkedHashSet<>(declaredLater);
+            segment.forEach(statement -> collectWrittenVariables(statement, writes));
+            List<Variable> outputs = writes.stream()
+                    .filter(variable -> later.contains(variable) && isLiveAtStart(rest, List.of(), variable))
+                    .toList();
+            if (outputs.size() > 1) {
+                return Optional.empty();
+            }
+            Optional<Variable> output = outputs.stream().findFirst();
+            if (output.isPresent()) {
+                Variable variable = output.orElseThrow();
+                boolean assignedAtEnd = entry.locals().contains(variable) || isAssignedAtTopLevel(segment, variable);
+                if (!assignedAtEnd || (hiddenClass && referencesOwner(variable.type()))) {
+                    return Optional.empty();
+                }
+            }
+
+            BytecodeExpression estimatedCall = invokeChunk(placeholder(method, output.map(Variable::type).orElse(CD_void), entry), entry);
+            int callEstimate = ExpressionPlanner.estimate(output.map(variable -> variable.set(estimatedCall)).orElse(estimatedCall));
+            return Optional.of(new SegmentPlan(entry, output, List.copyOf(declaredLater), callEstimate));
+        }
+
+        private List<Statement> emitSegment(MethodDefinition.Model method, CodeBlock body, int start, int end, SegmentPlan plan, boolean dryRun)
+        {
+            ArrayList<Statement> chunk = new ArrayList<>();
+            plan.entry().redeclared().forEach(variable -> chunk.add(new Statements.Declaration(variable)));
+            chunk.addAll(body.statements().subList(start, end));
+            chunk.addAll(plan.output().map(variable -> CodeBlock.blockBuilder().ret(variable)).orElseGet(() -> CodeBlock.blockBuilder().ret()).build().statements());
+            Continuation target = defineChunkHelper(method, "segment", plan.output().map(Variable::type).orElse(CD_void), plan.entry(), body.withStatements(chunk), dryRun);
+            BytecodeExpression call = invokeChunk(target, plan.entry());
+
+            ArrayList<Statement> caller = new ArrayList<>();
+            plan.declaredLater().forEach(variable -> caller.add(new Statements.Declaration(variable)));
+            caller.add(new Statements.Expression(plan.output().map(variable -> variable.set(call)).orElse(call)));
+            return caller;
+        }
+
+        // A call target with the helper's descriptor, for estimates and dry runs.
+        private static Continuation placeholder(MethodDefinition.Model method, ClassDesc returnType, ChunkEntry entry)
+        {
+            return new Continuation(method.name(), MethodTypeDesc.of(returnType, entry.locals().stream()
+                    .filter(local -> !isReceiver(local, entry.receiver()))
+                    .map(LocalValue::type)
+                    .toArray(ClassDesc[]::new)));
+        }
+
+        private Continuation defineChunkHelper(MethodDefinition.Model method, String category, ClassDesc returnType, ChunkEntry entry, CodeBlock chunk, boolean dryRun)
+        {
+            if (dryRun) {
+                return placeholder(method, returnType, entry);
+            }
+            String methodName = helperName(method, category);
+            ArrayList<Parameter> parameters = new ArrayList<>(entry.locals().size());
+            IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
+            LinkedHashMap<String, Integer> parameterNames = new LinkedHashMap<>();
+            for (LocalValue local : entry.locals()) {
+                if (isReceiver(local, entry.receiver())) {
+                    continue;
+                }
+                String base = sanitize(local.name().equals("this") ? "receiver" : local.name());
+                int occurrence = parameterNames.merge(base, 1, Integer::sum);
+                Parameter parameter = Parameter.arg(occurrence == 1 ? base : base + occurrence, local.type());
+                parameters.add(parameter);
+                replacements.put(local, parameter);
+            }
+
+            MethodDefinition helper = new MethodDefinition(owner, methodName, returnType, parameters);
+            if (entry.receiver().isPresent()) {
+                helper.access(PRIVATE, SYNTHETIC);
+                replacements.put(entry.receiver().orElseThrow(), helper.thisVariable());
+            }
+            else {
+                helper.access(PRIVATE, STATIC, SYNTHETIC);
+            }
+            helper.comment(category + " extracted from " + method.name());
+
+            // Parameters are not assignable, so each carried variable the chunk writes gets a helper local.
+            LinkedHashSet<Variable> chunkWrites = new LinkedHashSet<>();
+            chunk.statements().forEach(statement -> collectWrittenVariables(statement, chunkWrites));
+            LinkedHashMap<String, Integer> localNames = new LinkedHashMap<>();
+            for (LocalValue local : entry.locals()) {
+                if (local instanceof Variable variable && chunkWrites.contains(variable)) {
+                    String base = sanitize(variable.name()) + "State";
+                    int occurrence = localNames.merge(base, 1, Integer::sum);
+                    replacements.put(variable, helper.body().declare(occurrence == 1 ? base : base + occurrence, replacements.get(variable)));
+                }
+            }
+            // The chunk keeps the original body's scope, so its declarations stay valid.
+            helper.body().append(ExpressionPlanner.rewrite(chunk, local -> replacements.getOrDefault(local, local)));
+            helpers.add(helper.build());
+            names.add(methodName);
+            return new Continuation(methodName, helper.methodType());
+        }
+
+        private BytecodeExpression invokeChunk(Continuation target, ChunkEntry entry)
+        {
+            BytecodeExpression[] arguments = helperArguments(new LinkedHashSet<>(entry.locals()), entry.receiver());
+            return entry.receiver()
+                    .map(receiver -> receiver.invokeSpecial(owner, target.name(), target.methodType(), arguments))
+                    .orElseGet(() -> BytecodeExpressions.invokeStatic(owner, target.name(), target.methodType(), arguments));
+        }
+
+        // Describes the values statements [start, end) need from before `start`, or empty if they
+        // cannot be passed safely.
+        private Optional<ChunkEntry> chunkEntry(MethodDefinition.Model method, List<Statement> statements, int start, int end, Predicate<Variable> assigned)
+        {
+            List<Statement> range = statements.subList(start, end);
+            Set<Variable> prefixDeclarations = Collections.newSetFromMap(new IdentityHashMap<>());
+            for (Statement statement : statements.subList(0, start)) {
+                switch (statement) {
+                    case Statements.Declaration declaration -> prefixDeclarations.add(declaration.variable());
+                    case Statements.InitializedDeclaration declaration -> prefixDeclarations.add(declaration.variable());
+                    default -> {}
+                }
+            }
+
+            LinkedHashSet<LocalValue> locals = new LinkedHashSet<>();
+            LinkedHashSet<Variable> redeclared = new LinkedHashSet<>();
+            LinkedHashSet<LocalValue> referenced = new LinkedHashSet<>();
+            range.forEach(statement -> referenced.addAll(ExpressionPlanner.locals(statement)));
+            for (LocalValue local : referenced) {
+                if (local instanceof Variable variable && prefixDeclarations.contains(variable)) {
+                    if (!isLiveAtStart(range, List.of(), variable)) {
+                        redeclared.add(variable);
+                    }
+                    else if (assigned.test(variable)) {
+                        locals.add(variable);
+                    }
+                    else {
+                        // the value may be unassigned at the cut, so it cannot be passed
+                        return Optional.empty();
+                    }
+                }
+                else if (method.parameters().stream().anyMatch(parameter -> same(parameter, local)) ||
+                        (!method.isStatic() && same(local, method.thisVariable()))) {
+                    locals.add(local);
+                }
+            }
+            Optional<Variable> receiver = hiddenReceiver(method, locals);
+            if (hasUnsupportedOwnerLocal(locals, receiver) ||
+                    locals.stream().mapToInt(local -> ExpressionPlanner.slotSize(local.type())).sum() > 255) {
+                return Optional.empty();
+            }
+            return Optional.of(new ChunkEntry(List.copyOf(locals), receiver, List.copyOf(redeclared)));
+        }
+
         private Optional<Statement> extractConditions(MethodDefinition.Model method, List<Statement> region, boolean earlyReturnValue)
         {
             LinkedHashSet<Variable> declarations = new LinkedHashSet<>();
@@ -1031,6 +1314,10 @@ final class StatementPlanner
         private record Continuation(String name, MethodTypeDesc methodType) {}
 
         private record ContinuationExtraction(int start, Statement invocation) {}
+
+        private record ChunkEntry(List<LocalValue> locals, Optional<Variable> receiver, List<Variable> redeclared) {}
+
+        private record SegmentPlan(ChunkEntry entry, Optional<Variable> output, List<Variable> declaredLater, int callEstimate) {}
 
         private record BodyAnalysis(int estimate, boolean complexScopedBlocks) {}
 
@@ -1444,17 +1731,109 @@ final class StatementPlanner
                 collectWrittenVariables(value.ifFalse(), writes);
             }
             case Statements.ConstructorInvocation invocation -> invocation.arguments().forEach(argument -> writtenVariables(argument, writes));
-            case DoWhileLoop _,
-                 ForLoop _,
-                 LoopJump _,
-                 SwitchStatement _,
-                 TryCatch _,
-                 WhileLoop _,
+            case ForLoop value -> {
+                collectWrittenVariables(value.initializer(), writes);
+                writtenVariables(value.condition(), writes);
+                collectWrittenVariables(value.update(), writes);
+                collectWrittenVariables(value.body(), writes);
+            }
+            case WhileLoop value -> {
+                writtenVariables(value.condition(), writes);
+                collectWrittenVariables(value.body(), writes);
+            }
+            case DoWhileLoop value -> {
+                collectWrittenVariables(value.body(), writes);
+                writtenVariables(value.condition(), writes);
+            }
+            case SwitchStatement value -> {
+                writtenVariables(value.expression(), writes);
+                value.cases().forEach(item -> collectWrittenVariables(item.body(), writes));
+                collectWrittenVariables(value.defaultCase(), writes);
+            }
+            case TryCatch value -> {
+                collectWrittenVariables(value.tryBlock(), writes);
+                value.catches().forEach(item -> collectWrittenVariables(item.body(), writes));
+                value.finallyBlock().ifPresent(item -> collectWrittenVariables(item, writes));
+            }
+            case LoopJump _,
                  Statements.Comment _,
                  Statements.Declaration _,
                  Statements.Jump _,
                  Statements.LabelBinding _ -> {}
         }
+    }
+
+    private static boolean isAssignedAtTopLevel(List<Statement> statements, Variable variable)
+    {
+        for (Statement statement : statements) {
+            if (statement instanceof Statements.InitializedDeclaration declaration && same(declaration.variable(), variable)) {
+                return true;
+            }
+            BytecodeExpression expression = statement instanceof Statements.Expression value ? value.expression() : null;
+            if (expression instanceof CoreExpression core && core.node() instanceof ExpressionNode.SetVariable set && same(set.variable(), variable)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsRawJump(Statement statement)
+    {
+        return contains(statement, item -> item instanceof Statements.Jump || item instanceof Statements.LabelBinding, _ -> false);
+    }
+
+    private static boolean containsReturn(Statement statement)
+    {
+        return contains(statement, _ -> false, node -> switch (node) {
+            case ExpressionNode.Adapter adapter -> adapter.keyword().equals("return");
+            // void return
+            case ExpressionNode.Constant constant -> constant.type().equals(CD_void) && constant.value() == null;
+            default -> false;
+        });
+    }
+
+    private static boolean contains(Statement statement, Predicate<Statement> statementTest, Predicate<ExpressionNode> nodeTest)
+    {
+        if (statementTest.test(statement)) {
+            return true;
+        }
+        Predicate<Statement> nested = item -> contains(item, statementTest, nodeTest);
+        Predicate<BytecodeExpression> expression = item -> contains(item, statementTest, nodeTest);
+        return switch (statement) {
+            case BytecodeExpression value -> expression.test(value);
+            case Statements.Expression value -> expression.test(value.expression());
+            case Statements.InitializedDeclaration value -> expression.test(value.initializer());
+            case Statements.ConstructorInvocation value -> value.arguments().stream().anyMatch(expression);
+            case CodeBlock block -> block.statements().stream().anyMatch(nested);
+            case IfStatement value -> expression.test(value.condition()) || nested.test(value.ifTrue()) || nested.test(value.ifFalse());
+            case ForLoop value -> nested.test(value.initializer()) || expression.test(value.condition()) || nested.test(value.update()) || nested.test(value.body());
+            case WhileLoop value -> expression.test(value.condition()) || nested.test(value.body());
+            case DoWhileLoop value -> nested.test(value.body()) || expression.test(value.condition());
+            case SwitchStatement value -> expression.test(value.expression()) ||
+                    value.cases().stream().anyMatch(item -> nested.test(item.body())) ||
+                    nested.test(value.defaultCase());
+            case TryCatch value -> nested.test(value.tryBlock()) ||
+                    value.catches().stream().anyMatch(item -> nested.test(item.body())) ||
+                    value.finallyBlock().map(nested::test).orElse(false);
+            case Statements.Declaration _,
+                 Statements.Comment _,
+                 Statements.Jump _,
+                 Statements.LabelBinding _,
+                 LoopJump _ -> false;
+        };
+    }
+
+    private static boolean contains(BytecodeExpression expression, Predicate<Statement> statementTest, Predicate<ExpressionNode> nodeTest)
+    {
+        return switch (expression) {
+            case LocalValue _ -> false;
+            case SyntheticExpression synthetic -> {
+                ExpressionPlan plan = requireNonNull(synthetic.expansion(ExpansionContext.INSTANCE), "synthetic expansion is null");
+                yield contains(plan.setup(), statementTest, nodeTest) || contains(plan.value(), statementTest, nodeTest);
+            }
+            case CoreExpression core -> nodeTest.test(core.node()) ||
+                    core.node().children().stream().anyMatch(child -> contains(child, statementTest, nodeTest));
+        };
     }
 
     private static boolean isLiveAtStart(

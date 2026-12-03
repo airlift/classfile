@@ -143,7 +143,8 @@ class TestScopedBlockOutputSplitting
     }
 
     @Test
-    void testScopedBlocksWithUninitializedOutputAreNotExtracted()
+    void testScopedBlocksWithUninitializedOutputUseTailContinuations()
+            throws ReflectiveOperationException
     {
         ClassDefinition definition = ClassDefinition.define(TestScopedBlockOutputSplitting.class).access(PUBLIC, FINAL);
         MethodDefinition evaluate = definition.method("evaluate", int.class).access(PUBLIC, STATIC);
@@ -153,9 +154,7 @@ class TestScopedBlockOutputSplitting
         }
         evaluate.body().ret(result);
 
-        StatementPlanner.Result planned = StatementPlanner.plan(definition.build(), SPLITTING_POLICY, Set.of(), true);
-
-        assertThat(planned.generatedMethods()).isEmpty();
+        assertOnlyTailContinuations(definition, 99);
     }
 
     @Test
@@ -255,7 +254,8 @@ class TestScopedBlockOutputSplitting
     }
 
     @Test
-    void testNonTrailingScopedBlocksWithMultipleOutputsAreNotExtracted()
+    void testNonTrailingScopedBlocksWithMultipleOutputsUseTailContinuations()
+            throws ReflectiveOperationException
     {
         ClassDefinition definition = ClassDefinition.define(TestScopedBlockOutputSplitting.class).access(PUBLIC, FINAL);
         MethodDefinition evaluate = definition.method("evaluate", int.class).access(PUBLIC, STATIC);
@@ -269,13 +269,12 @@ class TestScopedBlockOutputSplitting
         evaluate.body().append(first.add(second).pop());
         evaluate.body().ret(first.add(second));
 
-        StatementPlanner.Result planned = StatementPlanner.plan(definition.build(), SPLITTING_POLICY, Set.of(), true);
-
-        assertThat(planned.generatedMethods()).isEmpty();
+        assertOnlyTailContinuations(definition, 200);
     }
 
     @Test
-    void testTrailingMultipleOutputsRequireInitializers()
+    void testTrailingMultipleOutputsWithoutInitializersUseTailContinuations()
+            throws ReflectiveOperationException
     {
         ClassDefinition definition = ClassDefinition.define(TestScopedBlockOutputSplitting.class).access(PUBLIC, FINAL);
         MethodDefinition evaluate = definition.method("evaluate", int.class).access(PUBLIC, STATIC);
@@ -288,13 +287,12 @@ class TestScopedBlockOutputSplitting
         }
         evaluate.body().ret(first.add(second));
 
-        StatementPlanner.Result planned = StatementPlanner.plan(definition.build(), SPLITTING_POLICY, Set.of(), true);
-
-        assertThat(planned.generatedMethods()).isEmpty();
+        assertOnlyTailContinuations(definition, 199);
     }
 
     @Test
-    void testMultiOutputContinuationRespectsParameterSlotLimit()
+    void testTailContinuationsRespectParameterSlotLimit()
+            throws ReflectiveOperationException
     {
         ClassDefinition definition = ClassDefinition.define(TestScopedBlockOutputSplitting.class).access(PUBLIC, FINAL);
         MethodDefinition evaluate = definition.method("evaluate", int.class).access(PUBLIC, STATIC);
@@ -311,9 +309,33 @@ class TestScopedBlockOutputSplitting
         }
         evaluate.body().ret(values.get(0).add(values.get(1)));
 
-        StatementPlanner.Result planned = StatementPlanner.plan(definition.build(), SPLITTING_POLICY, Set.of(), true);
+        ClassModel model = definition.build();
+        StatementPlanner.Result planned = StatementPlanner.plan(model, SPLITTING_POLICY, Set.of(), true);
+        assertThat(planned.model().methods().stream().filter(method -> planned.generatedMethods().contains(method.name())))
+                .isNotEmpty()
+                .allSatisfy(method -> assertThat(method.methodType().parameterList().stream().mapToInt(ExpressionPlanner::slotSize).sum())
+                        .isLessThanOrEqualTo(255));
 
-        assertThat(planned.generatedMethods()).isEmpty();
+        // a carried-argument call plus an indivisible 256-read block cannot fit this test's 1,000-byte hard limit
+        CompilationPolicy policy = CompilationPolicy.builder().targetMethodCodeLimit(100).build();
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget()).policy(policy).compileUnit(model);
+        assertThat(definer.defineUnit(unit).primaryClass().getMethod("evaluate").invoke(null)).isEqualTo(5);
+    }
+
+    // The scoped-block passes cannot extract these shapes, so only the tail continuations split them.
+    private static void assertOnlyTailContinuations(ClassDefinition definition, int expected)
+            throws ReflectiveOperationException
+    {
+        ClassModel model = definition.build();
+        assertThat(StatementPlanner.plan(model, SPLITTING_POLICY, Set.of(), true).generatedMethods())
+                .isNotEmpty()
+                .allSatisfy(name -> assertThat(name).containsAnyOf("$tail$", "$segment$"));
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget())
+                .policy(SPLITTING_POLICY)
+                .compileUnit(model);
+        assertThat(definer.defineUnit(unit).primaryClass().getMethod("evaluate").invoke(null)).isEqualTo(expected);
     }
 
     @Test

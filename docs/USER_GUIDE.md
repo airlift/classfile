@@ -821,6 +821,8 @@ classes that were not present in the logical model. The compiler performs:
 - extraction of normally completing scoped blocks containing local declarations and
   `if/else`, while preserving captured-reference mutations;
 - boolean continuation helpers for repeated early-false returns;
+- tail continuation chains that move the rest of a method body, including loops,
+  `switch`, `try`, and early returns, into helpers that return the method's result;
 - static extraction of constructor expressions both before receiver initialization
   and after it; completed-model validation prevents pre-initialization receiver capture;
 - readable helper naming derived from the logical method and descriptions;
