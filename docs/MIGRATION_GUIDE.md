@@ -646,6 +646,8 @@ The physical planner can then:
 - extract safe sequential statement regions into methods;
 - carry zero or one live result across an extracted region;
 - create boolean continuation helpers for repeated early returns;
+- move the rest of a method body, including loops and exception regions, into tail
+  continuation helpers;
 - extract constructor argument expressions that do not use the uninitialized
   receiver;
 - partition generated helpers into companion classes under method-count and
@@ -711,7 +713,9 @@ limits are:
 - a statement region with several live outputs is not automatically converted into
   a state carrier;
 - complex exception regions, loops, non-local control transfers, receiver-sensitive
-  constructor code, and caller-sensitive operations may pin a region;
+  constructor code, and caller-sensitive operations may pin a region in the middle of
+  a method, although a tail continuation can move such a region with everything after
+  it;
 - a single indivisible operation can still exceed a hard limit;
 - the compiler does not synthesize arbitrary object graphs or cyclic mutable linkage
   protocols.
