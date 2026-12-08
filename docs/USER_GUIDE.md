@@ -824,6 +824,8 @@ classes that were not present in the logical model. The compiler performs:
 - continuations that move chunks of a method body, including loops, `switch`, `try`,
   and early returns, into helpers called in sequence or nested as a chain that returns
   the method's result;
+- key-range splitting of large `int` switches whose cases all return or throw, or
+  that complete normally without writing earlier locals;
 - static extraction of constructor expressions both before receiver initialization
   and after it; completed-model validation prevents pre-initialization receiver capture;
 - readable helper naming derived from the logical method and descriptions;

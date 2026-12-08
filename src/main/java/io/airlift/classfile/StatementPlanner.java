@@ -52,6 +52,9 @@ final class StatementPlanner
     private static final int MIN_COMPLEX_INVOCATIONS_PER_BLOCK = 2;
     private static final int MAX_CONTINUATION_DEPTH = 256;
     private static final int MIN_FINAL_CHUNK_BUDGET_DIVISOR = 8;
+    private static final int SWITCH_DISPATCH_FANOUT = 16;
+    // a lookupswitch entry is 8 bytes and each case ends in a 3-byte goto; neither is in a case body's estimate
+    private static final int SWITCH_ENTRY_ESTIMATE = 11 * REGION_ESTIMATE_TO_CODE_BUDGET_RATIO;
 
     private StatementPlanner() {}
 
@@ -108,6 +111,7 @@ final class StatementPlanner
         private final ArrayList<String> names = new ArrayList<>();
         private final Set<String> usedMethodNames;
         private int nextHelper;
+        private int nextSwitchKey;
 
         private Planner(
                 ClassDesc owner,
@@ -169,6 +173,18 @@ final class StatementPlanner
                 complexBlocks = analysis.complexScopedBlocks();
                 if (!ordinaryPlanning && !complexBlocks) {
                     return plannedMethod;
+                }
+            }
+            if (ordinaryPlanning) {
+                CodeBlock switchBody = extractSwitchRanges(plannedMethod, plannedMethod.body());
+                if (different(switchBody, plannedMethod.body())) {
+                    plannedMethod = copy(plannedMethod, switchBody);
+                    analysis = analyze(switchBody);
+                    ordinaryPlanning = analysis.estimate() > triggerBudget;
+                    complexBlocks = analysis.complexScopedBlocks();
+                    if (!ordinaryPlanning && !complexBlocks) {
+                        return plannedMethod;
+                    }
                 }
             }
             CodeBlock body = extract(plannedMethod, List.of(), !ordinaryPlanning);
@@ -828,6 +844,181 @@ final class StatementPlanner
             return helpers.size() == helperCount ? body : body.withStatements(result);
         }
 
+        // Splits an oversized top-level int `switch` into helpers that each hold a contiguous key range,
+        // reached through a tree of key comparisons. Each range helper repeats the small default, so keys
+        // between cases behave as before. Applies to a switch whose cases and default all return or throw,
+        // or that completes normally without returning or writing a local declared before it.
+        private CodeBlock extractSwitchRanges(MethodDefinition.Model method, CodeBlock body)
+        {
+            List<Statement> statements = body.statements();
+            // A label or jump elsewhere in the body would be left behind in a helper, or would skip an
+            // assignment that the planner counts.
+            if (statements.stream().noneMatch(statement -> statement instanceof SwitchStatement value && ExpressionPlanner.estimate(value) > regionBudget) ||
+                    statements.stream().anyMatch(StatementPlanner::containsRawJump)) {
+                return body;
+            }
+            ArrayList<Statement> result = new ArrayList<>(statements.size());
+            boolean changed = false;
+            for (Statement statement : statements) {
+                if (statement instanceof SwitchStatement value && ExpressionPlanner.estimate(value) > regionBudget) {
+                    Optional<List<Statement>> replacement = splitSwitch(method, body, result, value);
+                    if (replacement.isPresent()) {
+                        result.addAll(replacement.orElseThrow());
+                        changed = true;
+                        continue;
+                    }
+                }
+                result.add(statement);
+            }
+            return changed ? body.withStatements(result) : body;
+        }
+
+        // `prefix` holds the statements already emitted before the switch.
+        private Optional<List<Statement>> splitSwitch(MethodDefinition.Model method, CodeBlock body, List<Statement> prefix, SwitchStatement value)
+        {
+            // shortcut: only int selectors, and defaults that are small and declare no locals; widen when workloads need it
+            LinkedHashSet<Variable> defaultDeclarations = new LinkedHashSet<>();
+            collectDeclarations(value.defaultCase(), defaultDeclarations);
+            int defaultEstimate = ExpressionPlanner.estimate(value.defaultCase());
+            if (!value.expression().type().equals(ConstantDescs.CD_int) ||
+                    value.cases().size() < 2 ||
+                    !defaultDeclarations.isEmpty() ||
+                    defaultEstimate > regionBudget / 4 ||
+                    containsRawJump(value)) {
+                return Optional.empty();
+            }
+            boolean abrupt = value.cases().stream().allMatch(item -> endsAbruptly(item.body())) && endsAbruptly(value.defaultCase());
+            if (abrupt && hiddenClass && referencesOwner(method.returnType())) {
+                return Optional.empty();
+            }
+            if (!abrupt) {
+                Set<Variable> declaredBefore = new LinkedHashSet<>();
+                for (Statement statement : prefix) {
+                    switch (statement) {
+                        case Statements.Declaration declaration -> declaredBefore.add(declaration.variable());
+                        case Statements.InitializedDeclaration declaration -> declaredBefore.add(declaration.variable());
+                        default -> {}
+                    }
+                }
+                if (containsReturn(value) || writtenVariables(value).stream().anyMatch(declaredBefore::contains)) {
+                    return Optional.empty();
+                }
+            }
+            int helperMark = helpers.size();
+            ArrayList<Statement> staged = new ArrayList<>(prefix);
+            Variable key = new Variable("switchKey" + ++nextSwitchKey, ConstantDescs.CD_int, body.scope());
+            Statement keyDeclaration = new Statements.InitializedDeclaration(key, value.expression());
+            staged.add(keyDeclaration);
+
+            // leaves: contiguous key ranges, each a switch over its own cases
+            ArrayList<SwitchCallee> callees = new ArrayList<>();
+            List<SwitchStatement.Case> cases = value.cases();
+            int from = 0;
+            while (from < cases.size()) {
+                int to = from;
+                long estimate = defaultEstimate;
+                while (to < cases.size()) {
+                    int candidateEstimate = SWITCH_ENTRY_ESTIMATE + ExpressionPlanner.estimate(cases.get(to).body());
+                    if (to > from && estimate + candidateEstimate > regionBudget) {
+                        break;
+                    }
+                    estimate += candidateEstimate;
+                    to++;
+                }
+                Optional<BytecodeExpression> call = defineSwitchHelper(method, body, staged, List.of(value.rewrite(key, cases.subList(from, to), value.defaultCase())), abrupt);
+                if (call.isEmpty()) {
+                    return rollBack(helperMark);
+                }
+                callees.add(new SwitchCallee(to == cases.size() ? Integer.MAX_VALUE : cases.get(to - 1).key(), call.orElseThrow()));
+                from = to;
+            }
+
+            // dispatchers: group callees until one chain of comparisons and calls fits in a region
+            int compareEstimate = ExpressionPlanner.estimate(key.lessThanOrEqual(BytecodeExpressions.constantInt(0)));
+            int callEstimate = callees.stream().mapToInt(callee -> ExpressionPlanner.estimate(callee.call())).max().orElse(0) + compareEstimate;
+            int groupSize = Math.max(2, Math.min(SWITCH_DISPATCH_FANOUT, regionBudget / Math.max(1, callEstimate)));
+            while (callees.size() > groupSize) {
+                ArrayList<SwitchCallee> grouped = new ArrayList<>();
+                for (int start = 0; start < callees.size(); start += groupSize) {
+                    List<SwitchCallee> group = callees.subList(start, Math.min(callees.size(), start + groupSize));
+                    if (group.size() == 1) {
+                        grouped.add(group.getFirst());
+                        continue;
+                    }
+                    Optional<BytecodeExpression> call = defineSwitchHelper(method, body, staged, switchChain(key, group, abrupt, method.returnType()), abrupt);
+                    if (call.isEmpty()) {
+                        return rollBack(helperMark);
+                    }
+                    grouped.add(new SwitchCallee(group.getLast().upper(), call.orElseThrow()));
+                }
+                callees = grouped;
+            }
+            ArrayList<Statement> dispatch = new ArrayList<>();
+            dispatch.add(keyDeclaration);
+            dispatch.addAll(switchChain(key, callees, abrupt, method.returnType()));
+            return Optional.of(dispatch);
+        }
+
+        private Optional<List<Statement>> rollBack(int helperMark)
+        {
+            helpers.subList(helperMark, helpers.size()).clear();
+            names.subList(helperMark, names.size()).clear();
+            return Optional.empty();
+        }
+
+        // Defines a helper running `content`, which a switch that completes normally ends with a void return.
+        private Optional<BytecodeExpression> defineSwitchHelper(MethodDefinition.Model method, CodeBlock body, List<Statement> staged, List<Statement> content, boolean abrupt)
+        {
+            ArrayList<Statement> synthetic = new ArrayList<>(staged);
+            int start = synthetic.size();
+            synthetic.addAll(content);
+            Optional<ChunkEntry> found = chunkEntry(method, synthetic, start, synthetic.size(), variable -> isAssignedAtTopLevel(staged, variable));
+            if (found.isEmpty()) {
+                return Optional.empty();
+            }
+            ChunkEntry entry = found.orElseThrow();
+            ArrayList<Statement> chunk = new ArrayList<>();
+            entry.redeclared().forEach(variable -> chunk.add(new Statements.Declaration(variable)));
+            chunk.addAll(content);
+            if (!abrupt) {
+                chunk.add(new Statements.Expression(BytecodeExpressions.ret()));
+            }
+            Continuation target = defineChunkHelper(method, "switch", abrupt ? method.returnType() : CD_void, entry, body.withStatements(chunk), false);
+            return Optional.of(invokeChunk(target, entry));
+        }
+
+        // Dispatches on `key` to the callee whose range contains it. A switch whose cases all return or
+        // throw returns each call; one that completes normally runs exactly one call and continues.
+        private static List<Statement> switchChain(Variable key, List<SwitchCallee> callees, boolean abrupt, ClassDesc returnType)
+        {
+            if (abrupt) {
+                ArrayList<Statement> statements = new ArrayList<>();
+                for (SwitchCallee callee : callees.subList(0, callees.size() - 1)) {
+                    statements.add(IfStatement.builder()
+                            .condition(key.lessThanOrEqual(BytecodeExpressions.constantInt(callee.upper())))
+                            .then(callThenReturn(callee.call(), returnType))
+                            .build());
+                }
+                statements.addAll(callThenReturn(callees.getLast().call(), returnType).statements());
+                return statements;
+            }
+            Statement chain = new Statements.Expression(callees.getLast().call());
+            for (int index = callees.size() - 2; index >= 0; index--) {
+                chain = IfStatement.builder()
+                        .condition(key.lessThanOrEqual(BytecodeExpressions.constantInt(callees.get(index).upper())))
+                        .then(new Statements.Expression(callees.get(index).call()))
+                        .otherwise(chain)
+                        .build();
+            }
+            return List.of(chain);
+        }
+
+        // The call followed by the return of its value, or by a void return.
+        private static CodeBlock callThenReturn(BytecodeExpression call, ClassDesc returnType)
+        {
+            return returnType.equals(CD_void) ? CodeBlock.block(call, BytecodeExpressions.ret()) : CodeBlock.block(call.ret());
+        }
+
         // Appends chunks from cuts[first] to the end of the body to `emitted`, whose variables in
         // `assignedAtStart` are definitely assigned before its first statement.
         // Returns the number of tail helpers, which is the added nesting depth, with `depth` already above. A dry run defines no helpers.
@@ -883,13 +1074,7 @@ final class StatementPlanner
                 }
                 Continuation target = defineChunkHelper(method, "tail", method.returnType(), entry, body.withStatements(chunk), dryRun);
                 BytecodeExpression call = invokeChunk(target, entry);
-                if (method.returnType().equals(CD_void)) {
-                    emitted.add(new Statements.Expression(call));
-                    emitted.add(new Statements.Expression(BytecodeExpressions.ret()));
-                }
-                else {
-                    emitted.add(new Statements.Expression(call.ret()));
-                }
+                emitted.addAll(callThenReturn(call, method.returnType()).statements());
                 return nested + 1;
             }
             return 0;
@@ -1387,6 +1572,8 @@ final class StatementPlanner
 
         private record ChunkEntry(List<LocalValue> locals, Optional<Variable> receiver, List<Variable> redeclared) {}
 
+        private record SwitchCallee(int upper, BytecodeExpression call) {}
+
         private record SegmentPlan(ChunkEntry entry, Optional<Variable> output, List<Variable> declaredLater, int callEstimate) {}
 
         private record BodyAnalysis(int estimate, boolean complexScopedBlocks) {}
@@ -1874,12 +2061,16 @@ final class StatementPlanner
         return gotoFound || !loops.containsAll(targets);
     }
 
-    // True when the statement always ends in a return or throw, so code after it cannot run.
+    // True when the statement never completes normally: it returns or throws on every path, so code after it
+    // cannot run.
     private static boolean endsAbruptly(Statement statement)
     {
         return switch (statement) {
-            case CodeBlock block -> !block.statements().isEmpty() && endsAbruptly(block.statements().getLast());
+            case CodeBlock block -> block.statements().stream().anyMatch(StatementPlanner::endsAbruptly);
             case IfStatement value -> endsAbruptly(value.ifTrue()) && endsAbruptly(value.ifFalse());
+            case SwitchStatement value -> value.cases().stream().allMatch(item -> endsAbruptly(item.body())) && endsAbruptly(value.defaultCase());
+            case TryCatch value -> value.finallyBlock().map(StatementPlanner::endsAbruptly).orElse(false) ||
+                    (endsAbruptly(value.tryBlock()) && value.catches().stream().allMatch(item -> endsAbruptly(item.body())));
             case Statements.Expression value -> endsAbruptly(value.expression());
             case CoreExpression core -> ModelValidator.isReturn(core.node()) ||
                     (core.node() instanceof ExpressionNode.Adapter adapter && adapter.keyword().equals("throw"));
