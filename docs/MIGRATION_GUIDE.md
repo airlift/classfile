@@ -715,7 +715,8 @@ limits are:
 - complex exception regions, loops, non-local control transfers, receiver-sensitive
   constructor code, and caller-sensitive operations may pin a region in the middle of
   a method, although in ordinary methods a continuation can move a whole loop or
-  exception region as a segment or together with everything after it;
+  exception region as a segment or together with everything after it, and an eligible
+  large top-level `int` switch is split by key range;
 - a single indivisible operation can still exceed a hard limit;
 - the compiler does not synthesize arbitrary object graphs or cyclic mutable linkage
   protocols.

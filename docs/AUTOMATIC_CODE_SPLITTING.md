@@ -327,7 +327,8 @@ exact physical boundary is not a public contract.
 The planner scans the top-level statements in the method body. It recognizes
 sequential expression regions, ordered early-boolean-return regions, and eligible nested
 `CodeBlock` regions. Other structured statements remain in place, although their
-nested expressions may already have been split by the expression pass. If the method
+nested expressions may already have been split by the expression pass. A large
+top-level `switch` is the exception and is split by key range. If the method
 is still above the budget afterwards, general continuations cut the remaining
 top-level body into helpers that are called in sequence or nested as a chain.
 
@@ -523,20 +524,59 @@ if (!identical$conditions$1(arguments)) {
 The transformation preserves declaration scope, evaluation and exception order, and
 early return behavior.
 
+### Large Switches
+
+A top-level `switch` over an `int` selector that is too large for one region is split
+by key range. The selector is evaluated once into a local. The cases, which are already
+sorted by key, are grouped into contiguous ranges, and each range becomes a helper
+holding a `switch` over only those cases. The caller compares the key against range
+bounds and calls one helper:
+
+```java
+int switchKey1 = selector;
+if (switchKey1 <= 699) {
+    return evaluate$switch$1(switchKey1, arguments);
+}
+return evaluate$switch$2(switchKey1, arguments);
+```
+
+Ranges are sized by the estimated size of their cases, including the jump-table entry
+that each case adds. When there are more ranges than fit in one region, dispatcher
+helpers hold the comparisons for groups of ranges (at most 16, fewer when the calls
+carry many locals). The calls nest, but only one level per group, so the depth is
+logarithmic in the number of ranges and the 256-helper bound is never close.
+
+Every range helper repeats the default block, so keys between cases behave as before.
+A switch is therefore split only when its default declares no locals and its estimate
+is at most a quarter of the region budget. It must also fit one of two shapes:
+
+- every case and the default return or throw on every path, which includes a `try`,
+  nested `switch`, or `if` whose arms all do;
+- no case or default returns, and none writes a local declared before the switch.
+  Control then continues after the switch. Locals declared inside a case are fine.
+
+A switch is left unsplit when it has another selector type, when the method body has
+a label or jump anywhere, when it mixes returning and completing cases, or when the
+helpers cannot be called safely: a carried local may be unassigned, a hidden class
+would need an owner-typed local or return type in a descriptor, or the carried values
+exceed 255 slots. Only top-level statements of a method body are considered. Nested
+switches, such as an outer switch over inner switches, are the likely next step;
+today only the outer switch is split.
+
 ### Structured Control Flow
 
 The statement planner does not extract an arbitrary `if`, loop, `switch`, `try`,
-catch, or `finally` region from the middle of a method. An `if` may move as part of an
+catch, or `finally` region from the middle of a method, except that an eligible
+top-level `switch` is split by key range. An `if` may move as part of an
 eligible normally completing scoped block or an ordered scoped early-boolean-return
 region. Any top-level structure may move whole into a general continuation, either
 as a segment called in sequence or as a tail helper together with everything after it.
 Explicit labels and jumps prevent general continuations. Expression planning can still
-reduce large conditions, selectors,
-updates, and values nested inside any structure.
+reduce large conditions, selectors, updates, and values nested inside any structure.
 
 This conservative boundary avoids inventing a protocol for non-local exits or moving
 code across exception handlers. A single top-level control structure is never divided,
-so a method dominated by one may remain above the target and produce a warning, or may
+except for the `switch` split above, so a method dominated by one may remain above the target and produce a warning, or may
 fail if it exceeds the hard limit.
 
 ## Companion Classes
@@ -625,7 +665,8 @@ Generated method names are derived from the logical method:
 - `evaluate$segment$1` for a general continuation segment called in sequence;
 - `evaluate$tail$1` for a general tail continuation helper;
 - `evaluate$blocks$1` for a scoped-block helper;
-- `evaluate$branches$1` for an extracted `if` branch.
+- `evaluate$branches$1` for an extracted `if` branch;
+- `evaluate$switch$1` for a key-range switch helper or dispatcher.
 
 Characters that are not Java identifier parts are replaced with underscores, so a
 constructor helper begins with `_init_$expression$`.
@@ -719,8 +760,9 @@ Whole loops, exception regions, and switches are extracted only into general tai
 continuations, and only when they are top-level statements of the method body. Methods
 with explicit labels or jumps are not cut. An `if/else` may otherwise move only as
 part of an eligible normally completing scoped block or an ordered scoped
-early-boolean-return region. A single structure is never divided. Large expressions
-inside it can still split.
+early-boolean-return region. A single structure is never divided, except that an
+eligible top-level `switch` is split by key range (see Large Switches). Large
+expressions inside it can still split.
 
 ### Class Sharding Constraints
 
@@ -772,8 +814,8 @@ The main executable splitting examples are:
 - `TestScopedBlockOutputSplitting.testTrailingScopedBlocksWithMultipleOutputsSplit`;
 - `TestScopedBlockOutputSplitting.testMultiOutputContinuationHelpersCanBeSharded`;
 - `TestTailContinuationSplitting.testLoopsAndEarlyReturnsMoveIntoContinuations`;
--
-  `TestTailContinuationSplitting.testVoidInstanceMethodWithTryCatchMovesIntoContinuations`;
+- `TestTailContinuationSplitting.testVoidInstanceMethodWithTryCatchMovesIntoContinuations`;
+- `TestSwitchRangeSplitting.testSwitchWhoseCasesReturnSplitsIntoRanges`;
 - `TestScopedConditionSplitting.testScopedEarlyReturnConditionsSplit`;
 - `TestHiddenClassReceiverSplitting.testScopedConditionHelperUsesHiddenReceiver`.
 
