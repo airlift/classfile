@@ -1435,20 +1435,53 @@ class TestRuntimeDefiners
         assertThat(boundHandle.type()).isEqualTo(DescriptorUtils.methodType(identity.type()));
         assertThat(boundHandle).hasToString("boundMethodHandle" + DescriptorUtils.methodType(identity.type()).descriptorString());
         apply.body().ret(boundHandle.invoke(value));
-        ClassModel definition = classDefinition.build();
+
         HiddenValue input = new HiddenValue(11);
+        BoundMethodHandle constant = boundMethodHandle(MethodHandles.constant(HiddenValue.class, input));
+        classDefinition.method("constant", Object.class).access(PUBLIC, STATIC).body().ret(constant.invoke());
+        ClassModel definition = classDefinition.build();
 
         Class<?> standard = StandardClassDefiner.builder(getClass().getClassLoader())
                 .build()
                 .defineClass(definition);
         assertThat(standard.getMethod("apply", Object.class).invoke(null, input)).isSameAs(input);
+        assertThat(standard.getMethod("constant").invoke(null)).isSameAs(input);
 
         MethodHandles.Lookup hidden = HiddenClassDefiner.builder(MethodHandles.lookup())
                 .build()
                 .defineClass(definition);
         assertThat(hidden.findStatic(hidden.lookupClass(), "apply", MethodType.methodType(Object.class, Object.class)).invoke(input))
                 .isSameAs(input);
+        assertThat(hidden.findStatic(hidden.lookupClass(), "constant", MethodType.methodType(Object.class)).invoke()).isSameAs(input);
         assertThat(boundMethodHandle(identity).invoke(value).toString()).isEqualTo("boundMethodHandle(value)");
+    }
+
+    @Test
+    void testBoundMethodHandleReusesBindingsPerAdaptedSignature()
+            throws ReflectiveOperationException
+    {
+        BoundMethodHandle concat = boundMethodHandle(MethodHandles.lookup().findVirtual(
+                String.class, "concat", MethodType.methodType(String.class, String.class)));
+        Parameter left = arg("left", Object.class);
+        Parameter right = arg("right", Object.class);
+        ClassDefinition definition = ClassDefinition.define(generatedClass("BoundSignatures")).access(PUBLIC, FINAL);
+        CodeBlock.Builder body = definition.method("format", String.class, left, right).access(PUBLIC, STATIC).body();
+        // Interleave the adapted signatures so the second (String, Object) call cannot reuse the last asType adapter.
+        Variable prefix = body.declare("prefix", concat.invoke(constantString("left="), left).cast(Object.class));
+        body.ret(concat.invoke(
+                concat.invoke(prefix, constantString(", ")),
+                concat.invoke(constantString("right="), right)));
+
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        CompiledClass compiled = ClassCompiler.forTarget(definer.compilationTarget()).compileClass(definition.build());
+        assertThat(compiled.runtimeData().bindings())
+                .extracting(binding -> ((MethodHandle) binding).type())
+                .containsExactlyInAnyOrder(
+                        MethodType.methodType(String.class, String.class, String.class),
+                        MethodType.methodType(String.class, Object.class, String.class),
+                        MethodType.methodType(String.class, String.class, Object.class));
+        Class<?> generated = definer.defineCompiledClass(compiled);
+        assertThat(generated.getMethod("format", Object.class, Object.class).invoke(null, "a", "b")).isEqualTo("left=a, right=b");
     }
 
     @Test
