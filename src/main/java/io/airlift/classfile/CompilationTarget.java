@@ -15,12 +15,9 @@ package io.airlift.classfile;
 
 import java.lang.classfile.ClassHierarchyResolver;
 import java.lang.constant.ClassDesc;
-import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
 import java.lang.reflect.Modifier;
 import java.util.Arrays;
-import java.util.List;
 import java.util.Optional;
 
 import static io.airlift.classfile.Identity.same;
@@ -182,49 +179,9 @@ public final class CompilationTarget
         return Optional.of("type %s is not accessible from %s: %s".formatted(type.displayName(), description, resolution.problem()));
     }
 
-    AdaptedMethodHandle adapt(MethodHandle handle, List<ClassDesc> argumentTypes, ClassDesc generatedType, String location)
+    boolean isAccessible(Class<?> type, ClassDesc generatedType)
     {
-        requireNonNull(handle, "handle is null");
-        MethodType originalType = handle.type();
-        MethodType adaptedType = adaptedType(originalType, argumentTypes, generatedType);
-        try {
-            // A varargs collector would collect a trailing array argument instead of passing it through.
-            return new AdaptedMethodHandle(handle.asFixedArity().asType(adaptedType), adaptedType);
-        }
-        catch (RuntimeException e) {
-            throw new CompilationException("Unable to adapt bound method handle at %s in %s from %s to %s for %s"
-                    .formatted(location, generatedType.displayName(), originalType, adaptedType, description), e);
-        }
-    }
-
-    /// Returns the signature the generated type invokes a handle of the original type with:
-    /// reference types it cannot name, or that differ from the argument type, become `Object`.
-    MethodType adaptedType(MethodType originalType, List<ClassDesc> argumentTypes, ClassDesc generatedType)
-    {
-        requireNonNull(originalType, "originalType is null");
-        argumentTypes = List.copyOf(requireNonNull(argumentTypes, "argumentTypes is null"));
-        if (argumentTypes.size() != originalType.parameterCount()) {
-            throw new IllegalArgumentException("argumentTypes does not match method handle: " + originalType);
-        }
-        Class<?> returnType = accessibleHandleType(originalType.returnType(), generatedType);
-        Class<?>[] parameterTypes = new Class<?>[originalType.parameterCount()];
-        for (int index = 0; index < parameterTypes.length; index++) {
-            Class<?> originalParameter = originalType.parameterType(index);
-            ClassDesc argumentType = argumentTypes.get(index);
-            parameterTypes[index] = originalParameter.isPrimitive() ||
-                    (DescriptorUtils.classDesc(originalParameter).equals(argumentType) && typeResolver.isAccessible(originalParameter, generatedType))
-                    ? originalParameter
-                    : Object.class;
-        }
-        return MethodType.methodType(returnType, parameterTypes);
-    }
-
-    private Class<?> accessibleHandleType(Class<?> type, ClassDesc generatedType)
-    {
-        if (type.isPrimitive()) {
-            return type;
-        }
-        return typeResolver.isAccessible(type, generatedType) ? type : Object.class;
+        return type.isPrimitive() || type == Object.class || typeResolver.isAccessible(type, generatedType);
     }
 
     private static String identity(Object value)
@@ -239,15 +196,6 @@ public final class CompilationTarget
     public String toString()
     {
         return description;
-    }
-
-    record AdaptedMethodHandle(MethodHandle handle, MethodType type)
-    {
-        AdaptedMethodHandle
-        {
-            requireNonNull(handle, "handle is null");
-            requireNonNull(type, "type is null");
-        }
     }
 
     private record LookupIdentity(Class<?> lookupClass, Class<?> previousLookupClass, int lookupModes, boolean nestmate) {}

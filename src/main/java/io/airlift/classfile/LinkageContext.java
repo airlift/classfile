@@ -362,13 +362,52 @@ final class LinkageContext
         }
     }
 
-    CompilationTarget.AdaptedMethodHandle adapt(MethodHandle handle, List<ClassDesc> argumentTypes, ClassModel definition, String location)
+    MethodHandle adapt(ExpressionNode.BoundMethodHandleInvocation invocation, MethodDefinition.Model method)
     {
-        return target.adapt(handle, argumentTypes, definition.type(), location);
+        // A varargs collector would collect a trailing array argument instead of passing it through.
+        MethodHandle handle = invocation.handle().asFixedArity();
+        MethodType originalType = handle.type();
+        ClassDesc generatedType = method.declaringType();
+        MethodType adaptedType = adaptedType(originalType, invocation.methodType(), invocation.arguments(), generatedType);
+        if (adaptedType.equals(originalType)) {
+            return handle;
+        }
+        try {
+            return handle.asType(adaptedType);
+        }
+        catch (RuntimeException e) {
+            throw new CompilationException("Unable to adapt bound method handle at method %s%s: %s in %s from %s to %s for %s"
+                    .formatted(method.name(), method.methodType().descriptorString(), invocation, generatedType.displayName(), originalType, adaptedType, target), e);
+        }
     }
 
-    MethodType adaptedType(MethodType originalType, List<ClassDesc> argumentTypes, ClassModel definition)
+    /// Bound and placeholder handles use the same call-site signature. Reference types that
+    /// the generated class cannot name or that differ from the argument type become `Object`.
+    MethodType adaptedType(MethodType originalType, MethodTypeDesc descriptor, List<BytecodeExpression> arguments, ClassDesc generatedType)
     {
-        return target.adaptedType(originalType, argumentTypes, definition.type());
+        if (arguments.size() != originalType.parameterCount()) {
+            throw new IllegalArgumentException("arguments do not match method handle: " + originalType);
+        }
+        Class<?> returnType = target.isAccessible(originalType.returnType(), generatedType) ? originalType.returnType() : Object.class;
+        Class<?>[] parameterTypes = null;
+        for (int index = 0; index < originalType.parameterCount(); index++) {
+            Class<?> parameter = originalType.parameterType(index);
+            if (parameter.isPrimitive() || parameter == Object.class) {
+                continue;
+            }
+            ClassDesc expected = descriptor.parameterType(index);
+            ClassDesc actual = arguments.get(index).type();
+            if (expected.equals(actual) && target.isAccessible(parameter, generatedType)) {
+                continue;
+            }
+            if (parameterTypes == null) {
+                parameterTypes = originalType.parameterArray();
+            }
+            parameterTypes[index] = Object.class;
+        }
+        if (parameterTypes == null) {
+            return returnType == originalType.returnType() ? originalType : originalType.changeReturnType(returnType);
+        }
+        return MethodType.methodType(returnType, parameterTypes);
     }
 }
