@@ -13,6 +13,7 @@
  */
 package io.airlift.classfile;
 
+import java.lang.classfile.ClassFile;
 import java.lang.classfile.attribute.CodeAttribute;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
@@ -38,18 +39,11 @@ public record CompilationReport(CompilationPolicy policy, List<ClassInfo> classe
         warnings = List.copyOf(new LinkedHashSet<>(requireNonNull(warnings, "warnings is null")));
     }
 
-    static CompilationReport measure(CompilationPolicy policy, List<CompiledUnit.Artifact> artifacts, List<CompilationWarning> warnings)
+    static ClassInfo measure(ClassFile classFile, ClassDesc type, byte[] bytes)
     {
-        return new CompilationReport(policy, artifacts.stream()
-                .map(CompiledUnit.Artifact::classInfo)
-                .toList(), warnings);
-    }
-
-    static ClassInfo measure(ClassDesc type, byte[] classfile, java.lang.classfile.ClassModel model)
-    {
+        requireNonNull(classFile, "classFile is null");
         requireNonNull(type, "type is null");
-        requireNonNull(classfile, "classfile is null");
-        requireNonNull(model, "model is null");
+        java.lang.classfile.ClassModel model = classFile.parse(requireNonNull(bytes, "bytes is null"));
         List<MethodInfo> methods = model.methods().stream()
                 .map(method -> {
                     CodeAttribute code = method.code()
@@ -66,7 +60,7 @@ public record CompilationReport(CompilationPolicy policy, List<ClassInfo> classe
                 .toList();
         return new ClassInfo(
                 type,
-                classfile.length,
+                bytes.length,
                 model.constantPool().size(),
                 model.constantPool().bootstrapMethodCount(),
                 model.fields().size(),

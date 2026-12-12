@@ -128,8 +128,8 @@ public final class ClassCompiler
         LinkageContext linkage = new LinkageContext(target, List.of(physicalDefinition));
         ClassFile classFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(linkage.hierarchyResolver()));
         BindingCollector bindings = new BindingCollector();
-        EmittedClass emitted = emitClassfile(physicalDefinition, bindings, classFile, linkage, classData, planned.lambdaImplementations());
-        enforceHardMethodLimit(List.of(emitted.classInfo()));
+        EmittedClass emitted = emitClassfile(physicalDefinition, bindings, classFile, linkage, planned.lambdaImplementations(), false);
+        emitted.classInfo().ifPresent(this::enforceHardMethodLimit);
         return new CompiledClass(
                 target,
                 physicalDefinition.type(),
@@ -188,8 +188,8 @@ public final class ClassCompiler
                     bindings,
                     classFile,
                     linkage,
-                    classData,
-                    lambdaImplementations.getOrDefault(definition.type(), Set.of()));
+                    lambdaImplementations.getOrDefault(definition.type(), Set.of()),
+                    true);
             artifacts.add(new CompiledUnit.Artifact(
                     definition.type(),
                     emitted.classfile(),
@@ -197,7 +197,7 @@ public final class ClassCompiler
                     bindings.bindings(),
                     emitted.classDataTypes(),
                     emitted.lambdaFactoryRequired(),
-                    emitted.classInfo()));
+                    emitted.classInfo().orElseThrow()));
         }
         ArrayList<CompilationWarning> warnings = new ArrayList<>();
         if (policy.jitThresholdFallback()) {
@@ -206,15 +206,20 @@ public final class ClassCompiler
                     primary.type().displayName(),
                     "HugeMethodLimit is not observable on this JVM; using the 8,000-byte HotSpot fallback with a 10% safety margin"));
         }
-        CompilationReport measured = enforceHardMethodLimit(artifacts, warnings);
-        measured.classes().forEach(classInfo -> classInfo.methods().stream()
-                .filter(method -> method.codeBytes() > policy.targetMethodCodeLimit())
-                .forEach(method -> warnings.add(new CompilationWarning(
-                        CompilationWarning.Category.HUGE_METHOD,
-                        classInfo.type().displayName() + "." + method.name() + method.type().descriptorString(),
-                        "Emitted method is %s bytes, above the %s-byte optimizing-compilation target"
-                                .formatted(method.codeBytes(), policy.targetMethodCodeLimit())))));
-        return new CompiledUnit(target, primary.type(), artifacts, new CompilationReport(policy, measured.classes(), warnings));
+        List<CompilationReport.ClassInfo> classes = artifacts.stream().map(CompiledUnit.Artifact::classInfo).toList();
+        for (CompilationReport.ClassInfo classInfo : classes) {
+            enforceHardMethodLimit(classInfo);
+            for (CompilationReport.MethodInfo method : classInfo.methods()) {
+                if (method.codeBytes() > policy.targetMethodCodeLimit()) {
+                    warnings.add(new CompilationWarning(
+                            CompilationWarning.Category.HUGE_METHOD,
+                            classInfo.type().displayName() + "." + method.name() + method.type().descriptorString(),
+                            "Emitted method is %s bytes, above the %s-byte optimizing-compilation target"
+                                    .formatted(method.codeBytes(), policy.targetMethodCodeLimit())));
+                }
+            }
+        }
+        return new CompiledUnit(target, primary.type(), artifacts, new CompilationReport(policy, classes, warnings));
     }
 
     private PlannedDefinition plan(ClassModel definition)
@@ -269,32 +274,24 @@ public final class ClassCompiler
                     bindings,
                     classFile,
                     linkage,
-                    classData,
-                    lambdaImplementations.getOrDefault(definition.type(), Set.of()));
+                    lambdaImplementations.get(definition.type()),
+                    false);
             classfiles.put(definition.type(), emitted.classfile());
             classDataTypes.addAll(emitted.classDataTypes());
-            classInfos.add(emitted.classInfo());
+            emitted.classInfo().ifPresent(classInfos::add);
         }
-        enforceHardMethodLimit(classInfos);
+        classInfos.forEach(this::enforceHardMethodLimit);
         return new CompiledClassBundle(target, classfiles, new RuntimeData(classData, bindings.values()), classDataTypes);
     }
 
-    private void enforceHardMethodLimit(List<CompilationReport.ClassInfo> classes)
+    private void enforceHardMethodLimit(CompilationReport.ClassInfo classInfo)
     {
-        classes.forEach(classInfo -> classInfo.methods().stream()
-                .filter(method -> method.codeBytes() > policy.hardMethodCodeLimit())
-                .findFirst()
-                .ifPresent(method -> {
-                    throw new CompilationException("Generated method %s.%s%s is %s bytes, above the configured hard limit of %s bytes"
-                            .formatted(classInfo.type().displayName(), method.name(), method.type().descriptorString(), method.codeBytes(), policy.hardMethodCodeLimit()));
-                }));
-    }
-
-    private CompilationReport enforceHardMethodLimit(List<CompiledUnit.Artifact> artifacts, List<CompilationWarning> warnings)
-    {
-        CompilationReport measured = CompilationReport.measure(policy, artifacts, warnings);
-        enforceHardMethodLimit(measured.classes());
-        return measured;
+        for (CompilationReport.MethodInfo method : classInfo.methods()) {
+            if (method.codeBytes() > policy.hardMethodCodeLimit()) {
+                throw new CompilationException("Generated method %s.%s%s is %s bytes, above the configured %s-byte hard limit"
+                        .formatted(classInfo.type().displayName(), method.name(), method.type().descriptorString(), method.codeBytes(), policy.hardMethodCodeLimit()));
+            }
+        }
     }
 
     private EmittedClass emitClassfile(
@@ -302,27 +299,32 @@ public final class ClassCompiler
             BindingCollector bindings,
             ClassFile classFile,
             LinkageContext linkage,
-            Optional<Object> classData,
-            Set<HiddenClassLinkage.MethodReference> lambdaImplementations)
+            Set<HiddenClassLinkage.MethodReference> lambdaImplementations,
+            boolean measureForReport)
     {
         try {
             linkage.requireGeneratedType(definition.type());
             Set<ClassDesc> classDataTypes = LinkageValidator.validate(definition, linkage, classData);
             byte[] classfile = buildClassfile(definition, bindings, classFile, linkage, Map.of());
-            java.lang.classfile.ClassModel parsedClassfile = classFile.parse(classfile);
-            CompilationReport.ClassInfo classInfo = CompilationReport.measure(definition.type(), classfile, parsedClassfile);
 
-            Map<HiddenClassLinkage.MethodReference, Integer> lambdaBoundaryPadding = lambdaBoundaryPadding(classInfo, lambdaImplementations);
-            if (!lambdaBoundaryPadding.isEmpty()) {
-                classfile = buildClassfile(definition, bindings, classFile, linkage, lambdaBoundaryPadding);
-                parsedClassfile = classFile.parse(classfile);
-                classInfo = CompilationReport.measure(definition.type(), classfile, parsedClassfile);
+            // The JDK builder enforces the JVM code length limit. Only a report or a lower
+            // configured hard limit needs final sizes, even when hidden lambda targets need padding.
+            boolean measureFinalClass = measureForReport || policy.hardMethodCodeLimit() < CompilationPolicy.JVM_METHOD_CODE_LIMIT;
+            Optional<CompilationReport.ClassInfo> classInfo = Optional.empty();
+            if (!lambdaImplementations.isEmpty() && policy.frequentInlineSize() < policy.targetMethodCodeLimit()) {
+                CompilationReport.ClassInfo unpadded = CompilationReport.measure(classFile, definition.type(), classfile);
+                Map<HiddenClassLinkage.MethodReference, Integer> padding = lambdaBoundaryPadding(unpadded, lambdaImplementations);
+                if (!padding.isEmpty()) {
+                    classfile = buildClassfile(definition, bindings, classFile, linkage, padding);
+                }
+                else if (measureFinalClass) {
+                    classInfo = Optional.of(unpadded);
+                }
             }
-            return new EmittedClass(
-                    classfile,
-                    classDataTypes,
-                    bindings.lambdaFactoryRequired(),
-                    classInfo);
+            if (measureFinalClass && classInfo.isEmpty()) {
+                classInfo = Optional.of(CompilationReport.measure(classFile, definition.type(), classfile));
+            }
+            return new EmittedClass(classfile, classDataTypes, bindings.lambdaFactoryRequired(), classInfo);
         }
         catch (CompilationException e) {
             throw e;
@@ -351,15 +353,11 @@ public final class ClassCompiler
             CompilationReport.ClassInfo classInfo,
             Set<HiddenClassLinkage.MethodReference> lambdaImplementations)
     {
-        if (lambdaImplementations.isEmpty() || policy.frequentInlineSize() >= policy.targetMethodCodeLimit()) {
-            return Map.of();
-        }
-
         // Small hidden lambda targets must remain inlineable so their captures can be scalar
         // replaced. Targets in the upper half of HotSpot's hot-inlining window are large enough
         // to inflate an already nontrivial consumer compilation, so keep only those as ordinary
-        // compiled method boundaries. Measure emitted Code rather than relying on the planner's
-        // deliberately approximate size estimate.
+        // compiled method boundaries. Use the emitted bytecode length because the planner's
+        // size estimate is deliberately approximate.
         int boundaryTrigger = policy.maxInlineSize() + (policy.frequentInlineSize() - policy.maxInlineSize()) / 2;
         LinkedHashMap<HiddenClassLinkage.MethodReference, Integer> padding = new LinkedHashMap<>();
         for (CompilationReport.MethodInfo method : classInfo.methods()) {
@@ -378,9 +376,9 @@ public final class ClassCompiler
         private final byte[] classfile;
         private final Set<ClassDesc> classDataTypes;
         private final boolean lambdaFactoryRequired;
-        private final CompilationReport.ClassInfo classInfo;
+        private final Optional<CompilationReport.ClassInfo> classInfo;
 
-        private EmittedClass(byte[] classfile, Set<ClassDesc> classDataTypes, boolean lambdaFactoryRequired, CompilationReport.ClassInfo classInfo)
+        private EmittedClass(byte[] classfile, Set<ClassDesc> classDataTypes, boolean lambdaFactoryRequired, Optional<CompilationReport.ClassInfo> classInfo)
         {
             this.classfile = requireNonNull(classfile, "classfile is null");
             this.classDataTypes = Set.copyOf(requireNonNull(classDataTypes, "classDataTypes is null"));
@@ -403,7 +401,7 @@ public final class ClassCompiler
             return lambdaFactoryRequired;
         }
 
-        private CompilationReport.ClassInfo classInfo()
+        private Optional<CompilationReport.ClassInfo> classInfo()
         {
             return classInfo;
         }
