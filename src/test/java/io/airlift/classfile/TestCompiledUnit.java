@@ -671,6 +671,27 @@ class TestCompiledUnit
     }
 
     @Test
+    void testVarargsHandlesReceiveArrayArguments()
+            throws Throwable
+    {
+        MethodHandle asList = MethodHandles.lookup().findStatic(Arrays.class, "asList", MethodType.methodType(List.class, Object[].class));
+        assertThat(asList.isVarargsCollector()).isTrue();
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedVarargsHandles" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        // The argument is a String[] and the handle takes an Object[], so the call site is compiled with an adapted type.
+        Parameter boundValues = arg("values", String[].class);
+        definition.method("bound", List.class, boundValues).access(PUBLIC, STATIC).body()
+                .ret(boundMethodHandle(asList).invoke(boundValues));
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        DefinedUnit defined = definer.defineUnit(ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(definition.build()));
+        String[] argument = {"a", "b"};
+        MethodHandle handle = defined.primaryLookup().orElseThrow()
+                .findStatic(defined.primaryClass(), "bound", MethodType.methodType(List.class, String[].class));
+        assertThat((List<?>) handle.invoke(argument)).isEqualTo(List.of("a", "b"));
+    }
+
+    @Test
     void testGeneratedLinksAreRewrittenThroughoutStructuredCode()
             throws Exception
     {

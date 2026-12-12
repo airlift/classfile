@@ -825,9 +825,11 @@ in the immutable expression. At emission, each inaccessible reference type, or a
 reference type that resolves to a different `Class<?>` identity in the target, is
 replaced by `Object`; argument-side reference types are also erased when the authored
 expression does not carry the exact handle parameter type. The handle is adapted with
-`MethodHandle.asType`, identity-deduplicated for the target signature, and invoked
-with the adapted exact descriptor. The same expression can therefore compile to
-different physical linkage in named and hidden classes without mutation.
+`MethodHandle.asType` as a fixed-arity handle, so a trailing array argument is passed
+through rather than collected into a new array. It is identity-deduplicated for the
+target signature and invoked with the adapted exact descriptor. The same expression
+can therefore compile to different physical linkage in named and hidden classes
+without mutation.
 
 Named classes obtain bindings from their dedicated defining loader. Hidden classes
 obtain the same immutable runtime-data shape through class data. This distinction is

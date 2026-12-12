@@ -184,7 +184,8 @@ public final class CompilationTarget
         }
         MethodType adaptedType = MethodType.methodType(returnType, parameterTypes);
         try {
-            return new AdaptedMethodHandle(handle.asType(adaptedType), adaptedType);
+            // A varargs collector would collect a trailing array argument instead of passing it through.
+            return new AdaptedMethodHandle(handle.asFixedArity().asType(adaptedType), adaptedType);
         }
         catch (RuntimeException e) {
             throw new CompilationException("Unable to adapt bound method handle at %s in %s from %s to %s for %s"
