@@ -19,8 +19,7 @@ import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodType;
-import java.lang.reflect.Modifier;
-import java.util.Arrays;
+import java.lang.reflect.AccessFlag;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -28,11 +27,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 import static io.airlift.classfile.Identity.same;
 import static java.lang.constant.ConstantDescs.CD_Object;
 import static java.lang.reflect.AccessFlag.INTERFACE;
+import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.joining;
@@ -44,6 +45,10 @@ final class LinkageContext
     private final ClassHierarchyResolver hierarchyResolver;
     // Class resolution results for assignability checks, including types that do not resolve.
     private final Map<ClassDesc, Optional<Class<?>>> resolvedClasses = new HashMap<>();
+    private final Map<MethodMemberKey, Boolean> accessibleMethods = new HashMap<>();
+    private final Map<FieldMemberKey, Boolean> accessibleFields = new HashMap<>();
+    private final Map<ConstructorMemberKey, Boolean> accessibleConstructors = new HashMap<>();
+    private final Map<CallerSensitiveMethodKey, Boolean> callerSensitiveMethods = new HashMap<>();
 
     LinkageContext(CompilationTarget target, List<ClassModel> definitions)
     {
@@ -225,57 +230,103 @@ final class LinkageContext
         return resolved;
     }
 
-    boolean isPublicMethod(ClassDesc owner, String name, MethodTypeDesc methodType)
+    /// Returns whether a companion class defined alongside `generatedType` can invoke the method.
+    /// An unresolvable owner counts as inaccessible so the caller stays on the primary class.
+    boolean isAccessibleMethodFromCompanion(ClassDesc owner, String name, MethodTypeDesc methodType, boolean isStatic, ClassDesc generatedType)
     {
-        ClassModel generatedDefinition = generatedDefinitions.get(owner);
-        if (generatedDefinition != null) {
-            return generatedDefinition.methods().stream()
-                    .anyMatch(method -> method.name().equals(name) && method.methodType().equals(methodType) && method.access().contains(PUBLIC));
-        }
-        return target.resolveClass(owner)
-                .stream()
-                .flatMap(type -> Arrays.stream(type.getMethods()))
-                .anyMatch(method -> method.getName().equals(name) && DescriptorUtils.methodType(method).equals(methodType));
+        MethodMemberKey key = new MethodMemberKey(owner, name, methodType, isStatic, generatedType.packageName());
+        return accessibleMethods.computeIfAbsent(key, _ -> checkLoadedOrGenerated(
+                owner,
+                generatedType,
+                (definition, samePackage) -> definition.methods().stream()
+                        .anyMatch(method -> method.name().equals(name) &&
+                                method.methodType().equals(methodType) &&
+                                method.isStatic() == isStatic &&
+                                isGeneratedMemberAccessible(method.access(), samePackage)),
+                resolved -> target.isAccessibleMethodFromCompanion(resolved, name, methodType, isStatic, generatedType)));
     }
 
-    boolean isCallerSensitiveMethod(ClassDesc owner, String name, MethodTypeDesc methodType)
+    /// Returns whether the target resolves to a `@CallerSensitive` boot/platform method.
+    /// An unresolvable owner counts as not caller-sensitive.
+    boolean isCallerSensitiveMethod(ClassDesc owner, String name, MethodTypeDesc methodType, boolean isStatic)
     {
         if (generatedDefinitions.containsKey(owner)) {
             return false;
         }
-        return target.resolveClass(owner)
-                .stream()
-                .flatMap(type -> Arrays.stream(type.getMethods()))
-                .filter(method -> method.getName().equals(name) && DescriptorUtils.methodType(method).equals(methodType))
-                .flatMap(method -> Arrays.stream(method.getDeclaredAnnotations()))
-                .anyMatch(annotation -> annotation.annotationType().getName().equals("jdk.internal.reflect.CallerSensitive"));
+        CallerSensitiveMethodKey key = new CallerSensitiveMethodKey(owner, name, methodType, isStatic);
+        return callerSensitiveMethods.computeIfAbsent(key, _ -> resolveClass(owner)
+                .map(resolved -> target.isCallerSensitiveMethod(resolved, name, methodType, isStatic))
+                .orElse(false));
     }
 
-    boolean isPublicField(ClassDesc owner, String name, ClassDesc fieldType)
+    /// Returns whether a companion class defined alongside `generatedType` can access the field.
+    /// An unresolvable owner counts as inaccessible so the caller stays on the primary class.
+    boolean isAccessibleFieldFromCompanion(ClassDesc owner, String name, ClassDesc fieldType, boolean isStatic, boolean write, ClassDesc generatedType)
+    {
+        FieldMemberKey key = new FieldMemberKey(owner, name, fieldType, isStatic, write, generatedType.packageName());
+        return accessibleFields.computeIfAbsent(key, _ -> checkLoadedOrGenerated(
+                owner,
+                generatedType,
+                (definition, samePackage) -> definition.fields().stream()
+                        .anyMatch(field -> field.name().equals(name) &&
+                                field.type().equals(fieldType) &&
+                                field.isStatic() == isStatic &&
+                                isGeneratedMemberAccessible(field.access(), samePackage)),
+                resolved -> target.isAccessibleFieldFromCompanion(resolved, name, fieldType, isStatic, write, generatedType)));
+    }
+
+    /// Returns whether a companion class defined alongside `generatedType` can invoke the constructor.
+    /// An unresolvable owner counts as inaccessible so the caller stays on the primary class.
+    boolean isAccessibleConstructorFromCompanion(ClassDesc owner, MethodTypeDesc constructorType, ClassDesc generatedType)
+    {
+        ConstructorMemberKey key = new ConstructorMemberKey(owner, constructorType, generatedType.packageName());
+        return accessibleConstructors.computeIfAbsent(key, _ -> checkLoadedOrGenerated(
+                owner,
+                generatedType,
+                (definition, samePackage) -> definition.methods().stream()
+                        .anyMatch(method -> method.isConstructor() &&
+                                method.methodType().equals(constructorType) &&
+                                isGeneratedMemberAccessible(method.access(), samePackage)),
+                resolved -> target.isAccessibleConstructorFromCompanion(resolved, constructorType, generatedType)));
+    }
+
+    private boolean checkLoadedOrGenerated(
+            ClassDesc owner,
+            ClassDesc generatedType,
+            GeneratedMemberCheck generatedCheck,
+            Predicate<Class<?>> loadedCheck)
     {
         ClassModel generatedDefinition = generatedDefinitions.get(owner);
         if (generatedDefinition != null) {
-            return generatedDefinition.fields().stream()
-                    .anyMatch(field -> field.name().equals(name) && field.type().equals(fieldType) && field.access().contains(PUBLIC));
+            boolean samePackage = generatedDefinition.type().packageName().equals(generatedType.packageName());
+            if (!generatedDefinition.access().contains(PUBLIC) && !samePackage) {
+                return false;
+            }
+            return generatedCheck.test(generatedDefinition, samePackage);
         }
-        return target.resolveClass(owner)
-                .stream()
-                .flatMap(type -> Arrays.stream(type.getFields()))
-                .anyMatch(field -> field.getName().equals(name) && DescriptorUtils.classDesc(field.getType()).equals(fieldType));
+        return resolveClass(owner)
+                .map(loadedCheck::test)
+                .orElse(false);
     }
 
-    boolean isPublicConstructor(ClassDesc owner, MethodTypeDesc constructorType)
+    private static boolean isGeneratedMemberAccessible(Set<AccessFlag> access, boolean samePackage)
     {
-        ClassModel generatedDefinition = generatedDefinitions.get(owner);
-        if (generatedDefinition != null) {
-            return generatedDefinition.methods().stream()
-                    .anyMatch(method -> method.name().equals("<init>") && method.methodType().equals(constructorType) && method.access().contains(PUBLIC));
-        }
-        return target.resolveClass(owner)
-                .stream()
-                .flatMap(type -> Arrays.stream(type.getConstructors()))
-                .anyMatch(constructor -> DescriptorUtils.methodType(constructor).equals(constructorType) && Modifier.isPublic(constructor.getModifiers()));
+        return access.contains(PUBLIC) || (samePackage && !access.contains(PRIVATE));
     }
+
+    @FunctionalInterface
+    private interface GeneratedMemberCheck
+    {
+        boolean test(ClassModel definition, boolean samePackage);
+    }
+
+    private record MethodMemberKey(ClassDesc owner, String name, MethodTypeDesc methodType, boolean isStatic, String packageName) {}
+
+    private record CallerSensitiveMethodKey(ClassDesc owner, String name, MethodTypeDesc methodType, boolean isStatic) {}
+
+    private record FieldMemberKey(ClassDesc owner, String name, ClassDesc fieldType, boolean isStatic, boolean write, String packageName) {}
+
+    private record ConstructorMemberKey(ClassDesc owner, MethodTypeDesc constructorType, String packageName) {}
 
     /// Returns why the definition cannot access the type, or empty when it can.
     Optional<String> accessProblem(ClassDesc type, ClassModel definition)

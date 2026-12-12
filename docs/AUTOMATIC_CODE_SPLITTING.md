@@ -587,56 +587,64 @@ fail if it exceeds the hard limit.
 ## Companion Classes
 
 Generated helpers normally remain in the primary physical class. `ClassSharder` moves
-them into synthetic companion classes when either of these planning thresholds is
-exceeded:
+eligible helpers into synthetic companion classes when either of these planning
+thresholds is exceeded:
 
 - more than 96 generated helpers in one class;
-- more than 20,000 estimated constant references across generated helpers.
+- more than 20,000 estimated constant references across the class.
 
-Movable helpers are grouped into companions containing at most 96 helpers and at most
-20,000 estimated constant references. Companion types use a readable source-derived
-name such as `GeneratedStrategy$Generated1`.
+Movable helpers are ordered topologically (callees before callers) and grouped into
+companions containing at most 96 helpers and at most 20,000 estimated constant
+references, except a single larger method. Companion types use a readable
+source-derived name such as `GeneratedStrategy$Generated1`, and moved helpers become
+`public static` synthetic methods on their companion.
 
 These thresholds are conservative planning values, not JVM limits and not public
 binary compatibility promises.
 
 ### Movability
 
-A helper can move only when it is independent of caller identity and of private state
-owned by the logical class. The sharder pins a generated helper that contains:
+A helper can move only when it is independent of caller identity and of state owned by
+the logical class. The sharder pins a generated helper that:
 
-- a field access owned by the logical class;
-- construction of the logical class;
-- a dynamic constant or manually authored `invokedynamic` call site;
-- an invocation of an ordinary method owned by the logical class;
-- `invokespecial`;
-- a JDK caller-sensitive operation, including operations owned by `MethodHandles` or
-  `StackWalker`;
-- a constructor invocation;
-- a try/catch region;
-- a label, jump, `break`, or `continue`.
+- takes more than 254 parameter slots (calling through a linked `MethodHandle` uses one
+  of the JVM's 255 argument slots);
+- accesses a field owned by the logical class;
+- constructs the logical class;
+- uses a raw `invokeDynamic` call site or dynamic constant;
+- invokes a non-candidate method owned by the logical class;
+- uses `invokespecial` or a constructor invocation;
+- uses a member that a companion cannot access, such as a cross-package `protected`
+  member or a private member outside a `NESTMATE` nest (same-package non-private
+  members, `NESTMATE` private members, and array `clone()` remain movable);
+- calls a caller-sensitive operation: `StackWalker`, `MethodHandles.lookup`, or a
+  `@CallerSensitive` boot/platform method.
 
-Movability is checked recursively through nested statements and synthetic-expression
-expansions.
+Method-local control flow — including `try`/`catch`, labels, jumps, `break`, and
+`continue` — does not pin a helper. Movability is checked recursively through nested
+statements and synthetic-expression expansions.
 
 For hidden-class compilation, a helper is also pinned when its descriptor, local
 types, expression metadata, or constant descriptors refer symbolically to the logical
 hidden class. Hidden classes cannot be resolved by their authored binary name from a
-separately defined companion. Helpers with authored generic signatures, exceptions,
-or annotations are conservatively pinned because those metadata structures can carry
-the same kind of symbolic reference.
+separately defined companion. Helpers with authored generic signatures or annotations
+are conservatively pinned because those metadata structures can carry the same kind of
+symbolic reference.
 
-Dynamic linkage is pinned because the JVM supplies the physical instruction owner as
-the bootstrap `Lookup`. Compiler-managed bound constants, bound method handles,
-placeholders, and generated linked-method calls remain movable: they are not manually
-bootstrapped `invokedynamic` instructions, and their runtime data is attached to the
-physical class that receives them. `classData()` is currently represented as a dynamic
-constant and is therefore conservatively pinned as well.
+A method using a raw `invokeDynamic` or dynamic constant always stays on the primary
+class because the JVM supplies the physical instruction owner as the bootstrap `Lookup`.
+Compiler-managed `boundConstant(...)`, bound method handles, placeholders, and
+generated linked-method calls do not pin their containing helper: their runtime data is
+attached to whichever physical class receives them. Code that wants large classes to
+split should therefore prefer `boundConstant(...)`, bound method handles, and
+placeholders over raw `invokeDynamic` or dynamic constants. `classData()` is currently
+represented as a dynamic constant and is therefore conservatively pinned as well.
 
-Class sharding currently requires the complete generated-helper family to be movable.
-If one helper is pinned, the family remains in the primary class. This avoids creating
-a primary-to-companion-to-primary linkage cycle without a more complex mutable
-linkage protocol.
+Class sharding supports partial sharding. Movable helpers are sorted callees before
+callers so forward dependencies shard cleanly; self-recursive helpers remain movable
+within their companion. Pinned helpers, mutual-recursion cycles, and any helpers that
+depend on them stay on the primary class while the remaining acyclic subset moves into
+companions whenever moving relieves the exceeded threshold.
 
 ### Name-Free Linkage
 
@@ -767,12 +775,12 @@ expressions inside it can still split.
 
 ### Class Sharding Constraints
 
-A generated-helper family containing a caller-sensitive or owner-sensitive helper is
-not sharded. Helpers with dependencies may be sharded when every generated call points
-to an earlier helper, producing an acyclic physical-class definition order. Forward
-or cyclic dependency shapes remain together. If that class then exceeds a classfile
-structural limit, classfile emission fails rather than changing visibility or
-inventing cyclic runtime linkage.
+A pinned helper, a mutual-recursion cycle between helpers, and any helper that calls
+them remain on the primary class so cross-class companion links stay strictly acyclic.
+All other movable helpers — including forward dependencies and self-recursive helpers —
+can shard into companions. If the remaining primary class still exceeds a classfile
+structural limit, classfile emission fails rather than changing visibility or inventing
+cyclic runtime linkage.
 
 ### Exact Size Is Known After Emission
 
@@ -858,13 +866,13 @@ return,
 break, or continue. That would permit extraction across more control-flow boundaries,
 but it would make generated Java semantics and stack traces harder to understand.
 
-### Partial And Cyclic Class Sharding
+### Cyclic Class Sharding
 
-The sharder accepts a generated family whose dependencies all point backward in
-planner order, but it does not currently move only a proven acyclic subset of a more
-complicated family. More aggressive designs could compute strongly connected
-components or use mutable call sites or staged linkage for cycles. The current
-all-or-nothing movability rule deliberately avoids that runtime complexity.
+The sharder moves the acyclic movable subset of helpers in topological order, leaving
+mutual-recursion cycles and their callers on the primary class. More aggressive designs
+could group strongly connected components into one companion or use mutable call sites
+or staged linkage for cycles. The current acyclic rule deliberately avoids that runtime
+complexity.
 
 ### Iterative Exact-Size Replanning
 
