@@ -21,6 +21,7 @@ import java.lang.constant.MethodHandleDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.AccessFlag;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -29,7 +30,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 import static java.lang.constant.ConstantDescs.CD_Object;
 import static java.lang.reflect.AccessFlag.FINAL;
@@ -43,6 +43,8 @@ final class ClassSharder
 {
     private static final int MAX_HELPERS_PER_CLASS = 96;
     private static final int MAX_CONSTANT_REFERENCES_PER_CLASS = 20_000;
+    // Linked companion calls invoke a MethodHandle, which consumes one of the 255 JVM argument slots.
+    private static final int MAX_LINKED_METHOD_PARAMETER_SLOTS = 254;
 
     private ClassSharder() {}
 
@@ -50,46 +52,65 @@ final class ClassSharder
     {
         requireNonNull(generatedMethods, "generatedMethods is null");
         requireNonNull(linkage, "linkage is null");
-        List<MethodDefinition.Model> generated = definition.methods().stream()
-                .filter(method -> generatedMethods.contains(method.name()))
-                .toList();
-        int constantReferences = generated.stream().mapToInt(ClassSharder::constantReferences).sum();
-        if (generated.size() <= MAX_HELPERS_PER_CLASS && constantReferences <= MAX_CONSTANT_REFERENCES_PER_CLASS) {
+        if (generatedMethods.isEmpty()) {
+            return new Result(definition, List.of());
+        }
+        LinkedHashMap<MethodKey, MethodDefinition.Model> candidateByKey = new LinkedHashMap<>();
+        LinkedHashMap<MethodKey, Integer> constantCounts = new LinkedHashMap<>();
+        int totalConstantReferences = 0;
+        for (MethodDefinition.Model method : definition.methods()) {
+            if (!method.hasBody()) {
+                continue;
+            }
+            int methodConstants = constantReferences(method);
+            totalConstantReferences += methodConstants;
+            if (generatedMethods.contains(method.name())) {
+                MethodKey key = MethodKey.of(method);
+                candidateByKey.put(key, method);
+                constantCounts.put(key, methodConstants);
+            }
+        }
+        boolean helperCountExceeded = candidateByKey.size() > MAX_HELPERS_PER_CLASS;
+        boolean constantPressureExceeded = totalConstantReferences > MAX_CONSTANT_REFERENCES_PER_CLASS;
+        if (candidateByKey.isEmpty() || (!helperCountExceeded && !constantPressureExceeded)) {
             return new Result(definition, List.of());
         }
 
-        Set<MethodKey> generatedKeys = generated.stream().map(MethodKey::of).collect(Collectors.toSet());
-        LinkedHashMap<MethodKey, GeneratedReferences> references = new LinkedHashMap<>();
-        for (MethodDefinition.Model method : generated) {
-            references.put(MethodKey.of(method), generatedReferences(method, definition.type(), generatedKeys));
-        }
-        if (hasForwardGeneratedDependencies(generated, references)) {
-            return new Result(definition, List.of());
-        }
+        Set<MethodKey> candidateKeys = candidateByKey.keySet();
+        LinkedHashMap<MethodKey, CandidateReferences> references = new LinkedHashMap<>();
         Set<MethodKey> movable = new LinkedHashSet<>();
-        for (MethodDefinition.Model method : generated) {
-            if (isMovable(method, definition.type(), generatedKeys, linkage, references.get(MethodKey.of(method)))) {
-                movable.add(MethodKey.of(method));
+        for (Map.Entry<MethodKey, MethodDefinition.Model> entry : candidateByKey.entrySet()) {
+            MethodKey key = entry.getKey();
+            MethodDefinition.Model method = entry.getValue();
+            CandidateReferences methodReferences = candidateReferences(method, definition.type(), candidateKeys);
+            references.put(key, methodReferences);
+            if (isMovable(method, definition.type(), candidateKeys, linkage, methodReferences)) {
+                movable.add(key);
             }
         }
-        // A caller-sensitive helper keeps the generated family together. Ordered calls to
-        // earlier generated helpers are movable because every cross-class dependency points
-        // toward an already defined companion; forward dependencies remain pinned above.
-        if (movable.size() != generated.size()) {
+
+        // Order callees before callers so cross-class companion links are strictly acyclic;
+        // pinned callees, mutual-recursion cycles, and their callers stay on the primary class.
+        List<MethodKey> orderedMovable = topologicalOrder(movable, references);
+        int movedConstants = orderedMovable.stream().mapToInt(constantCounts::get).sum();
+        boolean relievesHelperCount = helperCountExceeded && !orderedMovable.isEmpty();
+        boolean relievesConstantPressure = constantPressureExceeded && movedConstants > 0;
+        if (!relievesHelperCount && !relievesConstantPressure) {
             return new Result(definition, List.of());
         }
+
         LinkedHashMap<MethodKey, ClassDesc> placements = new LinkedHashMap<>();
-        ArrayList<List<MethodDefinition.Model>> groups = new ArrayList<>();
-        ArrayList<MethodDefinition.Model> group = new ArrayList<>(MAX_HELPERS_PER_CLASS);
+        ArrayList<List<MethodKey>> groups = new ArrayList<>();
+        ArrayList<MethodKey> group = new ArrayList<>(MAX_HELPERS_PER_CLASS);
         int groupConstants = 0;
-        for (MethodDefinition.Model method : generated) {
-            int methodConstants = constantReferences(method);
+        for (MethodKey key : orderedMovable) {
+            int methodConstants = constantCounts.get(key);
             if (!group.isEmpty() && (group.size() == MAX_HELPERS_PER_CLASS || groupConstants + methodConstants > MAX_CONSTANT_REFERENCES_PER_CLASS)) {
                 groups.add(List.copyOf(group));
                 group.clear();
                 groupConstants = 0;
             }
-            group.add(method);
+            group.add(key);
             groupConstants += methodConstants;
         }
         if (!group.isEmpty()) {
@@ -98,7 +119,7 @@ final class ClassSharder
 
         for (int index = 0; index < groups.size(); index++) {
             ClassDesc owner = auxiliaryType(definition.type(), index + 1);
-            groups.get(index).forEach(method -> placements.put(MethodKey.of(method), owner));
+            groups.get(index).forEach(key -> placements.put(key, owner));
         }
 
         List<MethodDefinition.Model> primaryMethods = definition.methods().stream()
@@ -111,6 +132,7 @@ final class ClassSharder
         for (int index = 0; index < groups.size(); index++) {
             ClassDesc owner = auxiliaryType(definition.type(), index + 1);
             List<MethodDefinition.Model> methods = groups.get(index).stream()
+                    .map(candidateByKey::get)
                     .map(method -> rewrite(method, definition.type(), owner, placements, Set.of(PUBLIC, STATIC, SYNTHETIC)))
                     .toList();
             auxiliaries.add(new ClassModel(
@@ -162,99 +184,138 @@ final class ClassSharder
         });
     }
 
-    private static boolean isMovable(
-            MethodDefinition.Model method,
-            ClassDesc logicalOwner,
-            Set<MethodKey> generated,
-            LinkageContext linkage,
-            GeneratedReferences references)
+    private static List<MethodKey> topologicalOrder(
+            Set<MethodKey> movable,
+            Map<MethodKey, CandidateReferences> references)
     {
-        return !containsCallerSensitive(method.body(), logicalOwner, generated, linkage) &&
-                (!linkage.hiddenClass() || !references.logicalTypeOutsideGeneratedCalls());
-    }
-
-    private static boolean hasForwardGeneratedDependencies(List<MethodDefinition.Model> generated, Map<MethodKey, GeneratedReferences> references)
-    {
-        LinkedHashMap<MethodKey, Integer> positions = new LinkedHashMap<>();
-        for (int index = 0; index < generated.size(); index++) {
-            positions.put(MethodKey.of(generated.get(index)), index);
+        LinkedHashMap<MethodKey, Integer> inDegree = new LinkedHashMap<>();
+        LinkedHashMap<MethodKey, List<MethodKey>> callers = new LinkedHashMap<>();
+        for (MethodKey key : movable) {
+            callers.put(key, new ArrayList<>());
         }
-        for (int index = 0; index < generated.size(); index++) {
-            for (MethodKey dependency : references.get(MethodKey.of(generated.get(index))).dependencies()) {
-                if (positions.get(dependency) > index) {
-                    return true;
+        ArrayDeque<MethodKey> ready = new ArrayDeque<>();
+        for (MethodKey caller : movable) {
+            int dependencies = 0;
+            for (MethodKey callee : references.get(caller).dependencies()) {
+                if (callee.equals(caller)) {
+                    continue;
+                }
+                // Intentionally count dependencies on pinned callees without recording a reverse edge,
+                // so their callers never reach in-degree zero and stay on the primary class.
+                dependencies++;
+                if (movable.contains(callee)) {
+                    callers.get(callee).add(caller);
+                }
+            }
+            inDegree.put(caller, dependencies);
+            if (dependencies == 0) {
+                ready.addLast(caller);
+            }
+        }
+        ArrayList<MethodKey> ordered = new ArrayList<>(movable.size());
+        while (!ready.isEmpty()) {
+            MethodKey current = ready.removeFirst();
+            ordered.add(current);
+            for (MethodKey caller : callers.get(current)) {
+                if (inDegree.merge(caller, -1, Integer::sum) == 0) {
+                    ready.addLast(caller);
                 }
             }
         }
-        return false;
+        return ordered;
     }
 
-    private static GeneratedReferences generatedReferences(MethodDefinition.Model method, ClassDesc logicalOwner, Set<MethodKey> generated)
+    private static boolean isMovable(
+            MethodDefinition.Model method,
+            ClassDesc logicalOwner,
+            Set<MethodKey> candidates,
+            LinkageContext linkage,
+            CandidateReferences references)
     {
-        GeneratedReferenceScanner scanner = new GeneratedReferenceScanner(logicalOwner, generated);
+        return parameterSlots(method.methodType()) <= MAX_LINKED_METHOD_PARAMETER_SLOTS &&
+                !requiresPrimaryClass(method.body(), logicalOwner, candidates, linkage) &&
+                (!linkage.hiddenClass() || !references.logicalTypeOutsideCandidateCalls());
+    }
+
+    private static int parameterSlots(MethodTypeDesc methodType)
+    {
+        return methodType.parameterList().stream()
+                .mapToInt(ExpressionPlanner::slotSize)
+                .sum();
+    }
+
+    private static CandidateReferences candidateReferences(MethodDefinition.Model method, ClassDesc logicalOwner, Set<MethodKey> candidates)
+    {
+        CandidateReferenceScanner scanner = new CandidateReferenceScanner(logicalOwner, candidates);
         scanner.visit(method);
         return scanner.result();
     }
 
-    private record GeneratedReferences(Set<MethodKey> dependencies, boolean logicalTypeOutsideGeneratedCalls)
+    private record CandidateReferences(Set<MethodKey> dependencies, boolean logicalTypeOutsideCandidateCalls)
     {
-        private GeneratedReferences
+        private CandidateReferences
         {
             dependencies = Set.copyOf(requireNonNull(dependencies, "dependencies is null"));
         }
     }
 
-    private static boolean containsCallerSensitive(CodeBlock block, ClassDesc logicalOwner, Set<MethodKey> generated, LinkageContext linkage)
+    private static boolean requiresPrimaryClass(CodeBlock block, ClassDesc logicalOwner, Set<MethodKey> candidates, LinkageContext linkage)
     {
-        return block.statements().stream().anyMatch(statement -> containsCallerSensitive(statement, logicalOwner, generated, linkage));
+        return block.statements().stream().anyMatch(statement -> requiresPrimaryClass(statement, logicalOwner, candidates, linkage));
     }
 
-    private static boolean containsCallerSensitive(Statement statement, ClassDesc logicalOwner, Set<MethodKey> generated, LinkageContext linkage)
+    private static boolean requiresPrimaryClass(Statement statement, ClassDesc logicalOwner, Set<MethodKey> candidates, LinkageContext linkage)
     {
         return switch (statement) {
-            case BytecodeExpression expression -> containsCallerSensitive(expression, logicalOwner, generated, linkage);
-            case Statements.Expression value -> containsCallerSensitive(value.expression(), logicalOwner, generated, linkage);
-            case Statements.InitializedDeclaration value -> containsCallerSensitive(value.initializer(), logicalOwner, generated, linkage);
-            case Statements.ConstructorInvocation _,
-                 TryCatch _,
-                 LoopJump _,
+            case BytecodeExpression expression -> requiresPrimaryClass(expression, logicalOwner, candidates, linkage);
+            case Statements.Expression value -> requiresPrimaryClass(value.expression(), logicalOwner, candidates, linkage);
+            case Statements.InitializedDeclaration value -> requiresPrimaryClass(value.initializer(), logicalOwner, candidates, linkage);
+            case Statements.ConstructorInvocation _ -> true;
+            case TryCatch value -> requiresPrimaryClass(value.tryBlock(), logicalOwner, candidates, linkage) ||
+                    value.catches().stream().anyMatch(catchClause -> requiresPrimaryClass(catchClause.body(), logicalOwner, candidates, linkage)) ||
+                    value.finallyBlock().map(finallyBlock -> requiresPrimaryClass(finallyBlock, logicalOwner, candidates, linkage)).orElse(false);
+            case CodeBlock value -> requiresPrimaryClass(value, logicalOwner, candidates, linkage);
+            case IfStatement value -> requiresPrimaryClass(value.condition(), logicalOwner, candidates, linkage) || requiresPrimaryClass(value.ifTrue(), logicalOwner, candidates, linkage) || requiresPrimaryClass(value.ifFalse(), logicalOwner, candidates, linkage);
+            case ForLoop value -> requiresPrimaryClass(value.initializer(), logicalOwner, candidates, linkage) || requiresPrimaryClass(value.condition(), logicalOwner, candidates, linkage) || requiresPrimaryClass(value.update(), logicalOwner, candidates, linkage) || requiresPrimaryClass(value.body(), logicalOwner, candidates, linkage);
+            case WhileLoop value -> requiresPrimaryClass(value.condition(), logicalOwner, candidates, linkage) || requiresPrimaryClass(value.body(), logicalOwner, candidates, linkage);
+            case DoWhileLoop value -> requiresPrimaryClass(value.body(), logicalOwner, candidates, linkage) || requiresPrimaryClass(value.condition(), logicalOwner, candidates, linkage);
+            case SwitchStatement value -> requiresPrimaryClass(value.expression(), logicalOwner, candidates, linkage) || value.cases().stream().anyMatch(caseValue -> requiresPrimaryClass(caseValue.body(), logicalOwner, candidates, linkage)) || requiresPrimaryClass(value.defaultCase(), logicalOwner, candidates, linkage);
+            case LoopJump _,
+                 Statements.Comment _,
+                 Statements.Declaration _,
                  Statements.Jump _,
-                 Statements.LabelBinding _ -> true;
-            case CodeBlock value -> containsCallerSensitive(value, logicalOwner, generated, linkage);
-            case IfStatement value -> containsCallerSensitive(value.condition(), logicalOwner, generated, linkage) || containsCallerSensitive(value.ifTrue(), logicalOwner, generated, linkage) || containsCallerSensitive(value.ifFalse(), logicalOwner, generated, linkage);
-            case ForLoop value -> containsCallerSensitive(value.initializer(), logicalOwner, generated, linkage) || containsCallerSensitive(value.condition(), logicalOwner, generated, linkage) || containsCallerSensitive(value.update(), logicalOwner, generated, linkage) || containsCallerSensitive(value.body(), logicalOwner, generated, linkage);
-            case WhileLoop value -> containsCallerSensitive(value.condition(), logicalOwner, generated, linkage) || containsCallerSensitive(value.body(), logicalOwner, generated, linkage);
-            case DoWhileLoop value -> containsCallerSensitive(value.body(), logicalOwner, generated, linkage) || containsCallerSensitive(value.condition(), logicalOwner, generated, linkage);
-            case SwitchStatement value -> containsCallerSensitive(value.expression(), logicalOwner, generated, linkage) || value.cases().stream().anyMatch(caseValue -> containsCallerSensitive(caseValue.body(), logicalOwner, generated, linkage)) || containsCallerSensitive(value.defaultCase(), logicalOwner, generated, linkage);
-            case Statements.Comment _,
-                 Statements.Declaration _ -> false;
+                 Statements.LabelBinding _ -> false;
         };
     }
 
-    private static boolean containsCallerSensitive(BytecodeExpression expression, ClassDesc logicalOwner, Set<MethodKey> generated, LinkageContext linkage)
+    private static boolean requiresPrimaryClass(BytecodeExpression expression, ClassDesc logicalOwner, Set<MethodKey> candidates, LinkageContext linkage)
     {
         return switch (expression) {
             case LocalValue _ -> false;
             case SyntheticExpression synthetic -> {
                 ExpressionPlan expansion = synthetic.expansion(ExpansionContext.INSTANCE);
-                yield containsCallerSensitive(expansion.setup(), logicalOwner, generated, linkage) || containsCallerSensitive(expansion.value(), logicalOwner, generated, linkage);
+                yield requiresPrimaryClass(expansion.setup(), logicalOwner, candidates, linkage) || requiresPrimaryClass(expansion.value(), logicalOwner, candidates, linkage);
             }
             case CoreExpression core -> {
                 boolean sensitive = switch (core.node()) {
-                    case ExpressionNode.FieldGet field -> field.owner().equals(logicalOwner) || !linkage.isPublicField(field.owner(), field.name(), field.type());
-                    case ExpressionNode.FieldSet field -> field.owner().equals(logicalOwner) || !linkage.isPublicField(field.owner(), field.name(), field.fieldType());
-                    case ExpressionNode.NewInstance instance -> instance.type().equals(logicalOwner) || !linkage.isPublicConstructor(instance.type(), instance.constructorType());
+                    case ExpressionNode.FieldGet field -> field.owner().equals(logicalOwner) ||
+                            !linkage.isAccessibleFieldFromCompanion(field.owner(), field.name(), field.type(), field.isStatic(), false, logicalOwner);
+                    case ExpressionNode.FieldSet field -> field.owner().equals(logicalOwner) ||
+                            !linkage.isAccessibleFieldFromCompanion(field.owner(), field.name(), field.fieldType(), field.isStatic(), true, logicalOwner);
+                    case ExpressionNode.NewInstance instance -> instance.type().equals(logicalOwner) ||
+                            !linkage.isAccessibleConstructorFromCompanion(instance.type(), instance.constructorType(), logicalOwner);
                     case ExpressionNode.DynamicConstant _,
                          ExpressionNode.InvokeDynamic _ -> true;
-                    case ExpressionNode.Invoke invoke -> {
-                        boolean generatedInvocation = invoke.owner().equals(logicalOwner) && generated.contains(new MethodKey(invoke.name(), invoke.methodType()));
-                        yield !generatedInvocation &&
-                                (invoke.owner().equals(logicalOwner) ||
-                                        invoke.kind() == ExpressionNode.InvocationKind.SPECIAL ||
-                                        isCallerSensitiveOwner(invoke.owner()) ||
-                                        linkage.isCallerSensitiveMethod(invoke.owner(), invoke.name(), invoke.methodType()) ||
-                                        !linkage.isPublicMethod(invoke.owner(), invoke.name(), invoke.methodType()));
-                    }
+                    case ExpressionNode.Invoke invoke -> !isCandidateInvocation(invoke, logicalOwner, candidates) &&
+                            (invoke.owner().equals(logicalOwner) ||
+                                    invoke.kind() == ExpressionNode.InvocationKind.SPECIAL ||
+                                    isCallerSensitive(invoke, linkage) ||
+                                    !linkage.isAccessibleMethodFromCompanion(
+                                            invoke.owner(),
+                                            invoke.name(),
+                                            invoke.methodType(),
+                                            invoke.kind() == ExpressionNode.InvocationKind.STATIC,
+                                            logicalOwner));
                     case ExpressionNode.Constant _,
                          ExpressionNode.Binary _,
                          ExpressionNode.Unary _,
@@ -274,27 +335,45 @@ final class ClassSharder
                          ExpressionNode.Increment _,
                          ExpressionNode.Adapter _ -> false;
                 };
-                yield sensitive || core.node().children().stream().anyMatch(child -> containsCallerSensitive(child, logicalOwner, generated, linkage));
+                yield sensitive || core.node().children().stream().anyMatch(child -> requiresPrimaryClass(child, logicalOwner, candidates, linkage));
             }
         };
     }
 
-    private static final class GeneratedReferenceScanner
+    private static boolean isCandidateInvocation(ExpressionNode.Invoke invoke, ClassDesc logicalOwner, Set<MethodKey> candidates)
+    {
+        return invoke.kind() == ExpressionNode.InvocationKind.STATIC &&
+                invoke.owner().equals(logicalOwner) &&
+                candidates.contains(new MethodKey(invoke.name(), invoke.methodType()));
+    }
+
+    private static boolean isCallerSensitive(ExpressionNode.Invoke invoke, LinkageContext linkage)
+    {
+        return invoke.owner().equals(DescriptorUtils.classDesc(StackWalker.class)) ||
+                (invoke.owner().equals(DescriptorUtils.classDesc(MethodHandles.class)) && invoke.name().equals("lookup")) ||
+                linkage.isCallerSensitiveMethod(
+                        invoke.owner(),
+                        invoke.name(),
+                        invoke.methodType(),
+                        invoke.kind() == ExpressionNode.InvocationKind.STATIC);
+    }
+
+    private static final class CandidateReferenceScanner
     {
         private final ClassDesc logicalOwner;
-        private final Set<MethodKey> generated;
+        private final Set<MethodKey> candidates;
         private final Set<MethodKey> dependencies = new LinkedHashSet<>();
-        private boolean logicalTypeOutsideGeneratedCalls;
+        private boolean logicalTypeOutsideCandidateCalls;
 
-        private GeneratedReferenceScanner(ClassDesc logicalOwner, Set<MethodKey> generated)
+        private CandidateReferenceScanner(ClassDesc logicalOwner, Set<MethodKey> candidates)
         {
             this.logicalOwner = requireNonNull(logicalOwner, "logicalOwner is null");
-            this.generated = requireNonNull(generated, "generated is null");
+            this.candidates = requireNonNull(candidates, "candidates is null");
         }
 
-        private GeneratedReferences result()
+        private CandidateReferences result()
         {
-            return new GeneratedReferences(dependencies, logicalTypeOutsideGeneratedCalls);
+            return new CandidateReferences(dependencies, logicalTypeOutsideCandidateCalls);
         }
 
         private void visit(MethodDefinition.Model method)
@@ -305,7 +384,7 @@ final class ClassSharder
                     !method.visibleAnnotations().isEmpty() ||
                     !method.invisibleAnnotations().isEmpty() ||
                     method.parameterMetadata().stream().anyMatch(parameter -> !parameter.visibleAnnotations().isEmpty() || !parameter.invisibleAnnotations().isEmpty())) {
-                logicalTypeOutsideGeneratedCalls = true;
+                logicalTypeOutsideCandidateCalls = true;
             }
             visit(method.body());
         }
@@ -395,12 +474,8 @@ final class ClassSharder
                             reference(value.fieldType());
                         }
                         case ExpressionNode.Invoke value -> {
-                            MethodKey key = new MethodKey(value.name(), value.methodType());
-                            boolean generatedInvocation = value.kind() == ExpressionNode.InvocationKind.STATIC &&
-                                    value.owner().equals(logicalOwner) &&
-                                    generated.contains(key);
-                            if (generatedInvocation) {
-                                dependencies.add(key);
+                            if (isCandidateInvocation(value, logicalOwner, candidates)) {
+                                dependencies.add(new MethodKey(value.name(), value.methodType()));
                             }
                             else {
                                 reference(value.owner());
@@ -441,17 +516,17 @@ final class ClassSharder
 
         private void reference(ConstantDesc constant)
         {
-            logicalTypeOutsideGeneratedCalls |= referencesLogicalType(constant, logicalOwner);
+            logicalTypeOutsideCandidateCalls |= referencesLogicalType(constant, logicalOwner);
         }
 
         private void reference(MethodTypeDesc type)
         {
-            logicalTypeOutsideGeneratedCalls |= referencesLogicalType(type, logicalOwner);
+            logicalTypeOutsideCandidateCalls |= referencesLogicalType(type, logicalOwner);
         }
 
         private void reference(ClassDesc type)
         {
-            logicalTypeOutsideGeneratedCalls |= referencesLogicalType(type, logicalOwner);
+            logicalTypeOutsideCandidateCalls |= referencesLogicalType(type, logicalOwner);
         }
     }
 
@@ -574,12 +649,6 @@ final class ClassSharder
                      ExpressionNode.Adapter _ -> 0;
             }) + core.node().children().stream().mapToInt(ClassSharder::constantReferences).sum();
         };
-    }
-
-    private static boolean isCallerSensitiveOwner(ClassDesc owner)
-    {
-        return owner.equals(DescriptorUtils.classDesc(MethodHandles.class)) ||
-                owner.equals(DescriptorUtils.classDesc(StackWalker.class));
     }
 
     private static ClassDesc auxiliaryType(ClassDesc primary, int index)

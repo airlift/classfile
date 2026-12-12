@@ -15,6 +15,7 @@ package io.airlift.classfile;
 
 import org.junit.jupiter.api.Test;
 
+import java.lang.classfile.ClassFile;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.DirectMethodHandleDesc;
 import java.lang.constant.DynamicCallSiteDesc;
@@ -35,6 +36,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
@@ -44,8 +46,10 @@ import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
 import static io.airlift.classfile.BytecodeExpressions.constantClass;
 import static io.airlift.classfile.BytecodeExpressions.constantDynamic;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.constantLong;
 import static io.airlift.classfile.BytecodeExpressions.constantNull;
 import static io.airlift.classfile.BytecodeExpressions.constantString;
+import static io.airlift.classfile.BytecodeExpressions.getStatic;
 import static io.airlift.classfile.BytecodeExpressions.invokeDynamic;
 import static io.airlift.classfile.BytecodeExpressions.invokeLinked;
 import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
@@ -62,6 +66,8 @@ import static java.lang.constant.ConstantDescs.CD_Object;
 import static java.lang.constant.ConstantDescs.CD_String;
 import static java.lang.constant.ConstantDescs.CD_boolean;
 import static java.lang.constant.ConstantDescs.CD_int;
+import static java.lang.constant.ConstantDescs.CD_void;
+import static java.lang.invoke.MethodHandles.Lookup.ClassOption.NESTMATE;
 import static java.lang.reflect.AccessFlag.FINAL;
 import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.PUBLIC;
@@ -908,7 +914,7 @@ class TestCompiledUnit
         MethodDefinition[] helpers = new MethodDefinition[97];
         for (int index = 0; index < helpers.length; index++) {
             helpers[index] = definition.method("helper$expression$" + index, int.class).access(PRIVATE, STATIC, SYNTHETIC);
-            helpers[index].body().ret(index % 2 == 0 ? invokeStatic(protectedMethod) : BytecodeExpressions.getStatic(protectedField));
+            helpers[index].body().ret(index % 2 == 0 ? invokeStatic(protectedMethod) : getStatic(protectedField));
         }
         MethodDefinition evaluate = definition.method("evaluate", int.class).access(PUBLIC, STATIC);
         evaluate.body().ret(invokeStatic(helpers[0]).add(invokeStatic(helpers[1])));
@@ -927,7 +933,7 @@ class TestCompiledUnit
     }
 
     @Test
-    void testInvokeDynamicPreventsHelperSharding()
+    void testInvokeDynamicPinsHelperOnPrimary()
             throws Exception
     {
         DirectMethodHandleDesc bootstrap = MethodHandleDesc.ofMethod(
@@ -941,7 +947,7 @@ class TestCompiledUnit
     }
 
     @Test
-    void testDynamicConstantPreventsHelperSharding()
+    void testDynamicConstantPinsHelperOnPrimary()
             throws Exception
     {
         DirectMethodHandleDesc bootstrap = MethodHandleDesc.ofMethod(
@@ -955,7 +961,7 @@ class TestCompiledUnit
     }
 
     @Test
-    void testHiddenLogicalClassLiteralPreventsHelperSharding()
+    void testHiddenLogicalClassLiteralPinsHelperOnPrimary()
             throws Exception
     {
         ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedHiddenClassLiteral" + NEXT_ID.incrementAndGet());
@@ -974,14 +980,17 @@ class TestCompiledUnit
                 definer.compilationTarget(),
                 model,
                 helpers);
-        assertThat(unit.types()).containsExactly(type);
+        assertThat(unit.types()).hasSize(2);
+        assertThat(primaryMethodNames(unit))
+                .contains("helper$expression$0")
+                .doesNotContain("helper$expression$1", "helper$expression$96");
 
         Class<?> generated = definer.defineUnit(unit).primaryClass();
         assertThat(generated.getMethod("evaluate").invoke(null)).isSameAs(generated);
     }
 
     @Test
-    void testHiddenLogicalMethodDescriptorPreventsHelperSharding()
+    void testHiddenLogicalMethodDescriptorPinsHelperOnPrimary()
             throws Exception
     {
         ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedHiddenDescriptor" + NEXT_ID.incrementAndGet());
@@ -1003,14 +1012,17 @@ class TestCompiledUnit
                 definer.compilationTarget(),
                 model,
                 helpers);
-        assertThat(unit.types()).containsExactly(type);
+        assertThat(unit.types()).hasSize(2);
+        assertThat(primaryMethodNames(unit))
+                .contains("helper$expression$0")
+                .doesNotContain("helper$expression$1", "helper$expression$96");
 
         Class<?> generated = definer.defineUnit(unit).primaryClass();
         assertThat(generated.getMethod("evaluate").invoke(null)).isEqualTo(42);
     }
 
     @Test
-    void testCallerSensitiveMethodPreventsHelperSharding()
+    void testCallerSensitiveMethodPinsHelperOnPrimary()
             throws Exception
     {
         ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedCallerSensitive" + NEXT_ID.incrementAndGet());
@@ -1044,7 +1056,10 @@ class TestCompiledUnit
                 definer.compilationTarget(),
                 model,
                 helpers);
-        assertThat(unit.types()).containsExactly(type);
+        assertThat(unit.types()).hasSize(2);
+        assertThat(primaryMethodNames(unit))
+                .contains("helper$expression$0")
+                .doesNotContain("helper$expression$1", "helper$expression$96");
 
         Class<?> generated = definer.defineUnit(unit).primaryClass();
         assertThat(generated.getMethod("evaluate").invoke(null)).isEqualTo(42);
@@ -1108,7 +1123,7 @@ class TestCompiledUnit
     }
 
     @Test
-    void testForwardGeneratedDependencyPreventsHelperSharding()
+    void testForwardGeneratedDependencyAllowsHelperSharding()
             throws Exception
     {
         ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedForwardDependency" + NEXT_ID.incrementAndGet());
@@ -1117,10 +1132,12 @@ class TestCompiledUnit
         for (int index = 0; index < helpers.length; index++) {
             helpers[index] = definition.method("helper$expression$" + index, int.class).access(PRIVATE, STATIC, SYNTHETIC);
         }
+        // helper0 -> helper96 -> helper1 would form a companion cycle in declaration order ([0..95] vs [96]).
         helpers[0].body().ret(invokeStatic(helpers[96]));
-        for (int index = 1; index < helpers.length; index++) {
+        for (int index = 1; index < helpers.length - 1; index++) {
             helpers[index].body().ret(constantInt(index));
         }
+        helpers[helpers.length - 1].body().ret(invokeStatic(helpers[1]).add(constantInt(95)));
         definition.method("evaluate", int.class).access(PUBLIC, STATIC).body().ret(invokeStatic(helpers[0]));
 
         HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
@@ -1130,10 +1147,528 @@ class TestCompiledUnit
                 definer.compilationTarget(),
                 model,
                 helpers);
-        assertThat(unit.types()).containsExactly(type);
+        assertThat(unit.types()).hasSize(3);
+        assertThat(primaryMethodNames(unit)).doesNotContain("helper$expression$0", "helper$expression$1", "helper$expression$96");
 
         Class<?> generated = definer.defineUnit(unit).primaryClass();
         assertThat(generated.getMethod("evaluate").invoke(null)).isEqualTo(96);
+    }
+
+    @Test
+    void testCyclicDependencyStaysOnPrimary()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedCyclicDependency" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        MethodDefinition[] helpers = new MethodDefinition[100];
+        int lastIndex = helpers.length - 1;
+        Parameter depth = arg("depth", int.class);
+        helpers[0] = definition.method("helper$expression$0", int.class, depth).access(PRIVATE, STATIC, SYNTHETIC);
+        for (int index = 1; index < lastIndex; index++) {
+            helpers[index] = definition.method("helper$expression$" + index, int.class).access(PRIVATE, STATIC, SYNTHETIC);
+            helpers[index].body().ret(constantInt(index));
+        }
+        Parameter otherDepth = arg("depth", int.class);
+        helpers[lastIndex] = definition.method("helper$expression$" + lastIndex, int.class, otherDepth).access(PRIVATE, STATIC, SYNTHETIC);
+
+        helpers[0].body()
+                .append(IfStatement.builder()
+                        .condition(depth.lessThanOrEqual(constantInt(0)))
+                        .then(constantInt(0).ret())
+                        .build())
+                .ret(invokeStatic(helpers[lastIndex], depth.subtract(constantInt(1))).add(constantInt(1)));
+        helpers[lastIndex].body()
+                .append(IfStatement.builder()
+                        .condition(otherDepth.lessThanOrEqual(constantInt(0)))
+                        .then(constantInt(0).ret())
+                        .build())
+                .ret(invokeStatic(helpers[0], otherDepth.subtract(constantInt(1))).add(constantInt(1)));
+        Parameter input = arg("input", int.class);
+        definition.method("evaluate", int.class, input).access(PUBLIC, STATIC).body().ret(invokeStatic(helpers[0], input));
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        ClassModel model = definition.build();
+        CompiledUnit unit = compileSharded(
+                ClassCompiler.forTarget(definer.compilationTarget()),
+                definer.compilationTarget(),
+                model,
+                helpers);
+        assertThat(unit.types()).hasSize(3);
+        assertThat(primaryMethodNames(unit))
+                .contains("helper$expression$0", "helper$expression$" + lastIndex)
+                .doesNotContain("helper$expression$1", "helper$expression$" + (lastIndex - 1));
+
+        Class<?> generated = definer.defineUnit(unit).primaryClass();
+        assertThat(generated.getMethod("evaluate", int.class).invoke(null, 5)).isEqualTo(5);
+    }
+
+    @Test
+    void testGeneratedHelperWithLabelsLoopsAndTryCatchShards()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedControlFlowShards" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        MethodDefinition[] helpers = new MethodDefinition[97];
+        for (int index = 0; index < helpers.length; index++) {
+            Parameter value = arg("value", int.class);
+            helpers[index] = definition.method("helper$expression$" + index, int.class, value).access(PRIVATE, STATIC, SYNTHETIC);
+            CodeBlock.Builder body = helpers[index].body();
+            CodeLabel done = body.label("done");
+            Variable total = body.declare("total", constantInt(0));
+            body.append(IfStatement.builder()
+                    .condition(value.lessThan(constantInt(0)))
+                    .then(CodeBlock.blockBuilder()
+                            .append(total.set(constantInt(-1)))
+                            .jump(done)
+                            .build())
+                    .build());
+
+            Variable i = body.declare(int.class, "i");
+            ForLoop.Builder loop = ForLoop.builder();
+            int constant = index;
+            loop.initialize(i.set(constantInt(0)))
+                    .condition(i.lessThan(value))
+                    .update(i.increment())
+                    .body(CodeBlock.blockBuilder()
+                            .append(IfStatement.builder()
+                                    .condition(i.equal(constantInt(3)))
+                                    .then(loop.breakLoop())
+                                    .build())
+                            .append(TryCatch.builder()
+                                    .tryBlock(CodeBlock.blockBuilder()
+                                            .append(IfStatement.builder()
+                                                    .condition(i.equal(constantInt(2)))
+                                                    .then(BytecodeExpressions.newInstance(IllegalStateException.class).throwObject())
+                                                    .build())
+                                            .append(total.set(total.add(i.add(constantInt(constant)))))
+                                            .build())
+                                    .catching(IllegalStateException.class, "ignored", (catchBody, _) -> catchBody.append(total.set(total.add(constantInt(constant + 100)))))
+                                    .build())
+                            .build());
+            body.append(loop.build())
+                    .mark(done)
+                    .ret(total);
+        }
+        Parameter input = arg("input", int.class);
+        definition.method("evaluate", int.class, input).access(PUBLIC, STATIC).body().ret(invokeStatic(helpers[5], input));
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit unit = compileSharded(
+                ClassCompiler.forTarget(definer.compilationTarget()),
+                definer.compilationTarget(),
+                definition.build(),
+                helpers);
+        assertThat(unit.types()).hasSize(3);
+        assertThat(primaryMethodNames(unit)).doesNotContain("helper$expression$0", "helper$expression$5", "helper$expression$96");
+
+        Method evaluate = definer.defineUnit(unit).primaryClass().getMethod("evaluate", int.class);
+        assertThat(evaluate.invoke(null, -1)).isEqualTo(-1);
+        assertThat(evaluate.invoke(null, 2)).isEqualTo(11);
+        assertThat(evaluate.invoke(null, 5)).isEqualTo(116);
+    }
+
+    @Test
+    void testGeneratedHelperWithPackagePrivatePrivateNestedArrayCloneAndNestmateAccess()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedCompanionAccess" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        MethodDefinition[] helpers = new MethodDefinition[97];
+        for (int index = 0; index < helpers.length; index++) {
+            Parameter nested = arg("nested", NestmateData.class);
+            Parameter values = arg("values", int[].class);
+            helpers[index] = definition.method("helper$expression$" + index, int.class, nested, values).access(PRIVATE, STATIC, SYNTHETIC);
+            Variable sub = helpers[index].body().declare(
+                    "sub",
+                    BytecodeExpressions.newInstance(classDesc(PackageShardingFixtures.Subclass.class), MethodTypeDesc.of(CD_void, CD_int), constantInt(index)));
+            BytecodeExpression cloned = values.invoke("clone", Object.class).cast(int[].class).getElement(0);
+            helpers[index].body().ret(sub.invoke("value", int.class)
+                    .add(sub.invoke("defaultBonus", int.class))
+                    .add(sub.getField("fieldValue", int.class))
+                    .add(cloned));
+        }
+        Parameter nested = arg("nested", NestmateData.class);
+        Parameter values = arg("values", int[].class);
+        definition.method("evaluate", int.class, nested, values).access(PUBLIC, STATIC).body().ret(invokeStatic(helpers[41], nested, values));
+
+        // Without NESTMATE, private nested types in descriptors and cross-nest package-private classes still shard.
+        HiddenClassDefiner packageDefiner = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit packageUnit = compileSharded(
+                ClassCompiler.forTarget(packageDefiner.compilationTarget()),
+                packageDefiner.compilationTarget(),
+                definition.build(),
+                helpers);
+        assertThat(packageUnit.types()).hasSize(3);
+        assertThat(primaryMethodNames(packageUnit)).doesNotContain("helper$expression$0", "helper$expression$41");
+        Class<?> packageClass = packageDefiner.defineUnit(packageUnit).primaryClass();
+        assertThat(packageClass.getMethod("evaluate", NestmateData.class, int[].class).invoke(null, new NestmateData(10), new int[] {1})).isEqualTo(86);
+
+        // With NESTMATE, private member access on a nestmate shards; without NESTMATE it stays on the primary.
+        ClassDesc nestType = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedNestmateHelper" + NEXT_ID.incrementAndGet());
+        ClassDefinition nestDefinition = ClassDefinition.define(nestType).access(PUBLIC, FINAL);
+        MethodDefinition[] nestHelpers = new MethodDefinition[97];
+        for (int index = 0; index < nestHelpers.length; index++) {
+            Parameter data = arg("data", NestmateData.class);
+            nestHelpers[index] = nestDefinition.method("helper$expression$" + index, int.class, data).access(PRIVATE, STATIC, SYNTHETIC);
+            nestHelpers[index].body().ret(data.getField("secret", int.class).add(constantInt(index)));
+        }
+        Parameter data = arg("data", NestmateData.class);
+        nestDefinition.method("evaluate", int.class, data).access(PUBLIC, STATIC).body().ret(invokeStatic(nestHelpers[42], data));
+        ClassModel nestModel = nestDefinition.build();
+
+        CompiledUnit nonNestUnit = compileSharded(
+                ClassCompiler.forTarget(packageDefiner.compilationTarget()),
+                packageDefiner.compilationTarget(),
+                nestModel,
+                nestHelpers);
+        assertThat(nonNestUnit.types()).containsExactly(nestType);
+
+        HiddenClassDefiner nestDefiner = HiddenClassDefiner.builder(MethodHandles.lookup()).options(NESTMATE).build();
+        CompiledUnit nestUnit = compileSharded(
+                ClassCompiler.forTarget(nestDefiner.compilationTarget()),
+                nestDefiner.compilationTarget(),
+                nestModel,
+                nestHelpers);
+        assertThat(nestUnit.types()).hasSize(3);
+        assertThat(nestDefiner.defineUnit(nestUnit).primaryClass().getMethod("evaluate", NestmateData.class).invoke(null, new NestmateData(10))).isEqualTo(52);
+    }
+
+    @Test
+    void testGeneratedHelperWithUnloadableOptionalMemberShards()
+            throws Exception
+    {
+        ClassDesc missingType = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".MissingOptionalType" + NEXT_ID.incrementAndGet());
+        ClassDesc libType = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".OptionalMemberLib" + NEXT_ID.incrementAndGet());
+        byte[] libClassfile = ClassFile.of().build(libType, classBuilder -> classBuilder
+                .withFlags(PUBLIC, FINAL)
+                .withMethodBody("value", MethodTypeDesc.of(CD_int), ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, code -> code
+                        .bipush(42)
+                        .ireturn())
+                .withMethodBody("packageValue", MethodTypeDesc.of(CD_int), ClassFile.ACC_STATIC, code -> code
+                        .bipush(7)
+                        .ireturn())
+                .withMethodBody("optional", MethodTypeDesc.of(CD_void, missingType), ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC, code -> code
+                        .return_()));
+
+        StandardClassDefiner libDefiner = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        libDefiner.defineCompiledClass(new CompiledClass(
+                libDefiner.compilationTarget(),
+                libType,
+                libClassfile,
+                RuntimeData.EMPTY,
+                Set.of(),
+                false));
+
+        ClassDesc hostType = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".OptionalMemberHost" + NEXT_ID.incrementAndGet());
+        ClassDefinition hostDefinition = ClassDefinition.define(hostType).access(PUBLIC, FINAL);
+        hostDefinition.method("lookup", MethodHandles.Lookup.class).access(PUBLIC, STATIC)
+                .body().ret(invokeStatic(MethodHandles.class, "lookup", MethodHandles.Lookup.class));
+        Class<?> hostClass = libDefiner.defineClass(hostDefinition.build());
+        MethodHandles.Lookup childLookup = (MethodHandles.Lookup) hostClass.getMethod("lookup").invoke(null);
+
+        ClassDesc publicCallerType = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedOptionalLibPublicCaller" + NEXT_ID.incrementAndGet());
+        ClassDefinition publicDefinition = ClassDefinition.define(publicCallerType).access(PUBLIC, FINAL);
+        MethodDefinition[] publicHelpers = new MethodDefinition[97];
+        for (int index = 0; index < publicHelpers.length; index++) {
+            publicHelpers[index] = publicDefinition.method("helper$expression$" + index, int.class).access(PRIVATE, STATIC, SYNTHETIC);
+            publicHelpers[index].body().ret(invokeStatic(libType, "value", CD_int));
+        }
+        publicDefinition.method("evaluate", int.class).access(PUBLIC, STATIC).body().ret(invokeStatic(publicHelpers[0]));
+        ClassModel publicModel = publicDefinition.build();
+
+        CompiledUnit nominalPublicUnit = compileSharded(
+                ClassCompiler.forTarget(libDefiner.compilationTarget()),
+                libDefiner.compilationTarget(),
+                publicModel,
+                publicHelpers);
+        assertThat(nominalPublicUnit.types()).hasSize(3);
+        assertThat(libDefiner.defineUnit(nominalPublicUnit).primaryClass().getMethod("evaluate").invoke(null)).isEqualTo(42);
+
+        HiddenClassDefiner hiddenDefiner = HiddenClassDefiner.builder(childLookup).build();
+        CompiledUnit hiddenPublicUnit = compileSharded(
+                ClassCompiler.forTarget(hiddenDefiner.compilationTarget()),
+                hiddenDefiner.compilationTarget(),
+                publicModel,
+                publicHelpers);
+        assertThat(hiddenPublicUnit.types()).hasSize(3);
+        assertThat(hiddenDefiner.defineUnit(hiddenPublicUnit).primaryClass().getMethod("evaluate").invoke(null)).isEqualTo(42);
+
+        ClassDesc packageCallerType = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedOptionalLibPackageCaller" + NEXT_ID.incrementAndGet());
+        ClassDefinition packageDefinition = ClassDefinition.define(packageCallerType).access(PUBLIC, FINAL);
+        MethodDefinition[] packageHelpers = new MethodDefinition[97];
+        for (int index = 0; index < packageHelpers.length; index++) {
+            packageHelpers[index] = packageDefinition.method("helper$expression$" + index, int.class).access(PRIVATE, STATIC, SYNTHETIC);
+            packageHelpers[index].body().ret(invokeStatic(libType, "packageValue", CD_int));
+        }
+        packageDefinition.method("evaluate", int.class).access(PUBLIC, STATIC).body().ret(invokeStatic(packageHelpers[0]));
+        ClassModel packageModel = packageDefinition.build();
+
+        CompiledUnit hiddenPackageUnit = compileSharded(
+                ClassCompiler.forTarget(hiddenDefiner.compilationTarget()),
+                hiddenDefiner.compilationTarget(),
+                packageModel,
+                packageHelpers);
+        assertThat(hiddenPackageUnit.types()).hasSize(3);
+        assertThat(hiddenDefiner.defineUnit(hiddenPackageUnit).primaryClass().getMethod("evaluate").invoke(null)).isEqualTo(7);
+
+        // Class-loader fallback reflects on declared methods and treats LinkageError from the missing optional type as inaccessible.
+        CompiledUnit nominalPackageUnit = compileSharded(
+                ClassCompiler.forTarget(libDefiner.compilationTarget()),
+                libDefiner.compilationTarget(),
+                packageModel,
+                packageHelpers);
+        assertThat(nominalPackageUnit.types()).containsExactly(packageCallerType);
+        assertThat(libDefiner.defineUnit(nominalPackageUnit).primaryClass().getMethod("evaluate").invoke(null)).isEqualTo(7);
+    }
+
+    @Test
+    void testNominalClassLoaderShardsPackagePrivateInterfaceDefaultAndGeneratedOwner()
+            throws Exception
+    {
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+
+        ClassDesc defaultIfaceType = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".NominalDefaultIface" + NEXT_ID.incrementAndGet());
+        ClassDefinition defaultIface = ClassDefinition.defineInterface(defaultIfaceType);
+        defaultIface.method("bonus", int.class).access(PUBLIC).body().ret(constantInt(3));
+
+        ClassDesc pkgPeerType = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".NominalPackagePeer" + NEXT_ID.incrementAndGet());
+        ClassDefinition pkgPeer = ClassDefinition.define(pkgPeerType).addInterface(defaultIfaceType);
+        FieldDefinition peerField = pkgPeer.field("stored", int.class).access(FINAL).build();
+        Parameter initValue = arg("stored", int.class);
+        MethodDefinition peerCtor = pkgPeer.constructor(initValue);
+        peerCtor.body()
+                .invokeSuperConstructor()
+                .append(peerCtor.thisVariable().setField(peerField, initValue))
+                .ret();
+        MethodDefinition peerRead = pkgPeer.method("read", int.class);
+        peerRead.body().ret(peerRead.thisVariable().getField(peerField));
+        definer.defineClasses(List.of(defaultIface.build(), pkgPeer.build()));
+
+        ClassDesc callerType = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".NominalPackageCaller" + NEXT_ID.incrementAndGet());
+        ClassDefinition caller = ClassDefinition.define(callerType).access(PUBLIC, FINAL);
+        MethodDefinition[] helpers = new MethodDefinition[97];
+        for (int index = 0; index < helpers.length; index++) {
+            helpers[index] = caller.method("helper$expression$" + index, int.class).access(PRIVATE, STATIC, SYNTHETIC);
+            Variable peer = helpers[index].body().declare(
+                    "peer",
+                    BytecodeExpressions.newInstance(pkgPeerType, MethodTypeDesc.of(CD_void, CD_int), constantInt(index)));
+            helpers[index].body().ret(peer.invoke("read", MethodTypeDesc.of(CD_int))
+                    .add(peer.invoke("bonus", MethodTypeDesc.of(CD_int)))
+                    .add(peer.getField(pkgPeerType, "stored", CD_int)));
+        }
+        caller.method("evaluate", int.class).access(PUBLIC, STATIC).body().ret(invokeStatic(helpers[10]));
+
+        CompiledUnit unit = compileSharded(
+                ClassCompiler.forTarget(definer.compilationTarget()),
+                definer.compilationTarget(),
+                caller.build(),
+                helpers);
+        assertThat(unit.types()).hasSize(3);
+        assertThat(primaryMethodNames(unit)).doesNotContain("helper$expression$0", "helper$expression$10");
+        assertThat(definer.defineUnit(unit).primaryClass().getMethod("evaluate").invoke(null)).isEqualTo(23);
+
+        // Generated peer owner in the same LinkageContext also passes companion accessibility checks.
+        ClassDesc generatedPeerType = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedUnitPeer" + NEXT_ID.incrementAndGet());
+        ClassDefinition generatedPeer = ClassDefinition.define(generatedPeerType);
+        FieldDefinition generatedField = generatedPeer.field("value", int.class).access(FINAL).build();
+        Parameter peerArg = arg("value", int.class);
+        MethodDefinition generatedCtor = generatedPeer.constructor(peerArg);
+        generatedCtor.body()
+                .invokeSuperConstructor()
+                .append(generatedCtor.thisVariable().setField(generatedField, peerArg))
+                .ret();
+        MethodDefinition generatedGetValue = generatedPeer.method("getValue", int.class);
+        generatedGetValue.body().ret(generatedGetValue.thisVariable().getField(generatedField));
+        ClassModel generatedPeerModel = generatedPeer.build();
+
+        ClassDesc generatedCallerType = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedPeerCaller" + NEXT_ID.incrementAndGet());
+        ClassDefinition generatedCaller = ClassDefinition.define(generatedCallerType).access(PUBLIC, FINAL);
+        MethodDefinition[] generatedHelpers = new MethodDefinition[97];
+        for (int index = 0; index < generatedHelpers.length; index++) {
+            generatedHelpers[index] = generatedCaller.method("helper$expression$" + index, int.class).access(PRIVATE, STATIC, SYNTHETIC);
+            Variable peer = generatedHelpers[index].body().declare(
+                    "peer",
+                    BytecodeExpressions.newInstance(generatedPeerType, MethodTypeDesc.of(CD_void, CD_int), constantInt(index)));
+            generatedHelpers[index].body().ret(peer.invoke("getValue", MethodTypeDesc.of(CD_int)).add(peer.getField(generatedPeerType, "value", CD_int)));
+        }
+        generatedCaller.method("evaluate", int.class).access(PUBLIC, STATIC).body().ret(invokeStatic(generatedHelpers[5]));
+        ClassModel generatedCallerModel = generatedCaller.build();
+
+        Set<String> generatedMethodNames = Set.copyOf(Arrays.stream(generatedHelpers).map(MethodDefinition::name).toList());
+        ClassSharder.Result sharded = ClassSharder.shard(
+                generatedCallerModel,
+                generatedMethodNames,
+                new LinkageContext(definer.compilationTarget(), List.of(generatedCallerModel, generatedPeerModel)));
+        assertThat(sharded.auxiliaries()).hasSize(2);
+        assertThat(sharded.primary().methods().stream().map(MethodDefinition.Model::name)).doesNotContain("helper$expression$0", "helper$expression$5");
+    }
+
+    @Test
+    void testCallerSensitiveSubclassAndRestrictedLookupPinHelpers()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedCallerSensitiveSubclass" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        MethodDefinition[] helpers = new MethodDefinition[97];
+        helpers[0] = definition.method("helper$expression$0", AtomicIntegerFieldUpdater.class).access(PRIVATE, STATIC, SYNTHETIC);
+        helpers[0].body().ret(invokeStatic(
+                UpdaterAlias.class,
+                "newUpdater",
+                AtomicIntegerFieldUpdater.class,
+                constantClass(CountHolder.class),
+                constantString("count")));
+        helpers[1] = definition.method("helper$expression$1", MethodHandle.class).access(PRIVATE, STATIC, SYNTHETIC);
+        helpers[1].body().ret(invokeStatic(
+                MethodHandles.class,
+                "constant",
+                MethodHandle.class,
+                constantClass(String.class),
+                constantString("ok").cast(Object.class)));
+        for (int index = 2; index < helpers.length; index++) {
+            helpers[index] = definition.method("helper$expression$" + index, int.class).access(PRIVATE, STATIC, SYNTHETIC);
+            helpers[index].body().ret(constantInt(index));
+        }
+        definition.method("evaluate", int.class).access(PUBLIC, STATIC).body()
+                .ret(invokeStatic(helpers[0]).invoke("incrementAndGet", int.class, BytecodeExpressions.newInstance(CountHolder.class).cast(Object.class)));
+        ClassModel model = definition.build();
+
+        StandardClassDefiner nominalDefiner = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        CompiledUnit nominalUnit = compileSharded(
+                ClassCompiler.forTarget(nominalDefiner.compilationTarget()),
+                nominalDefiner.compilationTarget(),
+                model,
+                helpers);
+        assertThat(nominalUnit.types()).hasSize(2);
+        assertThat(primaryMethodNames(nominalUnit))
+                .contains("helper$expression$0")
+                .doesNotContain("helper$expression$1", "helper$expression$96");
+
+        // A privateLookupIn lookup lacks ORIGINAL; caller-sensitive detection must still pin helper$expression$0.
+        MethodHandles.Lookup restrictedLookup = MethodHandles.privateLookupIn(CountHolder.class, MethodHandles.lookup());
+        HiddenClassDefiner restrictedDefiner = HiddenClassDefiner.builder(restrictedLookup).build();
+        CompiledUnit restrictedUnit = compileSharded(
+                ClassCompiler.forTarget(restrictedDefiner.compilationTarget()),
+                restrictedDefiner.compilationTarget(),
+                model,
+                helpers);
+        assertThat(restrictedUnit.types()).hasSize(2);
+        assertThat(primaryMethodNames(restrictedUnit))
+                .contains("helper$expression$0")
+                .doesNotContain("helper$expression$1", "helper$expression$96");
+        assertThat(restrictedDefiner.defineUnit(restrictedUnit).primaryClass().getMethod("evaluate").invoke(null)).isEqualTo(1);
+    }
+
+    @Test
+    void testNominalMethodHandleInvokeWithUnresolvedSelfTypeCompiles()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedSelfPolymorphic" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        definition.constructor().access(PUBLIC).body().invokeSuperConstructor().ret();
+        MethodDefinition[] helpers = new MethodDefinition[97];
+        Parameter handle = arg("handle", MethodHandle.class);
+        Parameter self = arg("self", type);
+        helpers[0] = definition.method("helper$expression$0", Object.class, handle, self).access(PRIVATE, STATIC, SYNTHETIC);
+        helpers[0].body().ret(handle.invoke("invoke", MethodTypeDesc.of(CD_Object, type), self));
+        for (int index = 1; index < helpers.length; index++) {
+            helpers[index] = definition.method("helper$expression$" + index, int.class).access(PRIVATE, STATIC, SYNTHETIC);
+            helpers[index].body().ret(constantInt(index));
+        }
+        Parameter evalHandle = arg("handle", MethodHandle.class);
+        definition.method("evaluate", Object.class, evalHandle).access(PUBLIC, STATIC).body()
+                .ret(invokeStatic(helpers[0], evalHandle, BytecodeExpressions.newInstance(type, MethodTypeDesc.of(CD_void))));
+
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        CompiledUnit unit = compileSharded(
+                ClassCompiler.forTarget(definer.compilationTarget()),
+                definer.compilationTarget(),
+                definition.build(),
+                helpers);
+        assertThat(unit.types()).hasSize(2);
+        assertThat(primaryMethodNames(unit))
+                .contains("helper$expression$0")
+                .doesNotContain("helper$expression$1", "helper$expression$96");
+
+        Class<?> generated = definer.defineUnit(unit).primaryClass();
+        MethodHandle identity = MethodHandles.identity(Object.class);
+        assertThat(generated.getMethod("evaluate", MethodHandle.class).invoke(null, identity)).isInstanceOf(generated);
+    }
+
+    @Test
+    void testGeneratedHelperExceedingMethodHandleArityStaysOnPrimary()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedHighArity" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        MethodDefinition[] helpers = new MethodDefinition[97];
+        // 127 long parameters (254 slots) + 1 int parameter (1 slot) = 128 parameters, 255 slots.
+        Parameter[] wideParams = new Parameter[128];
+        BytecodeExpression[] wideArgs = new BytecodeExpression[128];
+        for (int index = 0; index < 127; index++) {
+            wideParams[index] = arg("p" + index, long.class);
+            wideArgs[index] = constantLong(index);
+        }
+        wideParams[127] = arg("tail", int.class);
+        wideArgs[127] = constantInt(254);
+        helpers[0] = definition.method("helper$expression$0", int.class, wideParams).access(PRIVATE, STATIC, SYNTHETIC);
+        helpers[0].body().ret(wideParams[127]);
+        for (int index = 1; index < helpers.length; index++) {
+            helpers[index] = definition.method("helper$expression$" + index, int.class).access(PRIVATE, STATIC, SYNTHETIC);
+            helpers[index].body().ret(constantInt(index));
+        }
+        definition.method("evaluate", int.class).access(PUBLIC, STATIC).body().ret(invokeStatic(helpers[0], wideArgs));
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit unit = compileSharded(
+                ClassCompiler.forTarget(definer.compilationTarget()),
+                definer.compilationTarget(),
+                definition.build(),
+                helpers);
+        assertThat(unit.types()).hasSize(2);
+        assertThat(primaryMethodNames(unit))
+                .contains("helper$expression$0")
+                .doesNotContain("helper$expression$1", "helper$expression$96");
+        assertThat(definer.defineUnit(unit).primaryClass().getMethod("evaluate").invoke(null)).isEqualTo(254);
+    }
+
+    @Test
+    void testPartialShardingRelievesPrimaryConstantPressure()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedPartialConstantPressure" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        MethodDefinition evaluate = definition.method("evaluate", int.class).access(PUBLIC, STATIC);
+        for (int index = 0; index < 15_000; index++) {
+            evaluate.body().append(constantString("primary-" + index).pop());
+        }
+        MethodDefinition[] helpers = new MethodDefinition[20];
+        DirectMethodHandleDesc bootstrap = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.STATIC,
+                classDesc(TestCompiledUnit.class),
+                "lookupClassCallSite",
+                MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType));
+        helpers[0] = definition.method("helper$expression$0", Class.class).access(PRIVATE, STATIC, SYNTHETIC);
+        helpers[0].body().ret(invokeDynamic(DynamicCallSiteDesc.of(bootstrap, "owner", MethodTypeDesc.of(CD_Class))));
+        for (int helperIndex = 1; helperIndex < helpers.length; helperIndex++) {
+            helpers[helperIndex] = definition.method("helper$expression$" + helperIndex, int.class).access(PRIVATE, STATIC, SYNTHETIC);
+            for (int constantIndex = 0; constantIndex < 500; constantIndex++) {
+                helpers[helperIndex].body().append(constantString("helper-" + helperIndex + "-" + constantIndex).pop());
+            }
+            helpers[helperIndex].body().ret(constantInt(helperIndex));
+        }
+        evaluate.body().append(invokeStatic(helpers[0]).pop()).ret(invokeStatic(helpers[19]));
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit unit = compileSharded(
+                ClassCompiler.forTarget(definer.compilationTarget()),
+                definer.compilationTarget(),
+                definition.build(),
+                helpers);
+        assertThat(unit.types()).hasSize(2);
+        assertThat(primaryMethodNames(unit))
+                .contains("helper$expression$0")
+                .doesNotContain("helper$expression$1", "helper$expression$19");
+        assertThat(definer.defineUnit(unit).primaryClass().getMethod("evaluate").invoke(null)).isEqualTo(19);
     }
 
     private static BytecodeExpression largeConstantExpression(int initialValue)
@@ -1165,10 +1700,24 @@ class TestCompiledUnit
                 definer.compilationTarget(),
                 model,
                 helpers);
-        assertThat(unit.types()).containsExactly(type);
+        assertThat(unit.types()).hasSize(2);
+        assertThat(primaryMethodNames(unit))
+                .contains("helper$expression$0")
+                .doesNotContain("helper$expression$1", "helper$expression$96");
 
         Class<?> generated = definer.defineUnit(unit).primaryClass();
         assertThat(generated.getMethod("evaluate").invoke(null)).isSameAs(generated);
+    }
+
+    private static List<String> primaryMethodNames(CompiledUnit unit)
+    {
+        return unit.report().classes().stream()
+                .filter(info -> info.type().equals(unit.primaryType()))
+                .findFirst()
+                .orElseThrow()
+                .methods().stream()
+                .map(CompilationReport.MethodInfo::name)
+                .toList();
     }
 
     private static CompiledUnit compileSharded(
@@ -1309,6 +1858,25 @@ class TestCompiledUnit
         protected static int protectedValue()
         {
             return 41;
+        }
+    }
+
+    public abstract static class UpdaterAlias<T>
+            extends AtomicIntegerFieldUpdater<T> {}
+
+    public static final class CountHolder
+    {
+        volatile int count;
+    }
+
+    private static final class NestmateData
+    {
+        @SuppressWarnings("unused") // Read by generated companion bytecode
+        private final int secret;
+
+        private NestmateData(int secret)
+        {
+            this.secret = secret;
         }
     }
 }
