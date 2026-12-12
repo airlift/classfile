@@ -24,7 +24,7 @@ import static java.util.Objects.requireNonNull;
 
 /// Immutable hard and optimization budgets used by physical planning.
 ///
-/// @param hardMethodCodeLimit maximum permitted emitted `Code` attribute size
+/// @param hardMethodCodeLimit maximum permitted bytecode length (`code_length`) of an emitted method
 /// @param targetMethodCodeLimit optimization target above which splitting is attempted
 /// @param maxInlineSize ordinary HotSpot inlining-size guidance
 /// @param frequentInlineSize hot-call-site HotSpot inlining-size guidance, also used to identify
@@ -38,7 +38,7 @@ public record CompilationPolicy(
         int frequentInlineSize,
         boolean jitThresholdFallback)
 {
-    private static final int JVM_METHOD_CODE_LIMIT = 65_535;
+    static final int JVM_METHOD_CODE_LIMIT = 65_535;
 
     public CompilationPolicy
     {

@@ -134,16 +134,21 @@ setting can be supplied once.
 
 ### Hard Method Limit
 
-`hardMethodCodeLimit` is the largest emitted `Code` attribute accepted by the
-application. Its default is 65,535 bytes, the classfile limit.
+`hardMethodCodeLimit` sets the maximum bytecode length (`code_length`) of each
+emitted method. It defaults to the classfile limit of 65,535 bytes.
 
-After emission, the compiler compares every exact method size with this limit. A
-method above it causes `CompilationException`; it is never returned as a warning.
-This check applies to `compileClass(...)`, `compileClassBundle(...)`, and
-`compileUnit(...)`.
-The JDK Class-File API and the JVM's checks when it defines and links a class remain
-the backstop for other bounded classfile structures, including descriptors and
-constant pools.
+The JDK Class-File API enforces the 65,535-byte limit during emission. The compiler
+checks a lower configured hard limit after emission. `compileClass(...)`,
+`compileClassBundle(...)`, and `compileUnit(...)` each throw `CompilationException`
+if a method exceeds either limit.
+
+At the default limit, `compileClass(...)` and `compileClassBundle(...)` parse the
+emitted bytes only when hidden lambda targets may need padding. `compileUnit(...)`
+always measures the final classfiles for its report.
+
+For descriptors, constant pools, and other bounded classfile structures, the
+compiler relies on the JDK Class-File API and the JVM's checks during class
+definition and linkage.
 
 Lower hard limits are useful in tests because they exercise splitting without
 creating enormous fixtures.
@@ -708,12 +713,8 @@ Class measurements include:
 - field count;
 - all emitted methods.
 
-Method measurements include:
-
-- name and descriptor;
-- exact `Code` attribute length;
-- maximum operand-stack depth;
-- maximum local slots.
+For each method, the report records the name and descriptor, exact bytecode
+length (`code_length`), maximum operand-stack depth, and maximum local slots.
 
 The compiler currently emits two warning categories:
 
@@ -777,14 +778,18 @@ inventing cyclic runtime linkage.
 
 Candidate selection uses estimates. Exact bytecode size depends on constant-pool
 layout, local indexes, branch widths, and instruction forms selected during emission.
-The compiler measures the final classfiles and enforces the hard method limit then.
-It does not currently feed exact measurements into an iterative replanning pass.
+The compiler does not repeat planning after measuring the emitted bytecode.
 
-A method above the configured hard limit fails with its physical class, method,
-descriptor, actual size, and configured limit. When the JVM rejects a class a definer is
-defining and the JDK verifier finds a defect in it or in a class defined with it, the
-definer fails with a verification error that includes a JDK classfile disassembly of the
-defective class to aid diagnosis; otherwise the rejection is the JVM's own error.
+If a method exceeds 65,535 bytes, the JDK builder rejects it during emission.
+The resulting `CompilationException` carries the JDK's code-length error as its
+cause. If the method fits in 65,535 bytes but exceeds a lower configured hard
+limit, the compiler reports the physical class, method name, descriptor, actual
+bytecode length, and configured limit.
+
+When the JVM rejects a class during definition, the definer runs the JDK
+verifier. If the verifier finds a defect in that class or a class defined with
+it, the verification error includes a JDK classfile disassembly of the defective
+class. Otherwise the definer propagates the JVM's error.
 
 ## Inspection And Tests
 

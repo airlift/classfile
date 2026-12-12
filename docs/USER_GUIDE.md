@@ -895,11 +895,11 @@ boundaries:
 - **Complex control flow may pin a region.** Loops, exception regions, non-local
   transfers, receiver-sensitive constructor code, and caller-sensitive operations
   are moved only when the compiler can prove equivalent Java behavior.
-- **One indivisible operation can still be too large.** If expression and statement
-  decomposition find no legal boundary below the hard method limit, compilation
-  fails with the physical method name, actual code size, and configured limit. The
-  hard-limit error does not reconstruct a full Java-level explanation of the rejected
-  region.
+- **One indivisible operation can still be too large.** If a method exceeds
+  65,535 bytes of bytecode, the JDK builder rejects it during emission and
+  `CompilationException` wraps the JDK's code-length error. If emission succeeds
+  but the method exceeds a lower configured hard limit, the compiler reports the
+  physical method name, actual bytecode length, and configured limit.
 - **Class-level heroics are limited.** The compiler shards generated helpers and
   constants, but it does not invent arbitrary object graphs, reconstruct constants,
   or build cyclic mutable linkage protocols.

@@ -205,9 +205,11 @@ class TestRuntimeDefiners
                 .maxInlineSize(35)
                 .frequentInlineSize(325)
                 .build();
-        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget())
-                .policy(policy)
-                .compileUnit(classDefinition.build());
+        ClassCompiler compiler = ClassCompiler.forTarget(definer.compilationTarget()).policy(policy);
+        ClassModel model = classDefinition.build();
+        CompiledUnit unit = compiler.compileUnit(model);
+        // Compilation without a report must still apply the same hidden lambda padding.
+        assertThat(compiler.compileClass(model).classfile()).isEqualTo(unit.classfile(model.type()));
         assertThat(unit.report().classes().getFirst().methods())
                 .filteredOn(method -> method.name().equals("lambda") || method.name().equals("primitiveLambda"))
                 .allSatisfy(method -> assertThat(method.codeBytes()).isLessThan(unit.report().policy().frequentInlineSize()));
@@ -220,6 +222,18 @@ class TestRuntimeDefiners
         assertThat(unit.report().classes().getFirst().methods())
                 .filteredOn(method -> method.name().equals("get") || method.name().equals("getStatic") || method.name().equals("getPrimitive"))
                 .allSatisfy(method -> assertThat(method.codeBytes()).isLessThan(unit.report().policy().frequentInlineSize()));
+
+        ClassCompiler withoutPadding = ClassCompiler.forTarget(definer.compilationTarget())
+                .policy(CompilationPolicy.builder()
+                        .targetMethodCodeLimit(policy.targetMethodCodeLimit())
+                        .frequentInlineSize(policy.targetMethodCodeLimit())
+                        .build());
+        CompiledUnit unpadded = withoutPadding.compileUnit(model);
+        assertThat(withoutPadding.compileClass(model).classfile()).isEqualTo(unpadded.classfile(model.type()));
+        assertThat(unpadded.report().classes().getFirst().methods())
+                .filteredOn(method -> method.name().equals("staticLambda"))
+                .singleElement()
+                .satisfies(method -> assertThat(method.codeBytes()).isLessThanOrEqualTo(policy.frequentInlineSize()));
 
         Class<?> generated = definer.defineUnit(unit).primaryClass();
         Object instance = generated.getConstructor().newInstance();

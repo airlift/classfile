@@ -612,13 +612,48 @@ class TestCompiledUnit
 
         assertThatThrownBy(() -> compiler.compileClass(model))
                 .isInstanceOf(CompilationException.class)
-                .hasMessageContaining("above the configured hard limit of 1 bytes");
+                .hasMessageContaining("above the configured 1-byte hard limit");
         assertThatThrownBy(() -> compiler.compileClassBundle(List.of(model)))
                 .isInstanceOf(CompilationException.class)
-                .hasMessageContaining("above the configured hard limit of 1 bytes");
+                .hasMessageContaining("above the configured 1-byte hard limit");
         assertThatThrownBy(() -> compiler.compileUnit(model))
                 .isInstanceOf(CompilationException.class)
-                .hasMessageContaining("above the configured hard limit of 1 bytes");
+                .hasMessageContaining("above the configured 1-byte hard limit");
+    }
+
+    @Test
+    void testJvmMethodLimitAppliesToEveryCompilationForm()
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedJvmLimit" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        CodeBlock.Builder body = definition.classInitializer().body();
+        // Class initializers stay in one method. Each iconst_0/pop pair takes two bytes,
+        // and the compiler appends a one-byte return.
+        BytecodeExpression zero = constantInt(0);
+        for (int index = 0; index < 32_767; index++) {
+            body.append(zero);
+        }
+        ClassCompiler compiler = ClassCompiler.forTarget(CompilationTarget.forClassLoader(getClass().getClassLoader()));
+        ClassModel atLimit = definition.build();
+        CompiledUnit unit = compiler.compileUnit(atLimit);
+        assertThat(unit.report().classes().getFirst().methods())
+                .filteredOn(method -> method.name().equals("<clinit>"))
+                .extracting(CompilationReport.MethodInfo::codeBytes)
+                .containsExactly(65_535);
+        assertThat(compiler.compileClass(atLimit).classfile()).isEqualTo(unit.classfile(type));
+        assertThat(compiler.compileClassBundle(List.of(atLimit)).classfile(type)).isEqualTo(unit.classfile(type));
+
+        body.append(zero);
+        ClassModel oversized = definition.build();
+        assertThatThrownBy(() -> compiler.compileClass(oversized))
+                .isInstanceOf(CompilationException.class)
+                .hasCauseInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> compiler.compileClassBundle(List.of(oversized)))
+                .isInstanceOf(CompilationException.class)
+                .hasCauseInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> compiler.compileUnit(oversized))
+                .isInstanceOf(CompilationException.class)
+                .hasCauseInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
