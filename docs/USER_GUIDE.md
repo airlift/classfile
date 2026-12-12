@@ -864,7 +864,9 @@ classes that were not present in the logical model. The compiler performs:
 - static extraction of constructor expressions both before receiver initialization
   and after it; completed-model validation prevents pre-initialization receiver capture;
 - readable helper naming derived from the logical method and descriptions;
-- companion-class partitioning under helper-count or constant-pool pressure;
+- companion-class partitioning of generated helpers under helper-count or constant-pool
+  pressure, and of eligible authored `private static` methods under constant-pool
+  pressure;
 - dependency-ordered, method-handle linkage of companions for both nominal and
   hidden definition.
 
@@ -900,9 +902,18 @@ boundaries:
   `CompilationException` wraps the JDK's code-length error. If emission succeeds
   but the method exceeds a lower configured hard limit, the compiler reports the
   physical method name, actual bytecode length, and configured limit.
-- **Class-level heroics are limited.** The compiler shards generated helpers and
-  constants, but it does not invent arbitrary object graphs, reconstruct constants,
-  or build cyclic mutable linkage protocols.
+- **Class-level heroics are limited.** Under helper-count or constant-pool pressure,
+  the compiler shards movable generated helpers into companion classes; under
+  constant-pool pressure, it may also move eligible authored `private static` methods
+  (non-`synchronized` and not targeted by a lambda or other direct method handle, when
+  no method in the class makes a caller-sensitive call). A moved authored method becomes
+  a `public static` synthetic method on its companion, is no longer present on the
+  primary class, and cannot be found by name via reflection or `MethodHandles.Lookup`.
+  Methods that use raw `invokeDynamic` or dynamic constants stay on the primary class,
+  whereas `boundConstant(...)`, bound method handles, and placeholders do not pin them;
+  code that wants large classes to split should prefer the managed forms. The compiler
+  does not invent arbitrary object graphs, reconstruct constants, or build cyclic
+  mutable linkage protocols.
 - **Synthetic expressions must be functional.** A stateful extension can be expanded
   during validation, planning, and emission and is invalid even if it appears to work
   in a small test.

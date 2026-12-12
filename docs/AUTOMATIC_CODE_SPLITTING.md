@@ -62,7 +62,8 @@ hash = hash$statements$3(values, hash);
 return hash;
 ```
 
-If the generated helpers put too much pressure on one class, they are moved into
+If generated helpers — or authored `private static` methods under constant-pool
+pressure — put too much pressure on one class, movable methods are moved into
 synthetic companion classes. Calls to those companions are linked with method handles
 rather than symbolic generated-class references.
 
@@ -72,8 +73,9 @@ rather than symbolic generated-class references.
 
 1. Split large expressions into static helper methods.
 2. Split eligible top-level statement sequences into static helper methods.
-3. Move generated helpers into companion classes when helper count or constant usage
-   puts pressure on the primary class.
+3. Move eligible generated helpers — and, under constant-pool pressure, eligible
+   authored `private static` methods — into companion classes when helper count or
+   constant usage puts pressure on the primary class.
 4. Emit every physical class, measure the exact classfiles, optionally re-emit a
    hidden-lambda owner to preserve a JIT boundary, enforce the configured hard method
    limit, and produce a `CompilationReport`.
@@ -587,16 +589,24 @@ fail if it exceeds the hard limit.
 ## Companion Classes
 
 Generated helpers normally remain in the primary physical class. `ClassSharder` moves
-eligible helpers into synthetic companion classes when either of these planning
+eligible methods into synthetic companion classes when either of these planning
 thresholds is exceeded:
 
-- more than 96 generated helpers in one class;
-- more than 20,000 estimated constant references across the class.
+- more than 96 generated helpers in one class (moves movable generated helpers);
+- more than 20,000 estimated constant references across the class (moves movable
+  generated helpers and eligible authored `private static` methods).
 
-Movable helpers are ordered topologically (callees before callers) and grouped into
-companions containing at most 96 helpers and at most 20,000 estimated constant
+Authored `private static` methods are not counted toward the 96-helper limit and become
+sharding candidates only when constant references exceed the 20,000-reference threshold,
+so classes without constant-pool pressure are not split because of authored methods.
+When an eligible authored `private static` method moves into a companion, it is no
+longer present on the primary class and cannot be looked up by name on that class (for
+example, via reflection or a `MethodHandles.Lookup`).
+
+Movable candidates are ordered topologically (callees before callers) and grouped into
+companions containing at most 96 methods and at most 20,000 estimated constant
 references, except a single larger method. Companion types use a readable
-source-derived name such as `GeneratedStrategy$Generated1`, and moved helpers become
+source-derived name such as `GeneratedStrategy$Generated1`, and moved methods become
 `public static` synthetic methods on their companion.
 
 These thresholds are conservative planning values, not JVM limits and not public
@@ -604,8 +614,8 @@ binary compatibility promises.
 
 ### Movability
 
-A helper can move only when it is independent of caller identity and of state owned by
-the logical class. The sharder pins a generated helper that:
+A method can move only when it is independent of caller identity and of state owned by
+the logical class. The sharder pins a candidate method that:
 
 - takes more than 254 parameter slots (calling through a linked `MethodHandle` uses one
   of the JVM's 255 argument slots);
@@ -621,28 +631,38 @@ the logical class. The sharder pins a generated helper that:
   `@CallerSensitive` boot/platform method.
 
 Method-local control flow — including `try`/`catch`, labels, jumps, `break`, and
-`continue` — does not pin a helper. Movability is checked recursively through nested
+`continue` — does not pin a method. Movability is checked recursively through nested
 statements and synthetic-expression expansions.
 
-For hidden-class compilation, a helper is also pinned when its descriptor, local
+Authored `private static` candidates have three additional restrictions:
+
+- `synchronized` methods stay on the primary class, because moving them would change
+  the monitor from the primary class to the companion;
+- a method targeted by a lambda or other direct method handle anywhere in the class
+  stays on the primary class;
+- any caller-sensitive call (`StackWalker`, `MethodHandles.lookup`, or a
+  `@CallerSensitive` boot/platform method) anywhere in the class keeps all authored
+  methods on the primary class.
+
+For hidden-class compilation, a candidate is also pinned when its descriptor, local
 types, expression metadata, or constant descriptors refer symbolically to the logical
 hidden class. Hidden classes cannot be resolved by their authored binary name from a
-separately defined companion. Helpers with authored generic signatures or annotations
+separately defined companion. Methods with authored generic signatures or annotations
 are conservatively pinned because those metadata structures can carry the same kind of
 symbolic reference.
 
 A method using a raw `invokeDynamic` or dynamic constant always stays on the primary
 class because the JVM supplies the physical instruction owner as the bootstrap `Lookup`.
 Compiler-managed `boundConstant(...)`, bound method handles, placeholders, and
-generated linked-method calls do not pin their containing helper: their runtime data is
+generated linked-method calls do not pin their containing method: their runtime data is
 attached to whichever physical class receives them. Code that wants large classes to
 split should therefore prefer `boundConstant(...)`, bound method handles, and
 placeholders over raw `invokeDynamic` or dynamic constants. `classData()` is currently
 represented as a dynamic constant and is therefore conservatively pinned as well.
 
-Class sharding supports partial sharding. Movable helpers are sorted callees before
-callers so forward dependencies shard cleanly; self-recursive helpers remain movable
-within their companion. Pinned helpers, mutual-recursion cycles, and any helpers that
+Class sharding supports partial sharding. Movable candidates are sorted callees before
+callers so forward dependencies shard cleanly; self-recursive candidates remain movable
+within their companion. Pinned methods, mutual-recursion cycles, and any candidates that
 depend on them stay on the primary class while the remaining acyclic subset moves into
 companions whenever moving relieves the exceeded threshold.
 
@@ -775,12 +795,12 @@ expressions inside it can still split.
 
 ### Class Sharding Constraints
 
-A pinned helper, a mutual-recursion cycle between helpers, and any helper that calls
-them remain on the primary class so cross-class companion links stay strictly acyclic.
-All other movable helpers — including forward dependencies and self-recursive helpers —
-can shard into companions. If the remaining primary class still exceeds a classfile
-structural limit, classfile emission fails rather than changing visibility or inventing
-cyclic runtime linkage.
+A pinned candidate, a mutual-recursion cycle between candidates, and any candidate that
+calls them remain on the primary class so cross-class companion links stay strictly
+acyclic. All other movable candidates — including forward dependencies and
+self-recursive methods — can shard into companions. If the remaining primary class still
+exceeds a classfile structural limit, classfile emission fails rather than changing
+visibility or inventing cyclic runtime linkage.
 
 ### Exact Size Is Known After Emission
 
@@ -868,7 +888,7 @@ but it would make generated Java semantics and stack traces harder to understand
 
 ### Cyclic Class Sharding
 
-The sharder moves the acyclic movable subset of helpers in topological order, leaving
+The sharder moves the acyclic movable subset of candidates in topological order, leaving
 mutual-recursion cycles and their callers on the primary class. More aggressive designs
 could group strongly connected components into one companion or use mutable call sites
 or staged linkage for cycles. The current acyclic rule deliberately avoids that runtime

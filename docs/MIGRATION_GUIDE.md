@@ -650,8 +650,8 @@ The physical planner can then:
   continuation helpers;
 - extract constructor argument expressions that do not use the uninitialized
   receiver;
-- partition generated helpers into companion classes under method-count and
-  constant-pool pressure;
+- partition generated helpers (and, under constant-pool pressure, eligible authored
+  `private static` methods) into companion classes;
 - link companions by method handle for both nominal and hidden classes;
 - preserve readable names derived from the logical method and statement
   descriptions.
