@@ -521,6 +521,39 @@ than the constant pool. The compiler validates and adapts the binding for the ac
 definition target. `boundMethodHandle(handle)` provides the corresponding invocation
 form for a method handle.
 
+A `Placeholder` stands for a value that is supplied after compilation, so one compiled
+unit can be defined many times with different values. `placeholder(...)` reads it and
+`placeholderHandle(...)` invokes a method handle of a declared type:
+
+```java
+HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+Placeholder<Pattern> pattern = Placeholder.of("pattern", Pattern.class);
+Placeholder<MethodHandle> normalize = Placeholder.ofMethodHandle(
+        "normalize", methodType(CharSequence.class, CharSequence.class));
+
+definition.method("matches", boolean.class, value).access(PUBLIC, STATIC)
+        .body()
+        .ret(placeholder(pattern)
+                .invoke("matcher", Matcher.class, placeholderHandle(normalize).invoke(value))
+                .invoke("matches", boolean.class));
+CompiledUnit template = ClassCompiler.forTarget(definer.compilationTarget())
+        .compileUnit(definition.build());
+
+DefinedUnit defined = definer.defineUnit(
+        template.bind(Map.of(pattern, queryPattern, normalize, queryNormalize)));
+```
+
+`CompiledUnit.bind(...)` rejects a missing value, a value of the wrong type, and a
+method handle whose type differs from the declared one. It adapts each handle to the
+signature its call sites were compiled with, and fills every physical class that reads
+a placeholder from the same map entry. Binding a bound unit again replaces every
+value. A definer rejects a unit that still has unbound placeholders.
+
+The name tells placeholders apart in messages; two placeholders with the same name
+are still distinct. Placeholders require `compileUnit(...)`. Compile for a
+`HiddenClassDefiner` to define the bound units repeatedly, because nominal classes
+cannot be defined twice in one class loader.
+
 Applications may define a `SyntheticExpression` for domain operations. Its
 `expansion(...)` returns an immutable `ExpressionPlan` containing optional setup and
 a value expressed in the standard model. Expansion must be functional: it must be
@@ -762,19 +795,21 @@ CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget())
 
 For hidden classes, this uses the JDK hidden-class class-data mechanism. For nominal
 classes, equivalent per-class runtime data is supplied by the generated class loader.
-`boundConstant(...)`, bound method handles, and generated companion links share this
-runtime-data channel without requiring fields containing globally registered keys.
+`boundConstant(...)`, bound method handles, placeholders, and generated companion links
+share this runtime-data channel without requiring fields containing globally
+registered keys. A compiled unit can be reused with different values: declare them as
+placeholders and fill them with `CompiledUnit.bind(...)` before each definition.
 Compiled artifacts retain every declared `classData(T)` use. Definers validate the
 effective class-data value after compiler and definer configuration are merged, before
 installing classfiles. Missing data and values incompatible with any declared use fail
 definition immediately rather than during bootstrap linkage.
 
 Classfile is designed primarily to compile and define generated classes in the same
-runtime. A unit that uses class data, bound constants, bound method handles, or
-generated companion links is not a self-contained persistent classfile: retain the
-`CompiledUnit` and define it through the corresponding definer. Callers that avoid
-runtime bindings may use `CompiledUnit.classfile(...)` when they deliberately need
-the emitted bytes.
+runtime. A unit that uses class data, bound constants, bound method handles,
+placeholders, or generated companion links is not a self-contained persistent
+classfile: retain the `CompiledUnit` and define it through the corresponding definer.
+Callers that avoid runtime bindings may use `CompiledUnit.classfile(...)` when they
+deliberately need the emitted bytes.
 
 ### Compilation Reports
 

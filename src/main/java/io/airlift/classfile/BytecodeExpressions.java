@@ -195,6 +195,27 @@ public final class BytecodeExpressions
         return new BoundMethodHandle(handle);
     }
 
+    /// Reads a value that is supplied after compilation with [CompiledUnit#bind(java.util.Map)].
+    /// The placeholder's type must be visible from the compilation target. The class must be
+    /// compiled with [ClassCompiler#compileUnit(ClassModel)]; the other compile methods reject a
+    /// placeholder.
+    public static BytecodeExpression placeholder(Placeholder<?> placeholder)
+    {
+        requireNonNull(placeholder, "placeholder is null");
+        return core(new ExpressionNode.PlaceholderConstant(classDesc(placeholder.type()), placeholder));
+    }
+
+    /// Invokes a method handle that is supplied after compilation with
+    /// [CompiledUnit#bind(java.util.Map)]. The placeholder must come from
+    /// [Placeholder#ofMethodHandle(String,java.lang.invoke.MethodType)]. Inaccessible signature
+    /// types are adapted the way [BytecodeExpressions#boundMethodHandle(MethodHandle)] adapts
+    /// them. The class must be compiled with [ClassCompiler#compileUnit(ClassModel)]; the other
+    /// compile methods reject a placeholder.
+    public static BoundMethodHandle placeholderHandle(Placeholder<MethodHandle> placeholder)
+    {
+        return new BoundMethodHandle(placeholder);
+    }
+
     static BytecodeExpression invokeLinked(MethodDefinition method, BytecodeExpression... arguments)
     {
         requireNonNull(method, "method is null");

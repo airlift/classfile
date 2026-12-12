@@ -59,6 +59,8 @@ class TestDependencyPolicy
             "invokeStatic",
             "newArray",
             "newInstance",
+            "placeholder",
+            "placeholderHandle",
             "setStatic");
 
     @Test

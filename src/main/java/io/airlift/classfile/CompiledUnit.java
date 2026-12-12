@@ -16,6 +16,7 @@ package io.airlift.classfile;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodType;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -26,6 +27,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
+import static io.airlift.classfile.DescriptorUtils.classDesc;
 import static java.util.Objects.requireNonNull;
 
 /// A complete compilation result, including any physical helper classes and their runtime linkage.
@@ -90,6 +92,52 @@ public final class CompiledUnit
         return definitionOrder;
     }
 
+    /// Returns a unit with the same classfiles, linkage, and report whose placeholders are filled
+    /// with the given values.
+    ///
+    /// Every placeholder the compiled code reads must have a value of its declared type, and a
+    /// method handle must have exactly its declared method type; anything else is rejected here
+    /// rather than when the generated code first runs. A placeholder is filled from the same map
+    /// entry in every physical class that reads it; a method handle is adapted to each call
+    /// site's type. Entries for placeholders the compiled code does not read are ignored.
+    ///
+    /// This unit is unchanged and may be bound again, so one compilation serves many definitions
+    /// that differ only in these values. Binding a unit that is already bound replaces every
+    /// value, so the values must be complete each time. Compile for a [HiddenClassDefiner]'s
+    /// `compilationTarget()` to define the results repeatedly; nominal classes cannot be defined
+    /// twice in one class loader.
+    public CompiledUnit bind(Map<? extends Placeholder<?>, ?> values)
+    {
+        requireNonNull(values, "values is null");
+        List<Artifact> bound = artifacts.values().stream()
+                .map(artifact -> artifact.bind(binding -> boundValue(binding, values)))
+                .toList();
+        return new CompiledUnit(target, primaryType, bound, report);
+    }
+
+    private Object boundValue(PlaceholderBinding binding, Map<? extends Placeholder<?>, ?> values)
+    {
+        Placeholder<?> placeholder = binding.placeholder();
+        Object value = values.get(placeholder);
+        if (value == null) {
+            throw new IllegalArgumentException("No value for " + placeholder);
+        }
+        // The compiler rejects a type the target resolves differently, so the target check is a backstop.
+        if (!placeholder.type().isInstance(value) || !target.isInstance(value, classDesc(placeholder.type()))) {
+            throw new IllegalArgumentException("Value of type %s cannot fill %s".formatted(value.getClass().getName(), placeholder));
+        }
+        Optional<MethodType> methodType = placeholder.methodType();
+        if (methodType.isEmpty()) {
+            return value;
+        }
+        MethodHandle handle = (MethodHandle) value;
+        if (!handle.type().equals(methodType.orElseThrow())) {
+            throw new IllegalArgumentException("Method handle of type %s cannot fill %s".formatted(handle.type(), placeholder));
+        }
+        // A varargs collector would collect a trailing array argument instead of passing it through.
+        return binding.adaptedType().map(type -> handle.asFixedArity().asType(type)).orElse(handle);
+    }
+
     /// Returns generated methods owned by a physical type that must be linked before callers of
     /// that type are defined.
     Set<LinkedMethod> linkedMethodsOwnedBy(ClassDesc type)
@@ -125,15 +173,24 @@ public final class CompiledUnit
                     case MethodBinding method -> requireNonNull(
                             methodResolver.apply(method.method()),
                             "Method resolver returned null for " + method.method());
+                    case PlaceholderBinding placeholder -> placeholder.value().orElseThrow(() -> unbound(placeholder));
                 })
                 .toList();
         return new RuntimeData(artifact.classData(), values);
     }
 
-    /// Validates definer-configured runtime data before any physical class is defined.
-    void validateConfiguredRuntimeData(RuntimeData configuredRuntimeData)
+    /// Validates that every placeholder is bound and that definer-configured runtime data is
+    /// compatible, before any physical class is defined.
+    void validateDefinable(RuntimeData configuredRuntimeData)
     {
         requireNonNull(configuredRuntimeData, "configuredRuntimeData is null");
+        for (Artifact artifact : artifacts.values()) {
+            for (Binding binding : artifact.bindings()) {
+                if (binding instanceof PlaceholderBinding placeholder && placeholder.value().isEmpty()) {
+                    throw unbound(placeholder);
+                }
+            }
+        }
         if (!configuredRuntimeData.bindings().isEmpty() && artifacts.values().stream().anyMatch(artifact -> !artifact.bindings().isEmpty())) {
             throw new IllegalArgumentException("Runtime data is incompatible");
         }
@@ -153,6 +210,11 @@ public final class CompiledUnit
     {
         Artifact artifact = artifact(type);
         RuntimeDataRequirements.validate(target, artifact.type(), artifacts.keySet(), artifact.classDataTypes(), runtimeData);
+    }
+
+    private static IllegalStateException unbound(PlaceholderBinding binding)
+    {
+        return new IllegalStateException("Compiled unit has no value for %s; bind it before defining the unit".formatted(binding.placeholder()));
     }
 
     private Artifact artifact(ClassDesc type)
@@ -250,6 +312,26 @@ public final class CompiledUnit
             }
         }
 
+        // Both artifacts are immutable, so the bound one shares the classfile instead of copying it.
+        private Artifact(Artifact source, List<Binding> bindings)
+        {
+            this.type = source.type;
+            this.classfile = source.classfile;
+            this.classData = source.classData;
+            this.bindings = List.copyOf(bindings);
+            this.classDataTypes = source.classDataTypes;
+            this.lambdaFactoryRequired = source.lambdaFactoryRequired;
+            this.classInfo = source.classInfo;
+        }
+
+        Artifact bind(Function<PlaceholderBinding, Object> values)
+        {
+            List<Binding> bound = bindings.stream()
+                    .<Binding>map(binding -> binding instanceof PlaceholderBinding placeholder ? placeholder.withValue(values.apply(placeholder)) : binding)
+                    .toList();
+            return new Artifact(this, bound);
+        }
+
         ClassDesc type()
         {
             return type;
@@ -287,7 +369,9 @@ public final class CompiledUnit
     }
 
     sealed interface Binding
-            permits MethodBinding, ValueBinding {}
+            permits MethodBinding,
+                    PlaceholderBinding,
+                    ValueBinding {}
 
     record ValueBinding(Object value)
             implements Binding
@@ -304,6 +388,25 @@ public final class CompiledUnit
         MethodBinding
         {
             requireNonNull(method, "method is null");
+        }
+    }
+
+    /// A slot filled by [CompiledUnit#bind(Map)]. A method handle that generated code invokes
+    /// is adapted to the type its call site was compiled with. A filled slot keeps its
+    /// placeholder, so binding again replaces the value.
+    record PlaceholderBinding(Placeholder<?> placeholder, Optional<MethodType> adaptedType, Optional<Object> value)
+            implements Binding
+    {
+        PlaceholderBinding
+        {
+            requireNonNull(placeholder, "placeholder is null");
+            requireNonNull(adaptedType, "adaptedType is null");
+            requireNonNull(value, "value is null");
+        }
+
+        PlaceholderBinding withValue(Object value)
+        {
+            return new PlaceholderBinding(placeholder, adaptedType, Optional.of(value));
         }
     }
 }

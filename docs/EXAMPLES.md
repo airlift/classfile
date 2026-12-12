@@ -108,7 +108,7 @@ The suite contains more than twenty standalone scenarios:
 | Exceptions | typed catches, catch locals, `finally` on return/break/continue/jump, exceptions thrown by `finally` |
 | Reuse and scope | repeated block placement, parent captures, owned locals, sibling slot reuse, invalid captures, cycles |
 | Extensions | value-only synthetic expressions, structured synthetic expressions, repeated expansion, invalid recursion |
-| Runtime | typed standard classes, multi-class bundles, hidden classes, shared loaders, class data, bound constants, target-adapted method handles |
+| Runtime | typed standard classes, multi-class bundles, hidden classes, shared loaders, class data, bound constants, target-adapted method handles, placeholders bound after compilation |
 | Trino-shaped generators | projection/filter work, flat strategy/chunk classes, fixed/variable storage, identity, hashing, runtime-bound operators |
 | Metadata and tools | annotations, signatures, exceptions, constants, verification, readable dumps, dependency guardrails |
 
@@ -131,7 +131,7 @@ The source entry points are:
 - [`TestTrinoWorkloadFixtures`](../src/test/java/io/airlift/classfile/TestTrinoWorkloadFixtures.java): distilled shapes from six complex Trino generator families.
 - [`TestPageFunctionCompilerClassfile`](../src/test/java/io/airlift/classfile/TestPageFunctionCompilerClassfile.java): substantial PageFunctionCompiler-shaped projection and filter classes using Classfile.
 - [`TestFlatHashStrategyCompilerClassfile`](../src/test/java/io/airlift/classfile/TestFlatHashStrategyCompilerClassfile.java): a legacy manual strategy/chunk class pair retained to cover explicitly authored multi-class bundles.
-- [`TestCompiledUnit`](../src/test/java/io/airlift/classfile/TestCompiledUnit.java): forced-budget examples for expression and statement splitting, readable helpers, constructor pre-super extraction, warnings, constant-pool companions, and name-free nominal/hidden linkage.
+- [`TestCompiledUnit`](../src/test/java/io/airlift/classfile/TestCompiledUnit.java): forced-budget examples for expression and statement splitting, readable helpers, constructor pre-super extraction, warnings, constant-pool companions, name-free nominal/hidden linkage, and placeholders bound after compilation.
 - [`TestAutomaticFlatHashSplitting`](../src/test/java/io/airlift/classfile/TestAutomaticFlatHashSplitting.java): the de-chunked 2,001-field FlatHash acceptance workload and 10,000-field stress path.
 - [`TestAutomaticRowConstructorSplitting`](../src/test/java/io/airlift/classfile/TestAutomaticRowConstructorSplitting.java): de-chunked, conditionally initialized row fields with scoped locals, automatic block extraction, and captured-local safety.
 

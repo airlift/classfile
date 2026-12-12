@@ -107,7 +107,7 @@ public final class HiddenClassDefiner
     {
         requireNonNull(unit, "unit is null");
         unit.target().requireCompatibleWith(compilationTarget());
-        unit.validateConfiguredRuntimeData(runtimeData);
+        unit.validateDefinable(runtimeData);
         Map<CompiledUnit.LinkedMethod, MethodHandle> linkedMethods = new LinkedHashMap<>();
         Map<ClassDesc, Class<?>> classes = new LinkedHashMap<>();
         Map<ClassDesc, MethodHandles.Lookup> lookups = new LinkedHashMap<>();

@@ -17,6 +17,7 @@ import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.MethodHandle;
 import java.util.List;
+import java.util.function.Function;
 
 import static io.airlift.classfile.DescriptorUtils.isNarrowInteger;
 import static io.airlift.classfile.DescriptorUtils.methodType;
@@ -25,13 +26,25 @@ import static java.util.Objects.requireNonNull;
 /// A runtime-bound method handle whose linkage signature is selected for the compilation target.
 public final class BoundMethodHandle
 {
-    private final MethodHandle handle;
     private final MethodTypeDesc type;
+    private final String description;
+    private final Function<List<BytecodeExpression>, ExpressionNode> invocation;
 
     BoundMethodHandle(MethodHandle handle)
     {
-        this.handle = requireNonNull(handle, "handle is null");
+        requireNonNull(handle, "handle is null");
         type = methodType(handle.type());
+        description = "boundMethodHandle" + type.descriptorString();
+        invocation = arguments -> new ExpressionNode.BoundMethodHandleInvocation(type.returnType(), handle, type, arguments);
+    }
+
+    BoundMethodHandle(Placeholder<MethodHandle> placeholder)
+    {
+        requireNonNull(placeholder, "placeholder is null");
+        type = methodType(placeholder.methodType()
+                .orElseThrow(() -> new IllegalArgumentException("placeholder does not declare a method type: " + placeholder)));
+        description = placeholder.toString();
+        invocation = arguments -> new ExpressionNode.PlaceholderHandleInvocation(type.returnType(), placeholder, type, arguments);
     }
 
     public MethodTypeDesc type()
@@ -39,7 +52,7 @@ public final class BoundMethodHandle
         return type;
     }
 
-    /// Creates an invocation expression after validating arguments against the original handle
+    /// Creates an invocation expression after validating arguments against the declared handle
     /// signature. Inaccessible reference types are adapted when the expression is compiled for its
     /// target.
     public BytecodeExpression invoke(BytecodeExpression... arguments)
@@ -59,16 +72,12 @@ public final class BoundMethodHandle
                         .formatted(index, actual.displayName(), expected.displayName()));
             }
         }
-        return new CoreExpression(new ExpressionNode.BoundMethodHandleInvocation(
-                type.returnType(),
-                handle,
-                type,
-                List.of(arguments)));
+        return new CoreExpression(invocation.apply(List.of(arguments)));
     }
 
     @Override
     public String toString()
     {
-        return "boundMethodHandle" + type.descriptorString();
+        return description;
     }
 }

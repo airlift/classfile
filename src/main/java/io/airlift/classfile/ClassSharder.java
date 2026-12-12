@@ -266,7 +266,9 @@ final class ClassSharder
                          ExpressionNode.ArraySet _,
                          ExpressionNode.NewArray _,
                          ExpressionNode.BoundConstant _,
+                         ExpressionNode.PlaceholderConstant _,
                          ExpressionNode.BoundMethodHandleInvocation _,
+                         ExpressionNode.PlaceholderHandleInvocation _,
                          ExpressionNode.LinkedMethodInvocation _,
                          ExpressionNode.SetVariable _,
                          ExpressionNode.Increment _,
@@ -408,6 +410,7 @@ final class ClassSharder
                         case ExpressionNode.NewInstance value -> reference(value.constructorType());
                         case ExpressionNode.DynamicConstant value -> reference(value.constant());
                         case ExpressionNode.BoundMethodHandleInvocation value -> reference(value.methodType());
+                        case ExpressionNode.PlaceholderHandleInvocation value -> reference(value.methodType());
                         case ExpressionNode.LinkedMethodInvocation value -> {
                             reference(value.method().owner());
                             reference(value.method().type());
@@ -426,6 +429,7 @@ final class ClassSharder
                              ExpressionNode.ArraySet _,
                              ExpressionNode.NewArray _,
                              ExpressionNode.BoundConstant _,
+                             ExpressionNode.PlaceholderConstant _,
                              ExpressionNode.SetVariable _,
                              ExpressionNode.Increment _,
                              ExpressionNode.Adapter _ -> {}
@@ -547,7 +551,9 @@ final class ClassSharder
                 case ExpressionNode.Constant _,
                      ExpressionNode.DynamicConstant _,
                      ExpressionNode.BoundConstant _,
-                     ExpressionNode.BoundMethodHandleInvocation _ -> 1;
+                     ExpressionNode.PlaceholderConstant _,
+                     ExpressionNode.BoundMethodHandleInvocation _,
+                     ExpressionNode.PlaceholderHandleInvocation _ -> 1;
                 case ExpressionNode.Binary _,
                      ExpressionNode.Unary _,
                      ExpressionNode.Cast _,

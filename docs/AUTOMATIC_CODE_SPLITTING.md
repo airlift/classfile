@@ -236,9 +236,9 @@ The planner can extract value-producing forms including:
 - method, method-handle, dynamic, and linked-method invocations;
 - object construction.
 
-Constants, dynamic constants, bound constants, assignments, increments, return/throw
-adapters, and other void adapters are not extracted as roots. Their child expressions
-are still visited and may be extracted.
+Constants, dynamic constants, bound constants, placeholder reads, assignments,
+increments, return/throw adapters, and other void adapters are not extracted as roots.
+Their child expressions are still visited and may be extracted.
 
 ### Evaluation Order And Short-Circuiting
 
@@ -622,11 +622,11 @@ or annotations are conservatively pinned because those metadata structures can c
 the same kind of symbolic reference.
 
 Dynamic linkage is pinned because the JVM supplies the physical instruction owner as
-the bootstrap `Lookup`. Compiler-managed bound constants, bound method handles, and
-generated linked-method calls remain movable: they are not manually bootstrapped
-`invokedynamic` instructions, and their runtime data is attached to the physical class
-that receives them. `classData()` is currently represented as a dynamic constant and
-is therefore conservatively pinned as well.
+the bootstrap `Lookup`. Compiler-managed bound constants, bound method handles,
+placeholders, and generated linked-method calls remain movable: they are not manually
+bootstrapped `invokedynamic` instructions, and their runtime data is attached to the
+physical class that receives them. `classData()` is currently represented as a dynamic
+constant and is therefore conservatively pinned as well.
 
 Class sharding currently requires the complete generated-helper family to be movable.
 If one helper is pinned, the family remains in the primary class. This avoids creating

@@ -468,6 +468,56 @@ sealed interface ExpressionNode
         }
     }
 
+    record PlaceholderConstant(ClassDesc type, Placeholder<?> placeholder)
+            implements ExpressionNode
+    {
+        public PlaceholderConstant
+        {
+            requireNonNull(type, "type is null");
+            requireNonNull(placeholder, "placeholder is null");
+        }
+
+        @Override
+        public String formatOneLine()
+        {
+            return "placeholder(" + placeholder.name() + ")";
+        }
+
+        @Override
+        public List<BytecodeExpression> children()
+        {
+            return List.of();
+        }
+    }
+
+    record PlaceholderHandleInvocation(
+            ClassDesc type,
+            Placeholder<MethodHandle> placeholder,
+            MethodTypeDesc methodType,
+            List<BytecodeExpression> arguments)
+            implements ExpressionNode
+    {
+        public PlaceholderHandleInvocation
+        {
+            requireNonNull(type, "type is null");
+            requireNonNull(placeholder, "placeholder is null");
+            requireNonNull(methodType, "methodType is null");
+            arguments = List.copyOf(requireNonNull(arguments, "arguments is null"));
+        }
+
+        @Override
+        public String formatOneLine()
+        {
+            return arguments.stream().map(Object::toString).collect(joining(", ", "placeholderHandle(" + placeholder.name() + ")(", ")"));
+        }
+
+        @Override
+        public List<BytecodeExpression> children()
+        {
+            return arguments;
+        }
+    }
+
     record LinkedMethodInvocation(
             ClassDesc type,
             CompiledUnit.LinkedMethod method,

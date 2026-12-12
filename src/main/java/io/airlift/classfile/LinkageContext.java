@@ -18,6 +18,7 @@ import java.lang.classfile.ClassHierarchyResolver;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Modifier;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -333,6 +334,18 @@ final class LinkageContext
         target.requireInstance(value, type, definition.type(), location);
     }
 
+    /// Returns why no value could fill a placeholder of the type, or empty when one can: a type
+    /// generated in this unit is a different class than the loaded one the placeholder declares.
+    Optional<String> placeholderProblem(Class<?> type)
+    {
+        ClassDesc descriptor = DescriptorUtils.classDesc(type);
+        if (generatedDefinitions.containsKey(RuntimeDataRequirements.componentType(descriptor))) {
+            return Optional.of("placeholder type %s resolves to a type generated in this unit, not to the loaded class the placeholder declares"
+                    .formatted(descriptor.displayName()));
+        }
+        return target.placeholderProblem(type);
+    }
+
     void requireRecordComponentAccessible(ClassDesc type, ClassModel definition, String location)
     {
         requireAccessible(type, definition, location);
@@ -352,5 +365,10 @@ final class LinkageContext
     CompilationTarget.AdaptedMethodHandle adapt(MethodHandle handle, List<ClassDesc> argumentTypes, ClassModel definition, String location)
     {
         return target.adapt(handle, argumentTypes, definition.type(), location);
+    }
+
+    MethodType adaptedType(MethodType originalType, List<ClassDesc> argumentTypes, ClassModel definition)
+    {
+        return target.adaptedType(originalType, argumentTypes, definition.type());
     }
 }

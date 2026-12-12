@@ -164,6 +164,8 @@ final class PhysicalRewriter
             case ExpressionNode.DynamicConstant value -> value;
             case ExpressionNode.BoundConstant value -> value;
             case ExpressionNode.BoundMethodHandleInvocation value -> new ExpressionNode.BoundMethodHandleInvocation(value.type(), value.handle(), value.methodType(), value.arguments().stream().map(rewrite).toList());
+            case ExpressionNode.PlaceholderConstant value -> value;
+            case ExpressionNode.PlaceholderHandleInvocation value -> new ExpressionNode.PlaceholderHandleInvocation(value.type(), value.placeholder(), value.methodType(), value.arguments().stream().map(rewrite).toList());
             case ExpressionNode.LinkedMethodInvocation value -> new ExpressionNode.LinkedMethodInvocation(value.type(), value.method(), value.arguments().stream().map(rewrite).toList());
             case ExpressionNode.InvokeDynamic value -> new ExpressionNode.InvokeDynamic(value.type(), value.callSite(), value.arguments().stream().map(rewrite).toList());
             case ExpressionNode.SetVariable value -> new ExpressionNode.SetVariable(value.type(), value.variable(), rewrite.apply(value.value()));

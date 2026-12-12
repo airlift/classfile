@@ -869,16 +869,10 @@ public final class ClassCompiler
             case ExpressionNode.Invoke invoke -> emitInvoke(invoke, context);
             case ExpressionNode.NewInstance newInstance -> emitNewInstance(newInstance, context);
             case ExpressionNode.DynamicConstant dynamicConstant -> context.code().ldc(dynamicConstant.constant());
-            case ExpressionNode.BoundConstant boundConstant -> {
-                int index = context.bindings().bind(boundConstant.value());
-                DynamicConstantDesc<?> constant = DynamicConstantDesc.ofNamed(
-                        BootstrapDescriptors.bindingConstant(),
-                        "binding",
-                        boundConstant.type(),
-                        index);
-                context.code().ldc(constant);
-            }
+            case ExpressionNode.BoundConstant boundConstant -> emitBindingConstant(context.bindings().bind(boundConstant.value()), boundConstant.type(), context);
             case ExpressionNode.BoundMethodHandleInvocation invocation -> emitBoundMethodHandle(invocation, context);
+            case ExpressionNode.PlaceholderConstant placeholder -> emitBindingConstant(context.bindings().bind(placeholder.placeholder(), Optional.empty()), placeholder.type(), context);
+            case ExpressionNode.PlaceholderHandleInvocation invocation -> emitPlaceholderHandle(invocation, context);
             case ExpressionNode.LinkedMethodInvocation invocation -> emitLinkedMethod(invocation, context);
             case ExpressionNode.InvokeDynamic invokeDynamic -> {
                 DynamicCallSiteDesc callSite = invokeDynamic.callSite();
@@ -910,14 +904,28 @@ public final class ClassCompiler
                         context.method().name(),
                         context.method().methodType().descriptorString(),
                         invocation));
-        int index = context.bindings().bind(adapted.handle(), invocation.handle(), adapted.type());
-        DynamicCallSiteDesc callSite = DynamicCallSiteDesc.of(
-                BootstrapDescriptors.bindingCallSite(),
-                "binding",
-                DescriptorUtils.methodType(adapted.type()),
-                index);
-        emitArguments(invocation.arguments(), DescriptorUtils.methodType(adapted.type()), context);
-        context.code().invokedynamic(callSite);
+        emitBindingCallSite(context.bindings().bind(adapted.handle(), invocation.handle(), adapted.type()), adapted.type(), invocation.arguments(), context);
+    }
+
+    private static void emitPlaceholderHandle(ExpressionNode.PlaceholderHandleInvocation invocation, EmitContext context)
+    {
+        MethodType adaptedType = context.linkage().adaptedType(
+                invocation.placeholder().methodType().orElseThrow(),
+                invocation.arguments().stream().map(BytecodeExpression::type).toList(),
+                context.definition());
+        emitBindingCallSite(context.bindings().bind(invocation.placeholder(), Optional.of(adaptedType)), adaptedType, invocation.arguments(), context);
+    }
+
+    private static void emitBindingConstant(int index, ClassDesc type, EmitContext context)
+    {
+        context.code().ldc(DynamicConstantDesc.ofNamed(BootstrapDescriptors.bindingConstant(), "binding", type, index));
+    }
+
+    private static void emitBindingCallSite(int index, MethodType type, List<BytecodeExpression> arguments, EmitContext context)
+    {
+        MethodTypeDesc callSiteType = DescriptorUtils.methodType(type);
+        emitArguments(arguments, callSiteType, context);
+        context.code().invokedynamic(DynamicCallSiteDesc.of(BootstrapDescriptors.bindingCallSite(), "binding", callSiteType, index));
     }
 
     private static void emitExpressionInto(BytecodeExpression expression, Variable target, EmitContext context)
@@ -1772,6 +1780,7 @@ public final class ClassCompiler
         private final Map<Object, Integer> indexes = new IdentityHashMap<>();
         private final Map<MethodHandle, Map<MethodType, Integer>> adaptedHandleIndexes = new IdentityHashMap<>();
         private final Map<CompiledUnit.LinkedMethod, Integer> linkedMethodIndexes = new HashMap<>();
+        private final Map<CompiledUnit.PlaceholderBinding, Integer> placeholderIndexes = new HashMap<>();
         private final ArrayList<CompiledUnit.Binding> bindings = new ArrayList<>();
         private boolean lambdaFactoryRequired;
 
@@ -1807,12 +1816,21 @@ public final class ClassCompiler
             return indexes.computeIfAbsent(adaptedType, _ -> bind(adaptedHandle));
         }
 
+        private int bind(Placeholder<?> placeholder, Optional<MethodType> adaptedType)
+        {
+            return placeholderIndexes.computeIfAbsent(new CompiledUnit.PlaceholderBinding(placeholder, adaptedType, Optional.empty()), binding -> {
+                bindings.add(binding);
+                return bindings.size() - 1;
+            });
+        }
+
         private List<Object> values()
         {
             return bindings.stream()
                     .map(binding -> switch (binding) {
                         case CompiledUnit.ValueBinding value -> value.value();
                         case CompiledUnit.MethodBinding method -> throw new IllegalStateException("Generated method link requires a compiled unit: " + method.method());
+                        case CompiledUnit.PlaceholderBinding placeholder -> throw new IllegalStateException("Placeholder requires a compiled unit: " + placeholder.placeholder());
                     })
                     .toList();
         }

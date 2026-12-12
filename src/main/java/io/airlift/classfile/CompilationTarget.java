@@ -146,6 +146,24 @@ public final class CompilationTarget
         });
     }
 
+    /// Returns why no value could fill a placeholder of the type, or empty when one can: the
+    /// target must resolve the type's name to the same class, or values of the declared class
+    /// are not instances of the type the generated code reads.
+    Optional<String> placeholderProblem(Class<?> type)
+    {
+        requireNonNull(type, "type is null");
+        if (type.isArray()) {
+            return placeholderProblem(type.componentType());
+        }
+        if (type.isPrimitive()) {
+            return Optional.empty();
+        }
+        return resolveClass(DescriptorUtils.classDesc(type))
+                .filter(resolved -> resolved != type)
+                .map(resolved -> "placeholder type %s loaded by %s resolves to a different class, loaded by %s, in %s"
+                        .formatted(type.getName(), identity(type.getClassLoader()), identity(resolved.getClassLoader()), description));
+    }
+
     /// Returns why the generated type cannot access the type, or empty when it can.
     Optional<String> accessProblem(ClassDesc type, ClassDesc generatedType)
     {
@@ -167,8 +185,24 @@ public final class CompilationTarget
     AdaptedMethodHandle adapt(MethodHandle handle, List<ClassDesc> argumentTypes, ClassDesc generatedType, String location)
     {
         requireNonNull(handle, "handle is null");
-        argumentTypes = List.copyOf(requireNonNull(argumentTypes, "argumentTypes is null"));
         MethodType originalType = handle.type();
+        MethodType adaptedType = adaptedType(originalType, argumentTypes, generatedType);
+        try {
+            // A varargs collector would collect a trailing array argument instead of passing it through.
+            return new AdaptedMethodHandle(handle.asFixedArity().asType(adaptedType), adaptedType);
+        }
+        catch (RuntimeException e) {
+            throw new CompilationException("Unable to adapt bound method handle at %s in %s from %s to %s for %s"
+                    .formatted(location, generatedType.displayName(), originalType, adaptedType, description), e);
+        }
+    }
+
+    /// Returns the signature the generated type invokes a handle of the original type with:
+    /// reference types it cannot name, or that differ from the argument type, become `Object`.
+    MethodType adaptedType(MethodType originalType, List<ClassDesc> argumentTypes, ClassDesc generatedType)
+    {
+        requireNonNull(originalType, "originalType is null");
+        argumentTypes = List.copyOf(requireNonNull(argumentTypes, "argumentTypes is null"));
         if (argumentTypes.size() != originalType.parameterCount()) {
             throw new IllegalArgumentException("argumentTypes does not match method handle: " + originalType);
         }
@@ -182,15 +216,7 @@ public final class CompilationTarget
                     ? originalParameter
                     : Object.class;
         }
-        MethodType adaptedType = MethodType.methodType(returnType, parameterTypes);
-        try {
-            // A varargs collector would collect a trailing array argument instead of passing it through.
-            return new AdaptedMethodHandle(handle.asFixedArity().asType(adaptedType), adaptedType);
-        }
-        catch (RuntimeException e) {
-            throw new CompilationException("Unable to adapt bound method handle at %s in %s from %s to %s for %s"
-                    .formatted(location, generatedType.displayName(), originalType, adaptedType, description), e);
-        }
+        return MethodType.methodType(returnType, parameterTypes);
     }
 
     private Class<?> accessibleHandleType(Class<?> type, ClassDesc generatedType)
