@@ -57,6 +57,7 @@ import static io.airlift.classfile.BytecodeExpressions.constantString;
 import static io.airlift.classfile.BytecodeExpressions.invokeDynamic;
 import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
 import static io.airlift.classfile.BytecodeExpressions.newArray;
+import static io.airlift.classfile.BytecodeExpressions.placeholder;
 import static io.airlift.classfile.BytecodeExpressions.setStatic;
 import static io.airlift.classfile.DescriptorUtils.classDesc;
 import static io.airlift.classfile.Parameter.arg;
@@ -663,6 +664,36 @@ class TestRuntimeDefiners
                 .isInstanceOf(CompilationException.class)
                 .hasMessageContaining("bound constant")
                 .hasMessageContaining("does not resolve to an instance");
+    }
+
+    @Test
+    void testPlaceholderChecksTargetClassIdentity()
+            throws IOException
+    {
+        DuplicateClassLoader duplicateClassLoader = new DuplicateClassLoader();
+        Class<?> duplicate = duplicateClassLoader.define(classBytes(PublicValue.class));
+        assertThat(duplicate).isNotSameAs(PublicValue.class);
+
+        ClassDefinition definition = ClassDefinition.define(generatedClass("MismatchedPlaceholderIdentity")).access(PUBLIC, FINAL);
+        definition.method("value", PublicValue.class).access(PUBLIC, STATIC).body()
+                .ret(placeholder(Placeholder.of("value", PublicValue.class)));
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader())
+                .overrideLoader(duplicateClassLoader)
+                .build();
+
+        assertThatThrownBy(() -> ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(definition.build()))
+                .isInstanceOf(CompilationException.class)
+                .hasMessageContaining(" placeholder value")
+                .hasMessageContaining("resolves to a different class");
+
+        // A generated class with the name of a loaded class is a different class as well.
+        ClassDefinition shadowing = ClassDefinition.define(ClassDesc.of(PublicValue.class.getName())).access(PUBLIC, FINAL);
+        shadowing.method("value", PublicValue.class).access(PUBLIC, STATIC).body()
+                .ret(placeholder(Placeholder.of("value", PublicValue.class)));
+        assertThatThrownBy(() -> ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(shadowing.build()))
+                .isInstanceOf(CompilationException.class)
+                .hasMessageContaining(" placeholder value")
+                .hasMessageContaining("resolves to a type generated in this unit");
     }
 
     @Test

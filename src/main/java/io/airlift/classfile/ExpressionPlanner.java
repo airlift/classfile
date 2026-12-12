@@ -505,7 +505,9 @@ final class ExpressionPlanner
                  ExpressionNode.NewInstance _,
                  ExpressionNode.DynamicConstant _,
                  ExpressionNode.BoundConstant _,
+                 ExpressionNode.PlaceholderConstant _,
                  ExpressionNode.BoundMethodHandleInvocation _,
+                 ExpressionNode.PlaceholderHandleInvocation _,
                  ExpressionNode.LinkedMethodInvocation _,
                  ExpressionNode.InvokeDynamic _,
                  ExpressionNode.SetVariable _,
@@ -520,6 +522,7 @@ final class ExpressionPlanner
             case ExpressionNode.Constant _,
                  ExpressionNode.DynamicConstant _,
                  ExpressionNode.BoundConstant _,
+                 ExpressionNode.PlaceholderConstant _,
                  ExpressionNode.SetVariable _,
                  ExpressionNode.Increment _,
                  ExpressionNode.Adapter _ -> false;
@@ -538,7 +541,8 @@ final class ExpressionPlanner
                  ExpressionNode.NewInstance _,
                  ExpressionNode.LinkedMethodInvocation _,
                  ExpressionNode.InvokeDynamic _ -> true;
-            case ExpressionNode.BoundMethodHandleInvocation _ -> false;
+            case ExpressionNode.BoundMethodHandleInvocation _,
+                 ExpressionNode.PlaceholderHandleInvocation _ -> false;
         };
     }
 
@@ -677,6 +681,7 @@ final class ExpressionPlanner
                     case ExpressionNode.Invoke _,
                          ExpressionNode.NewInstance _,
                          ExpressionNode.BoundMethodHandleInvocation _,
+                         ExpressionNode.PlaceholderHandleInvocation _,
                          ExpressionNode.LinkedMethodInvocation _,
                          ExpressionNode.InvokeDynamic _ -> 1;
                     case ExpressionNode.Constant _,
@@ -693,6 +698,7 @@ final class ExpressionPlanner
                          ExpressionNode.FieldSet _,
                          ExpressionNode.DynamicConstant _,
                          ExpressionNode.BoundConstant _,
+                         ExpressionNode.PlaceholderConstant _,
                          ExpressionNode.SetVariable _,
                          ExpressionNode.Increment _,
                          ExpressionNode.Adapter _ -> 0;
@@ -918,6 +924,8 @@ final class ExpressionPlanner
             case ExpressionNode.DynamicConstant value -> value;
             case ExpressionNode.BoundConstant value -> value;
             case ExpressionNode.BoundMethodHandleInvocation value -> new ExpressionNode.BoundMethodHandleInvocation(value.type(), value.handle(), value.methodType(), value.arguments().stream().map(rewrite).toList());
+            case ExpressionNode.PlaceholderConstant value -> value;
+            case ExpressionNode.PlaceholderHandleInvocation value -> new ExpressionNode.PlaceholderHandleInvocation(value.type(), value.placeholder(), value.methodType(), value.arguments().stream().map(rewrite).toList());
             case ExpressionNode.LinkedMethodInvocation value -> new ExpressionNode.LinkedMethodInvocation(value.type(), value.method(), value.arguments().stream().map(rewrite).toList());
             case ExpressionNode.InvokeDynamic value -> new ExpressionNode.InvokeDynamic(value.type(), value.callSite(), value.arguments().stream().map(rewrite).toList());
             case ExpressionNode.SetVariable value -> {

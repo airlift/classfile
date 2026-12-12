@@ -831,6 +831,17 @@ target signature and invoked with the adapted exact descriptor. The same express
 can therefore compile to different physical linkage in named and hidden classes
 without mutation.
 
+A `Placeholder` declares a binding whose value is not known at compilation. Linkage
+validation rejects a placeholder whose type the target resolves to a different
+`Class<?>`, since no value of the declared class could fill it. Emission records a
+placeholder slot, with the adapted call-site type for a handle invocation, in every
+physical class that reads it. `CompiledUnit.bind(values)` returns a unit that shares
+the classfiles and has each slot filled: it checks the declared type against the
+target, requires the exact declared method type, and applies the recorded adaptation.
+A filled slot keeps its placeholder, so binding a bound unit replaces its values.
+Because the caller names the varying values up front, binding does not depend on how
+the compiler deduplicated, adapted, or split them.
+
 Named classes obtain bindings from their dedicated defining loader. Hidden classes
 obtain the same immutable runtime-data shape through class data. This distinction is
 selected by the definer rather than exposed in expression authoring.

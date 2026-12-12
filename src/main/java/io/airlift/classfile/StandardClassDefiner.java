@@ -124,7 +124,7 @@ public final class StandardClassDefiner
         requireNonNull(unit, "unit is null");
         unit.target().requireCompatibleWith(compilationTarget());
         RuntimeData configuredRuntimeData = classLoader.configuredRuntimeData();
-        unit.validateConfiguredRuntimeData(configuredRuntimeData);
+        unit.validateDefinable(configuredRuntimeData);
         LinkedHashMap<ClassDesc, byte[]> classfiles = new LinkedHashMap<>();
         unit.types().forEach(type -> classfiles.put(type, unit.classfile(type)));
         GeneratedClassLoader.Reservation reservation = classLoader.reserve(classfiles, Map.of());

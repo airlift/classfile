@@ -388,7 +388,16 @@ final class LinkageValidator
                         exit(mark);
                     }
                 }
-                case ExpressionNode.BoundMethodHandleInvocation _ -> {
+                case ExpressionNode.PlaceholderConstant placeholder -> {
+                    type(placeholder.type(), " placeholder type");
+                    Optional<String> problem = linkage.placeholderProblem(placeholder.placeholder().type());
+                    if (problem.isPresent()) {
+                        enter(" placeholder ", placeholder.placeholder().name());
+                        throw failure(problem.orElseThrow());
+                    }
+                }
+                case ExpressionNode.BoundMethodHandleInvocation _,
+                     ExpressionNode.PlaceholderHandleInvocation _ -> {
                     // The original handle signature is deliberately replaced with a target-accessible signature.
                 }
                 case ExpressionNode.LinkedMethodInvocation linked -> methodType(linked.method().type(), " linked method descriptor");
@@ -463,12 +472,14 @@ final class LinkageValidator
                          ExpressionNode.NewInstance _,
                          ExpressionNode.NewArray _,
                          ExpressionNode.DynamicConstant _,
-                         ExpressionNode.BoundConstant _ -> true;
+                         ExpressionNode.BoundConstant _,
+                         ExpressionNode.PlaceholderConstant _ -> true;
                     case ExpressionNode.InvokeDynamic dynamic -> !(HiddenClassLinkage.namesOwner(dynamic.type(), definition.type()) && erasesHiddenClass(dynamic.callSite()));
                     case ExpressionNode.InlineIf inlineIf -> isExact(inlineIf.ifTrue(), depth + 1) && isExact(inlineIf.ifFalse(), depth + 1);
                     case ExpressionNode.ArrayGet arrayGet -> isExact(arrayGet.array(), depth + 1);
                     // Bound and linked invocations adapt their signatures to the target.
                     case ExpressionNode.BoundMethodHandleInvocation _,
+                         ExpressionNode.PlaceholderHandleInvocation _,
                          ExpressionNode.LinkedMethodInvocation _ -> false;
                     case ExpressionNode.Binary _,
                          ExpressionNode.Unary _,

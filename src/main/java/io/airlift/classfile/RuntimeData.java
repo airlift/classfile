@@ -22,8 +22,9 @@ import static java.util.Objects.requireNonNull;
 /// Caller-supplied class data used when defining compiled classes.
 ///
 /// The compiler also associates private runtime bindings with compiled artifacts. Those bindings
-/// are deliberately not part of this public API: callers configure class data, while the compiler
-/// owns binding indexes and values.
+/// are deliberately not part of this public API: callers configure class data and fill declared
+/// placeholders with [CompiledUnit#bind(java.util.Map)], while the compiler owns binding indexes
+/// and every other value.
 public final class RuntimeData
 {
     public static final RuntimeData EMPTY = new RuntimeData(Optional.empty(), List.of());

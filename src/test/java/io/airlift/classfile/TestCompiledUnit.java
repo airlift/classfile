@@ -33,9 +33,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
 import static io.airlift.classfile.BytecodeExpressions.constantClass;
@@ -47,6 +50,8 @@ import static io.airlift.classfile.BytecodeExpressions.invokeDynamic;
 import static io.airlift.classfile.BytecodeExpressions.invokeLinked;
 import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
 import static io.airlift.classfile.BytecodeExpressions.newArray;
+import static io.airlift.classfile.BytecodeExpressions.placeholder;
+import static io.airlift.classfile.BytecodeExpressions.placeholderHandle;
 import static io.airlift.classfile.DescriptorUtils.classDesc;
 import static io.airlift.classfile.Parameter.arg;
 import static java.lang.constant.ConstantDescs.CD_CallSite;
@@ -671,24 +676,145 @@ class TestCompiledUnit
     }
 
     @Test
+    void testPlaceholdersAreBoundAfterCompilation()
+            throws Throwable
+    {
+        Placeholder<Pattern> pattern = Placeholder.of("pattern", Pattern.class);
+        Placeholder<MethodHandle> normalize = Placeholder.ofMethodHandle("normalize", MethodType.methodType(CharSequence.class, CharSequence.class));
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedPlaceholders" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        // The argument is a String and the handle takes a CharSequence, so the call site is compiled with an adapted type.
+        Parameter value = arg("value", String.class);
+        definition.method("matches", boolean.class, value).access(PUBLIC, STATIC)
+                .body()
+                .ret(placeholder(pattern)
+                        .invoke("matcher", Matcher.class, placeholderHandle(normalize).invoke(value))
+                        .invoke("matches", boolean.class));
+        assertThat(placeholder(pattern)).hasToString("placeholder(pattern)");
+        assertThat(placeholderHandle(normalize)).hasToString("placeholderHandle(normalize: (CharSequence)CharSequence)");
+        assertThat(placeholderHandle(normalize).invoke(value)).hasToString("placeholderHandle(normalize)(value)");
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit template = ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(definition.build());
+        MethodHandle strip = MethodHandles.lookup().findVirtual(String.class, "strip", MethodType.methodType(String.class))
+                .asType(MethodType.methodType(CharSequence.class, CharSequence.class));
+        MethodHandle identity = MethodHandles.identity(CharSequence.class);
+
+        assertThatThrownBy(() -> definer.defineUnit(template))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Compiled unit has no value for placeholder(pattern: Pattern); bind it before defining the unit");
+
+        CompiledUnit stripped = template.bind(Map.of(pattern, Pattern.compile("abc.*"), normalize, strip));
+        assertThat(matches(definer.defineUnit(stripped), " abcdef")).isTrue();
+        assertThat(stripped.classfile(type)).isEqualTo(template.classfile(type));
+        assertThat(stripped.report()).isSameAs(template.report());
+
+        // The template stays unbound, so it serves other values. An entry for a placeholder it does not read is not checked.
+        Placeholder<Pattern> unread = Placeholder.of("unread", Pattern.class);
+        DefinedUnit exact = definer.defineUnit(template.bind(Map.of(pattern, Pattern.compile("abc.*"), normalize, identity, unread, "not a pattern")));
+        assertThat(matches(exact, " abcdef")).isFalse();
+        assertThat(matches(exact, "abcdef")).isTrue();
+
+        // Binding a bound unit replaces its values and leaves that unit as it was.
+        CompiledUnit rebound = stripped.bind(Map.of(pattern, Pattern.compile("xyz.*"), normalize, identity));
+        assertThat(matches(definer.defineUnit(rebound), "xyz")).isTrue();
+        assertThat(matches(definer.defineUnit(rebound), " abcdef")).isFalse();
+        assertThat(matches(definer.defineUnit(stripped), " abcdef")).isTrue();
+        assertThatThrownBy(() -> stripped.bind(Map.of(pattern, Pattern.compile("xyz.*"))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("No value for placeholderHandle(normalize: (CharSequence)CharSequence)");
+
+        assertThatThrownBy(() -> template.bind(Map.of(pattern, Pattern.compile("abc.*"))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("No value for placeholderHandle(normalize: (CharSequence)CharSequence)");
+        assertThatThrownBy(() -> template.bind(Map.of(pattern, "abc.*", normalize, identity)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Value of type java.lang.String cannot fill placeholder(pattern: Pattern)");
+        assertThatThrownBy(() -> template.bind(Map.of(pattern, Pattern.compile("abc.*"), normalize, MethodHandles.identity(String.class))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Method handle of type (String)String cannot fill placeholderHandle(normalize: (CharSequence)CharSequence)");
+    }
+
+    @Test
     void testVarargsHandlesReceiveArrayArguments()
             throws Throwable
     {
         MethodHandle asList = MethodHandles.lookup().findStatic(Arrays.class, "asList", MethodType.methodType(List.class, Object[].class));
         assertThat(asList.isVarargsCollector()).isTrue();
+        Placeholder<MethodHandle> placeholder = Placeholder.ofMethodHandle("asList", asList.type());
         ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedVarargsHandles" + NEXT_ID.incrementAndGet());
         ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
-        // The argument is a String[] and the handle takes an Object[], so the call site is compiled with an adapted type.
+        // The arguments are String[] and the handle takes an Object[], so both call sites are compiled with an adapted type.
+        Parameter placeholderValues = arg("values", String[].class);
+        definition.method("placeholder", List.class, placeholderValues).access(PUBLIC, STATIC).body()
+                .ret(placeholderHandle(placeholder).invoke(placeholderValues));
         Parameter boundValues = arg("values", String[].class);
         definition.method("bound", List.class, boundValues).access(PUBLIC, STATIC).body()
                 .ret(boundMethodHandle(asList).invoke(boundValues));
 
         HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
-        DefinedUnit defined = definer.defineUnit(ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(definition.build()));
+        CompiledUnit template = ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(definition.build());
+        DefinedUnit defined = definer.defineUnit(template.bind(Map.of(placeholder, asList)));
         String[] argument = {"a", "b"};
-        MethodHandle handle = defined.primaryLookup().orElseThrow()
-                .findStatic(defined.primaryClass(), "bound", MethodType.methodType(List.class, String[].class));
-        assertThat((List<?>) handle.invoke(argument)).isEqualTo(List.of("a", "b"));
+        for (String method : List.of("placeholder", "bound")) {
+            MethodHandle handle = defined.primaryLookup().orElseThrow()
+                    .findStatic(defined.primaryClass(), method, MethodType.methodType(List.class, String[].class));
+            assertThat((List<?>) handle.invoke(argument)).isEqualTo(List.of("a", "b"));
+        }
+    }
+
+    @Test
+    void testPlaceholderHasOneValueAcrossCompanionClasses()
+            throws Throwable
+    {
+        Placeholder<Object> placeholder = Placeholder.of("value", Object.class);
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedSharedPlaceholder" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        MethodDefinition[] helpers = new MethodDefinition[97];
+        List<BytecodeExpression> values = new ArrayList<>();
+        values.add(placeholder(placeholder));
+        for (int index = 0; index < helpers.length; index++) {
+            helpers[index] = definition.method("helper$expression$" + index, Object.class).access(PRIVATE, STATIC, SYNTHETIC);
+            helpers[index].body().ret(placeholder(placeholder));
+            values.add(invokeStatic(helpers[index]));
+        }
+        definition.method("values", Object[].class).access(PUBLIC, STATIC).body().ret(newArray(Object[].class, values));
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        ClassModel model = definition.build();
+        CompiledUnit template = compileSharded(
+                ClassCompiler.forTarget(definer.compilationTarget()).policy(testPolicy()),
+                definer.compilationTarget(),
+                model,
+                helpers);
+        assertThat(template.types()).hasSizeGreaterThan(1);
+
+        for (Object value : List.of(new Object(), new Object())) {
+            DefinedUnit defined = definer.defineUnit(template.bind(Map.of(placeholder, value)));
+            Object[] read = (Object[]) defined.primaryLookup().orElseThrow()
+                    .findStatic(defined.primaryClass(), "values", MethodType.methodType(Object[].class))
+                    .invoke();
+            assertThat(read).hasSize(helpers.length + 1).allSatisfy(element -> assertThat(element).isSameAs(value));
+        }
+    }
+
+    @Test
+    void testPlaceholderRequiresCompiledUnit()
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedUnboundPlaceholder" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        definition.method("value", Object.class).access(PUBLIC, STATIC).body().ret(placeholder(Placeholder.of("value", Object.class)));
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        assertThatThrownBy(() -> ClassCompiler.forTarget(definer.compilationTarget()).compileClass(definition.build()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Placeholder requires a compiled unit: placeholder(value: Object)");
+        assertThatThrownBy(() -> placeholderHandle(Placeholder.of("handle", MethodHandle.class)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("placeholder does not declare a method type: placeholder(handle: MethodHandle)");
+        assertThatThrownBy(() -> Placeholder.of(" ", Object.class))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("name is blank");
     }
 
     @Test
@@ -1086,6 +1212,14 @@ class TestCompiledUnit
         evaluate.body().ret(invokeLinked(increment, primaryValue).multiply(constantInt(2)));
 
         return new Models(primaryDefinition.build(), helperDefinition.build());
+    }
+
+    private static boolean matches(DefinedUnit defined, String value)
+            throws Throwable
+    {
+        return (boolean) defined.primaryLookup().orElseThrow()
+                .findStatic(defined.primaryClass(), "matches", MethodType.methodType(boolean.class, String.class))
+                .invoke(value);
     }
 
     private static CompilationPolicy testPolicy()
