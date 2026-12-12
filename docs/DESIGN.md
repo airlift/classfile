@@ -741,7 +741,8 @@ independent lifetimes even though they share symbolic definition identities.
 
 `compileUnit(...)` derives a physical program from the validated logical model. The
 physical program may contain expression helpers, statement helpers, and synthetic
-companion classes that do not appear in the authoring DOM.
+companion classes that do not appear in the authoring DOM, and under constant-pool
+pressure it may relocate eligible authored `private static` methods into companions.
 
 Physical planning obeys the same immutability and placement rules as emission:
 

@@ -33,9 +33,11 @@ import java.util.Set;
 
 import static java.lang.constant.ConstantDescs.CD_Object;
 import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.lang.reflect.AccessFlag.STATIC;
 import static java.lang.reflect.AccessFlag.SUPER;
+import static java.lang.reflect.AccessFlag.SYNCHRONIZED;
 import static java.lang.reflect.AccessFlag.SYNTHETIC;
 import static java.util.Objects.requireNonNull;
 
@@ -52,11 +54,19 @@ final class ClassSharder
     {
         requireNonNull(generatedMethods, "generatedMethods is null");
         requireNonNull(linkage, "linkage is null");
-        if (generatedMethods.isEmpty()) {
+        boolean hasAnyCandidate = false;
+        for (MethodDefinition.Model method : definition.methods()) {
+            if (method.hasBody() && (generatedMethods.contains(method.name()) || isAuthoredCandidate(method))) {
+                hasAnyCandidate = true;
+                break;
+            }
+        }
+        if (!hasAnyCandidate) {
             return new Result(definition, List.of());
         }
-        LinkedHashMap<MethodKey, MethodDefinition.Model> candidateByKey = new LinkedHashMap<>();
+
         LinkedHashMap<MethodKey, Integer> constantCounts = new LinkedHashMap<>();
+        int generatedCount = 0;
         int totalConstantReferences = 0;
         for (MethodDefinition.Model method : definition.methods()) {
             if (!method.hasBody()) {
@@ -65,14 +75,47 @@ final class ClassSharder
             int methodConstants = constantReferences(method);
             totalConstantReferences += methodConstants;
             if (generatedMethods.contains(method.name())) {
-                MethodKey key = MethodKey.of(method);
-                candidateByKey.put(key, method);
-                constantCounts.put(key, methodConstants);
+                generatedCount++;
+                constantCounts.put(MethodKey.of(method), methodConstants);
+            }
+            else if (isAuthoredCandidate(method)) {
+                constantCounts.put(MethodKey.of(method), methodConstants);
             }
         }
-        boolean helperCountExceeded = candidateByKey.size() > MAX_HELPERS_PER_CLASS;
+        boolean generatedCountExceeded = generatedCount > MAX_HELPERS_PER_CLASS;
         boolean constantPressureExceeded = totalConstantReferences > MAX_CONSTANT_REFERENCES_PER_CLASS;
-        if (candidateByKey.isEmpty() || (!helperCountExceeded && !constantPressureExceeded)) {
+        if (!generatedCountExceeded && !constantPressureExceeded) {
+            return new Result(definition, List.of());
+        }
+
+        LinkedHashMap<MethodKey, MethodDefinition.Model> candidateByKey = new LinkedHashMap<>();
+        boolean hasAuthoredCandidates = false;
+        for (MethodDefinition.Model method : definition.methods()) {
+            if (!method.hasBody()) {
+                continue;
+            }
+            if (generatedMethods.contains(method.name())) {
+                candidateByKey.put(MethodKey.of(method), method);
+            }
+            else if (constantPressureExceeded && isAuthoredCandidate(method)) {
+                candidateByKey.put(MethodKey.of(method), method);
+                hasAuthoredCandidates = true;
+            }
+        }
+        if (hasAuthoredCandidates) {
+            PinnedAuthoredScanner scanner = scanPinnedAuthoredMethods(definition, linkage);
+            if (scanner.pinAll) {
+                candidateByKey.keySet().removeIf(key -> !generatedMethods.contains(key.name()));
+            }
+            else {
+                for (MethodKey pinned : scanner.pinnedMethods) {
+                    if (!generatedMethods.contains(pinned.name())) {
+                        candidateByKey.remove(pinned);
+                    }
+                }
+            }
+        }
+        if (candidateByKey.isEmpty()) {
             return new Result(definition, List.of());
         }
 
@@ -93,7 +136,8 @@ final class ClassSharder
         // pinned callees, mutual-recursion cycles, and their callers stay on the primary class.
         List<MethodKey> orderedMovable = topologicalOrder(movable, references);
         int movedConstants = orderedMovable.stream().mapToInt(constantCounts::get).sum();
-        boolean relievesHelperCount = helperCountExceeded && !orderedMovable.isEmpty();
+        boolean relievesHelperCount = generatedCountExceeded &&
+                orderedMovable.stream().anyMatch(key -> generatedMethods.contains(key.name()));
         boolean relievesConstantPressure = constantPressureExceeded && movedConstants > 0;
         if (!relievesHelperCount && !relievesConstantPressure) {
             return new Result(definition, List.of());
@@ -225,6 +269,14 @@ final class ClassSharder
         return ordered;
     }
 
+    private static boolean isAuthoredCandidate(MethodDefinition.Model method)
+    {
+        // Exclude synchronized methods because moving them would change the monitor from the primary class to the companion.
+        return method.isStatic() &&
+                method.access().contains(PRIVATE) &&
+                !method.access().contains(SYNCHRONIZED);
+    }
+
     private static boolean isMovable(
             MethodDefinition.Model method,
             ClassDesc logicalOwner,
@@ -242,6 +294,170 @@ final class ClassSharder
         return methodType.parameterList().stream()
                 .mapToInt(ExpressionPlanner::slotSize)
                 .sum();
+    }
+
+    // Authored private static methods stay on the primary class when the class can reach them by name
+    // (a caller-sensitive call) or through a direct method handle; generated helpers do not need this
+    // check because nothing outside the compiler names them.
+    private static PinnedAuthoredScanner scanPinnedAuthoredMethods(ClassModel definition, LinkageContext linkage)
+    {
+        PinnedAuthoredScanner scanner = new PinnedAuthoredScanner(definition.type(), linkage);
+        for (MethodDefinition.Model method : definition.methods()) {
+            if (scanner.pinAll) {
+                break;
+            }
+            if (method.hasBody()) {
+                scanner.visit(method.body());
+            }
+        }
+        return scanner;
+    }
+
+    private static final class PinnedAuthoredScanner
+    {
+        private final ClassDesc logicalOwner;
+        private final LinkageContext linkage;
+        private final Set<MethodKey> pinnedMethods = new LinkedHashSet<>();
+        private boolean pinAll;
+
+        private PinnedAuthoredScanner(ClassDesc logicalOwner, LinkageContext linkage)
+        {
+            this.logicalOwner = requireNonNull(logicalOwner, "logicalOwner is null");
+            this.linkage = requireNonNull(linkage, "linkage is null");
+        }
+
+        private void visit(CodeBlock block)
+        {
+            for (Statement statement : block.statements()) {
+                if (pinAll) {
+                    return;
+                }
+                visit(statement);
+            }
+        }
+
+        private void visit(Statement statement)
+        {
+            if (pinAll) {
+                return;
+            }
+            switch (statement) {
+                case BytecodeExpression expression -> visit(expression);
+                case Statements.Expression value -> visit(value.expression());
+                case Statements.InitializedDeclaration value -> visit(value.initializer());
+                case Statements.ConstructorInvocation value -> value.arguments().forEach(this::visit);
+                case CodeBlock value -> visit(value);
+                case IfStatement value -> {
+                    visit(value.condition());
+                    visit(value.ifTrue());
+                    visit(value.ifFalse());
+                }
+                case ForLoop value -> {
+                    visit(value.initializer());
+                    visit(value.condition());
+                    visit(value.update());
+                    visit(value.body());
+                }
+                case WhileLoop value -> {
+                    visit(value.condition());
+                    visit(value.body());
+                }
+                case DoWhileLoop value -> {
+                    visit(value.body());
+                    visit(value.condition());
+                }
+                case SwitchStatement value -> {
+                    visit(value.expression());
+                    value.cases().forEach(caseValue -> visit(caseValue.body()));
+                    visit(value.defaultCase());
+                }
+                case TryCatch value -> {
+                    visit(value.tryBlock());
+                    value.catches().forEach(catchClause -> visit(catchClause.body()));
+                    value.finallyBlock().ifPresent(this::visit);
+                }
+                case LoopJump _,
+                     Statements.Comment _,
+                     Statements.Declaration _,
+                     Statements.Jump _,
+                     Statements.LabelBinding _ -> {}
+            }
+        }
+
+        private void visit(BytecodeExpression expression)
+        {
+            if (pinAll) {
+                return;
+            }
+            switch (expression) {
+                case LocalValue _ -> {}
+                case SyntheticExpression synthetic -> {
+                    ExpressionPlan expansion = synthetic.expansion(ExpansionContext.INSTANCE);
+                    visit(expansion.setup());
+                    visit(expansion.value());
+                }
+                case CoreExpression core -> {
+                    ExpressionNode node = core.node();
+                    switch (node) {
+                        case ExpressionNode.DynamicConstant value -> checkConstant(value.constant());
+                        case ExpressionNode.InvokeDynamic value -> {
+                            checkConstant(value.callSite().bootstrapMethod());
+                            for (ConstantDesc argument : value.callSite().bootstrapArgs()) {
+                                checkConstant(argument);
+                            }
+                        }
+                        case ExpressionNode.Invoke invoke -> {
+                            if (isCallerSensitive(invoke, linkage)) {
+                                pinAll = true;
+                                return;
+                            }
+                        }
+                        case ExpressionNode.Constant _,
+                             ExpressionNode.Binary _,
+                             ExpressionNode.Unary _,
+                             ExpressionNode.Cast _,
+                             ExpressionNode.InstanceOf _,
+                             ExpressionNode.InlineIf _,
+                             ExpressionNode.ArrayLength _,
+                             ExpressionNode.ArrayGet _,
+                             ExpressionNode.ArraySet _,
+                             ExpressionNode.NewArray _,
+                             ExpressionNode.FieldGet _,
+                             ExpressionNode.FieldSet _,
+                             ExpressionNode.NewInstance _,
+                             ExpressionNode.BoundConstant _,
+                             ExpressionNode.PlaceholderConstant _,
+                             ExpressionNode.BoundMethodHandleInvocation _,
+                             ExpressionNode.PlaceholderHandleInvocation _,
+                             ExpressionNode.LinkedMethodInvocation _,
+                             ExpressionNode.SetVariable _,
+                             ExpressionNode.Increment _,
+                             ExpressionNode.Adapter _ -> {}
+                    }
+                    for (BytecodeExpression child : node.children()) {
+                        if (pinAll) {
+                            return;
+                        }
+                        visit(child);
+                    }
+                }
+            }
+        }
+
+        private void checkConstant(ConstantDesc constant)
+        {
+            if (constant instanceof DirectMethodHandleDesc handle) {
+                if (handle.owner().equals(logicalOwner)) {
+                    pinnedMethods.add(new MethodKey(handle.methodName(), handle.invocationType()));
+                }
+            }
+            else if (constant instanceof DynamicConstantDesc<?> dynamic) {
+                checkConstant(dynamic.bootstrapMethod());
+                for (ConstantDesc argument : dynamic.bootstrapArgsList()) {
+                    checkConstant(argument);
+                }
+            }
+        }
     }
 
     private static CandidateReferences candidateReferences(MethodDefinition.Model method, ClassDesc logicalOwner, Set<MethodKey> candidates)

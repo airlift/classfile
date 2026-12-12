@@ -24,6 +24,7 @@ import java.lang.constant.MethodHandleDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.CallSite;
 import java.lang.invoke.ConstantCallSite;
+import java.lang.invoke.LambdaMetafactory;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -39,6 +40,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -72,6 +74,7 @@ import static java.lang.reflect.AccessFlag.FINAL;
 import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.lang.reflect.AccessFlag.STATIC;
+import static java.lang.reflect.AccessFlag.SYNCHRONIZED;
 import static java.lang.reflect.AccessFlag.SYNTHETIC;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -1671,6 +1674,316 @@ class TestCompiledUnit
         assertThat(definer.defineUnit(unit).primaryClass().getMethod("evaluate").invoke(null)).isEqualTo(19);
     }
 
+    @Test
+    void testSmallAuthoredPrivateStaticMethodsAreNotSharded()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedSmallAuthoredMethods" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        MethodDefinition[] authored = new MethodDefinition[97];
+        for (int index = 0; index < authored.length; index++) {
+            authored[index] = definition.method("helper_" + index, int.class).access(PRIVATE, STATIC);
+            authored[index].body().ret(constantInt(index));
+        }
+        Parameter selector = arg("selector", int.class);
+        SwitchStatement.Builder switchBuilder = SwitchStatement.builder().expression(selector);
+        for (int index = 0; index < authored.length; index++) {
+            switchBuilder.caseValue(index, invokeStatic(authored[index]).ret());
+        }
+        switchBuilder.defaultCase(constantInt(-1).ret());
+        definition.method("evaluate", int.class, selector).access(PUBLIC, STATIC).body().append(switchBuilder.build());
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(definition.build());
+        assertThat(unit.types()).containsExactly(type);
+        assertThat(definer.defineUnit(unit).primaryClass().getMethod("evaluate", int.class).invoke(null, 42)).isEqualTo(42);
+
+        // Even when >96 generated helpers trigger sharding, authored private static methods stay on the primary without constant pressure.
+        ClassDesc mixedType = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedHelpersWithAuthoredMethods" + NEXT_ID.incrementAndGet());
+        ClassDefinition mixedDefinition = ClassDefinition.define(mixedType).access(PUBLIC, FINAL);
+        MethodDefinition[] generatedHelpers = new MethodDefinition[97];
+        for (int index = 0; index < generatedHelpers.length; index++) {
+            generatedHelpers[index] = mixedDefinition.method("helper$expression$" + index, int.class).access(PRIVATE, STATIC, SYNTHETIC);
+            generatedHelpers[index].body().ret(constantInt(index));
+        }
+        MethodDefinition authoredOne = mixedDefinition.method("authoredOne", int.class).access(PRIVATE, STATIC);
+        authoredOne.body().ret(constantInt(100));
+        MethodDefinition authoredTwo = mixedDefinition.method("authoredTwo", int.class).access(PRIVATE, STATIC);
+        authoredTwo.body().ret(constantInt(200));
+        mixedDefinition.method("evaluate", int.class).access(PUBLIC, STATIC).body()
+                .ret(invokeStatic(generatedHelpers[96]).add(invokeStatic(authoredOne)).add(invokeStatic(authoredTwo)));
+
+        CompiledUnit mixedUnit = compileSharded(
+                ClassCompiler.forTarget(definer.compilationTarget()),
+                definer.compilationTarget(),
+                mixedDefinition.build(),
+                generatedHelpers);
+        assertThat(mixedUnit.types()).hasSize(3);
+        assertThat(primaryMethodNames(mixedUnit))
+                .contains("authoredOne", "authoredTwo")
+                .doesNotContain("helper$expression$0", "helper$expression$96");
+        assertThat(definer.defineUnit(mixedUnit).primaryClass().getMethod("evaluate").invoke(null)).isEqualTo(396);
+    }
+
+    @Test
+    void testAuthoredPrivateStaticMethodsShardUnderConstantPressureWithLabelsLoopsAndTryCatch()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedAuthoredSharding" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+
+        int methodCount = 120;
+        Parameter dispatchSelector = arg("selector", int.class);
+        Parameter dispatchValue = arg("value", int.class);
+        MethodDefinition dispatch = definition.method("dispatch", int.class, dispatchSelector, dispatchValue).access(PRIVATE, STATIC);
+
+        MethodDefinition[] shapes = new MethodDefinition[methodCount];
+        MethodDefinition[] leaves = new MethodDefinition[methodCount];
+        for (int index = 0; index < methodCount; index++) {
+            int constant = index;
+            Parameter leafInput = arg("x", int.class);
+            leaves[index] = definition.method("leaf_" + index, int.class, leafInput).access(PRIVATE, STATIC);
+            for (int constantIndex = 0; constantIndex < 200; constantIndex++) {
+                leaves[index].body().append(constantString("leaf-" + index + "-" + constantIndex).pop());
+            }
+            leaves[index].body().ret(leafInput.add(constantInt(index)));
+
+            Parameter input = arg("x", int.class);
+            shapes[index] = definition.method("shape_" + index, int.class, input).access(PRIVATE, STATIC);
+            CodeBlock.Builder body = shapes[index].body();
+            CodeLabel done = body.label("done");
+            Variable accumulator = body.declare("acc", constantInt(0));
+            Variable i = body.declare(int.class, "i");
+            ForLoop.Builder loop = ForLoop.builder();
+            loop.initialize(i.set(constantInt(0)))
+                    .condition(i.lessThan(input))
+                    .update(i.increment())
+                    .body(CodeBlock.blockBuilder()
+                            .append(IfStatement.builder()
+                                    .condition(i.equal(constantInt(3)))
+                                    .then(loop.breakLoop())
+                                    .build())
+                            .append(accumulator.set(accumulator.add(invokeStatic(leaves[index], i))))
+                            .build());
+            body.append(loop.build());
+            body.append(IfStatement.builder()
+                    .condition(input.greaterThanOrEqual(constantInt(0)))
+                    .then(CodeBlock.blockBuilder().jump(done).build())
+                    .build());
+            body.append(TryCatch.builder()
+                    .tryBlock(BytecodeExpressions.newInstance(IllegalStateException.class).throwObject())
+                    .catching(IllegalStateException.class, "ignored", (catchBody, _) -> catchBody.append(accumulator.set(constantInt(-constant - 1))))
+                    .build());
+            body.mark(done);
+            body.ret(accumulator);
+        }
+
+        SwitchStatement.Builder switchBuilder = SwitchStatement.builder().expression(dispatchSelector);
+        for (int index = 0; index < methodCount; index++) {
+            switchBuilder.caseValue(index, invokeStatic(shapes[index], dispatchValue).ret());
+        }
+        switchBuilder.defaultCase(constantInt(-999).ret());
+        dispatch.body().append(switchBuilder.build());
+
+        Parameter selector = arg("selector", int.class);
+        Parameter value = arg("value", int.class);
+        definition.method("evaluate", int.class, selector, value).access(PUBLIC, STATIC).body().ret(invokeStatic(dispatch, selector, value));
+        ClassModel model = definition.build();
+
+        StandardClassDefiner standardDefiner = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        CompiledUnit standardUnit = ClassCompiler.forTarget(standardDefiner.compilationTarget()).compileUnit(model);
+        assertThat(standardUnit.types()).hasSizeGreaterThan(2);
+        assertThat(primaryMethodNames(standardUnit)).doesNotContain("dispatch", "shape_0", "shape_119", "leaf_0", "leaf_119");
+        Method standardEvaluate = standardDefiner.defineUnit(standardUnit).primaryClass().getMethod("evaluate", int.class, int.class);
+        assertThat(standardEvaluate.invoke(null, 0, 5)).isEqualTo(3);
+        assertThat(standardEvaluate.invoke(null, 10, 5)).isEqualTo(33);
+        assertThat(standardEvaluate.invoke(null, 119, -1)).isEqualTo(-120);
+        assertThat(standardEvaluate.invoke(null, 500, 1)).isEqualTo(-999);
+
+        HiddenClassDefiner hiddenDefiner = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit hiddenUnit = ClassCompiler.forTarget(hiddenDefiner.compilationTarget()).compileUnit(model);
+        assertThat(hiddenUnit.types()).hasSizeGreaterThan(2);
+        assertThat(primaryMethodNames(hiddenUnit)).doesNotContain("dispatch", "shape_0", "shape_119", "leaf_0", "leaf_119");
+        Method hiddenEvaluate = hiddenDefiner.defineUnit(hiddenUnit).primaryClass().getMethod("evaluate", int.class, int.class);
+        assertThat(hiddenEvaluate.invoke(null, 0, 5)).isEqualTo(3);
+        assertThat(hiddenEvaluate.invoke(null, 10, 5)).isEqualTo(33);
+        assertThat(hiddenEvaluate.invoke(null, 119, -1)).isEqualTo(-120);
+    }
+
+    @Test
+    void testAuthoredPrivateStaticMethodsShardWithNestmateAndPackagePrivateAccess()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedAuthoredAccessSharding" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+
+        MethodDefinition[] helpers = new MethodDefinition[100];
+        for (int index = 0; index < helpers.length; index++) {
+            Parameter data = arg("data", NestmateData.class);
+            helpers[index] = definition.method("read_" + index, int.class, data).access(PRIVATE, STATIC);
+            for (int constantIndex = 0; constantIndex < 250; constantIndex++) {
+                helpers[index].body().append(constantString("access-" + index + "-" + constantIndex).pop());
+            }
+            helpers[index].body().ret(data.getField("secret", int.class)
+                    .add(BytecodeExpressions.newInstance(classDesc(PackageShardingFixtures.Subclass.class), MethodTypeDesc.of(CD_void, CD_int), constantInt(index))
+                            .invoke("value", int.class)));
+        }
+        Parameter selector = arg("selector", int.class);
+        Parameter data = arg("data", NestmateData.class);
+        SwitchStatement.Builder switchBuilder = SwitchStatement.builder().expression(selector);
+        for (int index = 0; index < helpers.length; index++) {
+            switchBuilder.caseValue(index, invokeStatic(helpers[index], data).ret());
+        }
+        switchBuilder.defaultCase(constantInt(-1).ret());
+        definition.method("evaluate", int.class, selector, data).access(PUBLIC, STATIC).body().append(switchBuilder.build());
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).options(NESTMATE).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(definition.build());
+        assertThat(unit.types()).hasSizeGreaterThan(1);
+        assertThat(primaryMethodNames(unit)).doesNotContain("read_0", "read_99");
+        assertThat(definer.defineUnit(unit).primaryClass().getMethod("evaluate", int.class, NestmateData.class).invoke(null, 42, new NestmateData(10))).isEqualTo(52);
+    }
+
+    @Test
+    void testAuthoredPrivateStaticPartialShardingPinsUnmovableMethodsAndCallers()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedAuthoredPartialSharding" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        FieldDefinition counter = definition.field("counter", int.class).access(PRIVATE, STATIC).build();
+
+        MethodDefinition readCounter = definition.method("readCounter", int.class).access(PRIVATE, STATIC);
+        readCounter.body().ret(getStatic(counter));
+
+        MethodDefinition readCounterCaller = definition.method("readCounterCaller", int.class).access(PRIVATE, STATIC);
+        readCounterCaller.body().ret(invokeStatic(readCounter).add(constantInt(1)));
+
+        MethodDefinition synced = definition.method("synced", int.class).access(PRIVATE, STATIC, SYNCHRONIZED);
+        synced.body().ret(constantInt(7));
+
+        MethodDefinition referenced = definition.method("referenced", int.class).access(PRIVATE, STATIC);
+        referenced.body().ret(constantInt(13));
+
+        MethodDefinition referencedByCondy = definition.method("referencedByCondy", int.class).access(PRIVATE, STATIC);
+        referencedByCondy.body().ret(constantInt(17));
+
+        Parameter n = arg("n", int.class);
+        MethodDefinition factorial = definition.method("factorial", int.class, n).access(PRIVATE, STATIC);
+        factorial.body()
+                .append(IfStatement.builder().condition(n.lessThanOrEqual(constantInt(1))).then(constantInt(1).ret()).build())
+                .ret(n.multiply(invokeStatic(factorial, n.subtract(constantInt(1)))));
+
+        MethodDefinition[] buckets = new MethodDefinition[100];
+        for (int index = 0; index < buckets.length; index++) {
+            buckets[index] = definition.method("bucket_" + index, int.class).access(PRIVATE, STATIC);
+            for (int constantIndex = 0; constantIndex < 250; constantIndex++) {
+                buckets[index].body().append(constantString("bucket-" + index + "-" + constantIndex).pop());
+            }
+            buckets[index].body().ret(constantInt(index));
+        }
+
+        DirectMethodHandleDesc metafactory = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.STATIC,
+                classDesc(LambdaMetafactory.class),
+                "metafactory",
+                MethodTypeDesc.of(
+                        CD_CallSite,
+                        CD_MethodHandles_Lookup,
+                        CD_String,
+                        CD_MethodType,
+                        CD_MethodType,
+                        classDesc(MethodHandle.class),
+                        CD_MethodType));
+        DirectMethodHandleDesc referencedHandle = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.STATIC,
+                type,
+                "referenced",
+                MethodTypeDesc.of(CD_int));
+        BytecodeExpression supplier = invokeDynamic(DynamicCallSiteDesc.of(
+                metafactory,
+                "getAsInt",
+                MethodTypeDesc.of(classDesc(IntSupplier.class)),
+                MethodTypeDesc.of(CD_int),
+                referencedHandle,
+                MethodTypeDesc.of(CD_int)));
+
+        DirectMethodHandleDesc handleBootstrap = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.STATIC,
+                classDesc(TestCompiledUnit.class),
+                "handleConstant",
+                MethodTypeDesc.of(classDesc(MethodHandle.class), CD_MethodHandles_Lookup, CD_String, CD_Class, classDesc(MethodHandle.class)));
+        DirectMethodHandleDesc referencedByCondyHandle = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.STATIC,
+                type,
+                "referencedByCondy",
+                MethodTypeDesc.of(CD_int));
+        BytecodeExpression condyHandle = constantDynamic(DynamicConstantDesc.ofNamed(
+                handleBootstrap,
+                "target",
+                classDesc(MethodHandle.class),
+                referencedByCondyHandle));
+
+        definition.method("evaluate", int.class).access(PUBLIC, STATIC).body()
+                .ret(invokeStatic(readCounterCaller)
+                        .add(invokeStatic(synced))
+                        .add(supplier.invoke("getAsInt", int.class))
+                        .add(condyHandle.invoke("invokeExact", MethodTypeDesc.of(CD_int)))
+                        .add(invokeStatic(factorial, constantInt(5)))
+                        .add(invokeStatic(buckets[99])));
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(definition.build());
+        assertThat(unit.types()).hasSizeGreaterThan(1);
+        assertThat(primaryMethodNames(unit))
+                .contains("readCounter", "readCounterCaller", "synced", "referenced", "referencedByCondy")
+                .doesNotContain("factorial", "bucket_0", "bucket_99");
+        assertThat(definer.defineUnit(unit).primaryClass().getMethod("evaluate").invoke(null)).isEqualTo(1 + 7 + 13 + 17 + 120 + 99);
+    }
+
+    @Test
+    void testCallerSensitiveCallPinsAuthoredPrivateStaticMethods()
+            throws Exception
+    {
+        ClassDesc pinnedType = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedAuthoredCallerSensitive" + NEXT_ID.incrementAndGet());
+        ClassDefinition pinnedDefinition = ClassDefinition.define(pinnedType).access(PUBLIC, FINAL);
+        MethodDefinition[] pinnedHelpers = new MethodDefinition[100];
+        for (int index = 0; index < pinnedHelpers.length; index++) {
+            pinnedHelpers[index] = pinnedDefinition.method("helper_" + index, int.class).access(PRIVATE, STATIC);
+            for (int constantIndex = 0; constantIndex < 250; constantIndex++) {
+                pinnedHelpers[index].body().append(constantString("pinned-" + index + "-" + constantIndex).pop());
+            }
+            pinnedHelpers[index].body().ret(constantInt(index));
+        }
+        pinnedDefinition.method("lookup", MethodHandles.Lookup.class).access(PUBLIC, STATIC)
+                .body().ret(invokeStatic(MethodHandles.class, "lookup", MethodHandles.Lookup.class));
+        pinnedDefinition.method("evaluate", int.class).access(PUBLIC, STATIC).body().ret(invokeStatic(pinnedHelpers[99]));
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit pinnedUnit = ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(pinnedDefinition.build());
+        assertThat(pinnedUnit.types()).containsExactly(pinnedType);
+        assertThat(definer.defineUnit(pinnedUnit).primaryClass().getMethod("evaluate").invoke(null)).isEqualTo(99);
+
+        // Non-caller-sensitive MethodHandles methods like constant() do not pin authored methods.
+        ClassDesc unpinnedType = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedAuthoredMethodHandlesConstant" + NEXT_ID.incrementAndGet());
+        ClassDefinition unpinnedDefinition = ClassDefinition.define(unpinnedType).access(PUBLIC, FINAL);
+        MethodDefinition[] unpinnedHelpers = new MethodDefinition[100];
+        for (int index = 0; index < unpinnedHelpers.length; index++) {
+            unpinnedHelpers[index] = unpinnedDefinition.method("helper_" + index, int.class).access(PRIVATE, STATIC);
+            for (int constantIndex = 0; constantIndex < 250; constantIndex++) {
+                unpinnedHelpers[index].body().append(constantString("unpinned-" + index + "-" + constantIndex).pop());
+            }
+            unpinnedHelpers[index].body().ret(constantInt(index));
+        }
+        unpinnedDefinition.method("constantHandle", MethodHandle.class).access(PUBLIC, STATIC)
+                .body().ret(invokeStatic(MethodHandles.class, "constant", MethodHandle.class, constantClass(String.class), constantString("ok").cast(Object.class)));
+        unpinnedDefinition.method("evaluate", int.class).access(PUBLIC, STATIC).body().ret(invokeStatic(unpinnedHelpers[99]));
+
+        CompiledUnit unpinnedUnit = ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(unpinnedDefinition.build());
+        assertThat(unpinnedUnit.types()).hasSizeGreaterThan(1);
+        assertThat(primaryMethodNames(unpinnedUnit)).doesNotContain("helper_0", "helper_99");
+        assertThat(definer.defineUnit(unpinnedUnit).primaryClass().getMethod("evaluate").invoke(null)).isEqualTo(99);
+    }
+
     private static BytecodeExpression largeConstantExpression(int initialValue)
     {
         BytecodeExpression expression = constantInt(initialValue);
@@ -1847,6 +2160,11 @@ class TestCompiledUnit
     public static Object lookupClassConstant(MethodHandles.Lookup lookup, String name, Class<?> type)
     {
         return lookup.lookupClass();
+    }
+
+    public static MethodHandle handleConstant(MethodHandles.Lookup lookup, String name, Class<?> type, MethodHandle target)
+    {
+        return target;
     }
 
     public static class ProtectedBase

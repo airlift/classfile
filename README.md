@@ -56,9 +56,10 @@ for the JIT to optimize. Traditionally, every code generator must rediscover tho
 limits and manually divide its work into helper methods and classes.
 
 Classfile does that planning automatically. It can split large expressions and
-statement sequences into deterministic helper methods, move generated helpers into
+statement sequences into deterministic helper methods, move generated helpers — and,
+under constant-pool pressure, eligible authored `private static` methods — into
 companion classes when necessary, and link the resulting physical unit for either
-nominal or hidden-class definition. The authored model remains unchanged.
+nominal or hidden-class definition. The logical `ClassModel` remains immutable.
 
 Compilation returns an inspectable report containing exact emitted sizes and
 non-fatal optimization warnings. Hard JVM limits remain errors; missed optimization
