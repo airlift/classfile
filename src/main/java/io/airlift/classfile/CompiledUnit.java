@@ -13,11 +13,13 @@
  */
 package io.airlift.classfile;
 
+import java.lang.classfile.ClassFile;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodType;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -37,14 +39,15 @@ public final class CompiledUnit
     private final ClassDesc primaryType;
     private final Map<ClassDesc, Artifact> artifacts;
     private final List<ClassDesc> definitionOrder;
-    private final CompilationReport report;
+    private final LazyReport report;
 
-    CompiledUnit(CompilationTarget target, ClassDesc primaryType, List<Artifact> artifacts, CompilationReport report)
+    CompiledUnit(CompilationTarget target, ClassDesc primaryType, List<Artifact> artifacts, CompilationPolicy policy)
     {
         this.target = requireNonNull(target, "target is null");
         this.primaryType = requireNonNull(primaryType, "primaryType is null");
         requireNonNull(artifacts, "artifacts is null");
-        LinkedHashMap<ClassDesc, Artifact> artifactMap = new LinkedHashMap<>();
+        requireNonNull(policy, "policy is null");
+        LinkedHashMap<ClassDesc, Artifact> artifactMap = LinkedHashMap.newLinkedHashMap(artifacts.size());
         for (Artifact artifact : artifacts) {
             requireNonNull(artifact, "artifact is null");
             if (artifactMap.putIfAbsent(artifact.type(), artifact) != null) {
@@ -56,7 +59,17 @@ public final class CompiledUnit
         }
         this.artifacts = Collections.unmodifiableMap(artifactMap);
         this.definitionOrder = Collections.unmodifiableList(computeDefinitionOrder(artifactMap));
-        this.report = requireNonNull(report, "report is null");
+        this.report = new LazyReport(policy);
+    }
+
+    // Binding only fills placeholder values, so the bound unit keeps the definition order and shares the report.
+    private CompiledUnit(CompiledUnit source, Map<ClassDesc, Artifact> artifacts)
+    {
+        this.target = source.target;
+        this.primaryType = source.primaryType;
+        this.artifacts = Collections.unmodifiableMap(artifacts);
+        this.definitionOrder = source.definitionOrder;
+        this.report = source.report;
     }
 
     public CompilationTarget target()
@@ -81,9 +94,11 @@ public final class CompiledUnit
     }
 
     /// Reports emitted physical classes, methods, sizes, and non-fatal optimization warnings.
+    ///
+    /// The report is computed lazily on first access and cached across bound units.
     public CompilationReport report()
     {
-        return report;
+        return report.get(primaryType, artifacts.values());
     }
 
     /// Physical definition order. Dependencies always precede classes whose runtime data references them.
@@ -109,10 +124,11 @@ public final class CompiledUnit
     public CompiledUnit bind(Map<? extends Placeholder<?>, ?> values)
     {
         requireNonNull(values, "values is null");
-        List<Artifact> bound = artifacts.values().stream()
-                .map(artifact -> artifact.bind(binding -> boundValue(binding, values)))
-                .toList();
-        return new CompiledUnit(target, primaryType, bound, report);
+        LinkedHashMap<ClassDesc, Artifact> bound = LinkedHashMap.newLinkedHashMap(artifacts.size());
+        for (Artifact artifact : artifacts.values()) {
+            bound.put(artifact.type(), artifact.bind(binding -> boundValue(binding, values)));
+        }
+        return new CompiledUnit(this, bound);
     }
 
     private Object boundValue(PlaceholderBinding binding, Map<? extends Placeholder<?>, ?> values)
@@ -281,6 +297,36 @@ public final class CompiledUnit
         }
     }
 
+    private static final class LazyReport
+    {
+        private final CompilationPolicy policy;
+        private volatile CompilationReport value;
+
+        private LazyReport(CompilationPolicy policy)
+        {
+            this.policy = requireNonNull(policy, "policy is null");
+        }
+
+        private CompilationReport get(ClassDesc primaryType, Collection<Artifact> artifacts)
+        {
+            CompilationReport result = value;
+            if (result != null) {
+                return result;
+            }
+            synchronized (this) {
+                result = value;
+                if (result == null) {
+                    List<CompilationReport.ClassInfo> classes = artifacts.stream()
+                            .map(Artifact::measureClassInfo)
+                            .toList();
+                    result = CompilationReport.build(policy, primaryType, classes);
+                    value = result;
+                }
+                return result;
+            }
+        }
+    }
+
     static final class Artifact
     {
         private final ClassDesc type;
@@ -289,7 +335,7 @@ public final class CompiledUnit
         private final List<Binding> bindings;
         private final Set<ClassDesc> classDataTypes;
         private final boolean lambdaFactoryRequired;
-        private final CompilationReport.ClassInfo classInfo;
+        private final Optional<CompilationReport.ClassInfo> classInfo;
 
         Artifact(
                 ClassDesc type,
@@ -298,7 +344,7 @@ public final class CompiledUnit
                 List<Binding> bindings,
                 Set<ClassDesc> classDataTypes,
                 boolean lambdaFactoryRequired,
-                CompilationReport.ClassInfo classInfo)
+                Optional<CompilationReport.ClassInfo> classInfo)
         {
             this.type = requireNonNull(type, "type is null");
             this.classfile = requireNonNull(classfile, "classfile is null").clone();
@@ -307,7 +353,7 @@ public final class CompiledUnit
             this.classDataTypes = Set.copyOf(requireNonNull(classDataTypes, "classDataTypes is null"));
             this.lambdaFactoryRequired = lambdaFactoryRequired;
             this.classInfo = requireNonNull(classInfo, "classInfo is null");
-            if (!type.equals(classInfo.type())) {
+            if (classInfo.isPresent() && !type.equals(classInfo.orElseThrow().type())) {
                 throw new IllegalArgumentException("Class info type does not match artifact type");
             }
         }
@@ -362,9 +408,14 @@ public final class CompiledUnit
             return lambdaFactoryRequired;
         }
 
-        CompilationReport.ClassInfo classInfo()
+        Optional<CompilationReport.ClassInfo> classInfo()
         {
             return classInfo;
+        }
+
+        CompilationReport.ClassInfo measureClassInfo()
+        {
+            return classInfo.orElseGet(() -> CompilationReport.measure(ClassFile.of(), type, classfile));
         }
     }
 

@@ -128,8 +128,10 @@ public final class ClassCompiler
         LinkageContext linkage = new LinkageContext(target, List.of(physicalDefinition));
         ClassFile classFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(linkage.hierarchyResolver()));
         BindingCollector bindings = new BindingCollector();
-        EmittedClass emitted = emitClassfile(physicalDefinition, bindings, classFile, linkage, planned.lambdaImplementations(), false);
-        emitted.classInfo().ifPresent(this::enforceHardMethodLimit);
+        EmittedClass emitted = emitClassfile(physicalDefinition, bindings, classFile, linkage, planned.lambdaImplementations());
+        if (hasLowerHardMethodLimit()) {
+            enforceHardMethodLimit(emitted.classInfo().orElseThrow());
+        }
         return new CompiledClass(
                 target,
                 physicalDefinition.type(),
@@ -188,8 +190,7 @@ public final class ClassCompiler
                     bindings,
                     classFile,
                     linkage,
-                    lambdaImplementations.getOrDefault(definition.type(), Set.of()),
-                    true);
+                    lambdaImplementations.getOrDefault(definition.type(), Set.of()));
             artifacts.add(new CompiledUnit.Artifact(
                     definition.type(),
                     emitted.classfile(),
@@ -197,29 +198,14 @@ public final class ClassCompiler
                     bindings.bindings(),
                     emitted.classDataTypes(),
                     emitted.lambdaFactoryRequired(),
-                    emitted.classInfo().orElseThrow()));
+                    emitted.classInfo()));
         }
-        ArrayList<CompilationWarning> warnings = new ArrayList<>();
-        if (policy.jitThresholdFallback()) {
-            warnings.add(new CompilationWarning(
-                    CompilationWarning.Category.JIT_THRESHOLD_FALLBACK,
-                    primary.type().displayName(),
-                    "HugeMethodLimit is not observable on this JVM; using the 8,000-byte HotSpot fallback with a 10% safety margin"));
-        }
-        List<CompilationReport.ClassInfo> classes = artifacts.stream().map(CompiledUnit.Artifact::classInfo).toList();
-        for (CompilationReport.ClassInfo classInfo : classes) {
-            enforceHardMethodLimit(classInfo);
-            for (CompilationReport.MethodInfo method : classInfo.methods()) {
-                if (method.codeBytes() > policy.targetMethodCodeLimit()) {
-                    warnings.add(new CompilationWarning(
-                            CompilationWarning.Category.HUGE_METHOD,
-                            classInfo.type().displayName() + "." + method.name() + method.type().descriptorString(),
-                            "Emitted method is %s bytes, above the %s-byte optimizing-compilation target"
-                                    .formatted(method.codeBytes(), policy.targetMethodCodeLimit())));
-                }
+        if (hasLowerHardMethodLimit()) {
+            for (CompiledUnit.Artifact artifact : artifacts) {
+                enforceHardMethodLimit(artifact.classInfo().orElseThrow());
             }
         }
-        return new CompiledUnit(target, primary.type(), artifacts, new CompilationReport(policy, classes, warnings));
+        return new CompiledUnit(target, primary.type(), artifacts, policy);
     }
 
     private PlannedDefinition plan(ClassModel definition)
@@ -274,14 +260,20 @@ public final class ClassCompiler
                     bindings,
                     classFile,
                     linkage,
-                    lambdaImplementations.get(definition.type()),
-                    false);
+                    lambdaImplementations.get(definition.type()));
             classfiles.put(definition.type(), emitted.classfile());
             classDataTypes.addAll(emitted.classDataTypes());
-            emitted.classInfo().ifPresent(classInfos::add);
+            if (hasLowerHardMethodLimit()) {
+                classInfos.add(emitted.classInfo().orElseThrow());
+            }
         }
         classInfos.forEach(this::enforceHardMethodLimit);
         return new CompiledClassBundle(target, classfiles, new RuntimeData(classData, bindings.values()), classDataTypes);
+    }
+
+    private boolean hasLowerHardMethodLimit()
+    {
+        return policy.hardMethodCodeLimit() < CompilationPolicy.JVM_METHOD_CODE_LIMIT;
     }
 
     private void enforceHardMethodLimit(CompilationReport.ClassInfo classInfo)
@@ -299,17 +291,18 @@ public final class ClassCompiler
             BindingCollector bindings,
             ClassFile classFile,
             LinkageContext linkage,
-            Set<HiddenClassLinkage.MethodReference> lambdaImplementations,
-            boolean measureForReport)
+            Set<HiddenClassLinkage.MethodReference> lambdaImplementations)
     {
         try {
             linkage.requireGeneratedType(definition.type());
             Set<ClassDesc> classDataTypes = LinkageValidator.validate(definition, linkage, classData);
             byte[] classfile = buildClassfile(definition, bindings, classFile, linkage, Map.of());
 
-            // The JDK builder enforces the JVM code length limit. Only a report or a lower
-            // configured hard limit needs final sizes, even when hidden lambda targets need padding.
-            boolean measureFinalClass = measureForReport || policy.hardMethodCodeLimit() < CompilationPolicy.JVM_METHOD_CODE_LIMIT;
+            // The JDK builder enforces the JVM code length limit. When no hidden lambda target
+            // needs padding, the probe's measurement describes the final classfile and is kept
+            // for the report; otherwise the final bytes are measured here only for a lower
+            // configured hard limit.
+            boolean measureFinalClass = hasLowerHardMethodLimit();
             Optional<CompilationReport.ClassInfo> classInfo = Optional.empty();
             if (!lambdaImplementations.isEmpty() && policy.frequentInlineSize() < policy.targetMethodCodeLimit()) {
                 CompilationReport.ClassInfo unpadded = CompilationReport.measure(classFile, definition.type(), classfile);
@@ -317,7 +310,7 @@ public final class ClassCompiler
                 if (!padding.isEmpty()) {
                     classfile = buildClassfile(definition, bindings, classFile, linkage, padding);
                 }
-                else if (measureFinalClass) {
+                else {
                     classInfo = Optional.of(unpadded);
                 }
             }

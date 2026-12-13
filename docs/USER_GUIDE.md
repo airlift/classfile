@@ -813,7 +813,8 @@ deliberately need the emitted bytes.
 
 ### Compilation Reports
 
-`CompiledUnit.report()` contains:
+`CompiledUnit.report()` is computed lazily and cached on first access (and shared
+across units returned by `CompiledUnit.bind(...)`). It contains:
 
 - the effective `CompilationPolicy`;
 - every physical class and its classfile size, constant-pool count, bootstrap-method
@@ -847,7 +848,7 @@ derive useful HotSpot optimization thresholds when the VM exposes them.
 
 ## Automatic Physical Planning
 
-`compileUnit(...)` measures the emitted code and may create physical methods or
+`compileUnit(...)` may create physical methods or
 classes that were not present in the logical model. The compiler performs:
 
 - recursive decomposition of large ordered expressions without reassociation;
