@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -302,17 +303,7 @@ final class StatementPlanner
             String methodName = helperName(sourceName, "branches");
             ArrayList<Parameter> parameters = new ArrayList<>(locals.size());
             IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
-            LinkedHashMap<String, Integer> parameterNames = new LinkedHashMap<>();
-            for (LocalValue local : locals) {
-                if (isReceiver(local, receiver)) {
-                    continue;
-                }
-                String base = sanitize(local.name().equals("this") ? "receiver" : local.name());
-                int occurrence = parameterNames.merge(base, 1, Integer::sum);
-                Parameter parameter = Parameter.arg(occurrence == 1 ? base : base + occurrence, local.type());
-                parameters.add(parameter);
-                replacements.put(local, parameter);
-            }
+            bindHelperParameters(locals, receiver, parameters, replacements);
 
             MethodDefinition helper = new MethodDefinition(owner, methodName, CD_void, parameters);
             if (receiver.isPresent()) {
@@ -671,17 +662,7 @@ final class StatementPlanner
                 String methodName = helperName(method, "continuation");
                 ArrayList<Parameter> parameters = new ArrayList<>(locals.size());
                 IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
-                LinkedHashMap<String, Integer> parameterNames = new LinkedHashMap<>();
-                for (LocalValue local : locals) {
-                    if (isReceiver(local, receiver)) {
-                        continue;
-                    }
-                    String base = sanitize(local.name().equals("this") ? "receiver" : local.name());
-                    int occurrence = parameterNames.merge(base, 1, Integer::sum);
-                    Parameter parameter = Parameter.arg(occurrence == 1 ? base : base + occurrence, local.type());
-                    parameters.add(parameter);
-                    replacements.put(local, parameter);
-                }
+                bindHelperParameters(locals, receiver, parameters, replacements);
 
                 MethodDefinition helper = new MethodDefinition(owner, methodName, method.returnType(), parameters);
                 if (receiver.isPresent()) {
@@ -906,9 +887,21 @@ final class StatementPlanner
             }
             int helperMark = helpers.size();
             ArrayList<Statement> staged = new ArrayList<>(prefix);
-            Variable key = new Variable("switchKey" + ++nextSwitchKey, ConstantDescs.CD_int, body.scope());
-            Statement keyDeclaration = new Statements.InitializedDeclaration(key, value.expression());
-            staged.add(keyDeclaration);
+            ArrayList<Statement> dispatch = new ArrayList<>();
+            LocalValue key;
+            if (value.expression() instanceof Parameter parameter) {
+                key = parameter;
+            }
+            else if (value.expression() instanceof Variable variable && isAssignedAtTopLevel(prefix, variable)) {
+                key = variable;
+            }
+            else {
+                Variable switchKey = new Variable("switchKey" + ++nextSwitchKey, ConstantDescs.CD_int, body.scope());
+                key = switchKey;
+                Statement keyDeclaration = new Statements.InitializedDeclaration(switchKey, value.expression());
+                staged.add(keyDeclaration);
+                dispatch.add(keyDeclaration);
+            }
 
             // leaves: contiguous key ranges, each a switch over its own cases
             ArrayList<SwitchCallee> callees = new ArrayList<>();
@@ -953,8 +946,6 @@ final class StatementPlanner
                 }
                 callees = grouped;
             }
-            ArrayList<Statement> dispatch = new ArrayList<>();
-            dispatch.add(keyDeclaration);
             dispatch.addAll(switchChain(key, callees, abrupt, method.returnType()));
             return Optional.of(dispatch);
         }
@@ -989,7 +980,7 @@ final class StatementPlanner
 
         // Dispatches on `key` to the callee whose range contains it. A switch whose cases all return or
         // throw returns each call; one that completes normally runs exactly one call and continues.
-        private static List<Statement> switchChain(Variable key, List<SwitchCallee> callees, boolean abrupt, ClassDesc returnType)
+        private static List<Statement> switchChain(LocalValue key, List<SwitchCallee> callees, boolean abrupt, ClassDesc returnType)
         {
             if (abrupt) {
                 ArrayList<Statement> statements = new ArrayList<>();
@@ -1161,17 +1152,7 @@ final class StatementPlanner
             String methodName = helperName(method, category);
             ArrayList<Parameter> parameters = new ArrayList<>(entry.locals().size());
             IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
-            LinkedHashMap<String, Integer> parameterNames = new LinkedHashMap<>();
-            for (LocalValue local : entry.locals()) {
-                if (isReceiver(local, entry.receiver())) {
-                    continue;
-                }
-                String base = sanitize(local.name().equals("this") ? "receiver" : local.name());
-                int occurrence = parameterNames.merge(base, 1, Integer::sum);
-                Parameter parameter = Parameter.arg(occurrence == 1 ? base : base + occurrence, local.type());
-                parameters.add(parameter);
-                replacements.put(local, parameter);
-            }
+            bindHelperParameters(entry.locals(), entry.receiver(), parameters, replacements);
 
             MethodDefinition helper = new MethodDefinition(owner, methodName, returnType, parameters);
             if (entry.receiver().isPresent()) {
@@ -1287,17 +1268,7 @@ final class StatementPlanner
             String methodName = helperName(method, "conditions");
             ArrayList<Parameter> parameters = new ArrayList<>(locals.size());
             IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
-            LinkedHashMap<String, Integer> parameterNames = new LinkedHashMap<>();
-            for (LocalValue local : locals) {
-                if (isReceiver(local, receiver)) {
-                    continue;
-                }
-                String base = sanitize(local.name().equals("this") ? "receiver" : local.name());
-                int occurrence = parameterNames.merge(base, 1, Integer::sum);
-                Parameter parameter = Parameter.arg(occurrence == 1 ? base : base + occurrence, local.type());
-                parameters.add(parameter);
-                replacements.put(local, parameter);
-            }
+            bindHelperParameters(locals, receiver, parameters, replacements);
 
             MethodDefinition helper = new MethodDefinition(owner, methodName, ConstantDescs.CD_boolean, parameters);
             if (receiver.isPresent()) {
@@ -1362,17 +1333,7 @@ final class StatementPlanner
             String methodName = helperName(method, "statements");
             ArrayList<Parameter> parameters = new ArrayList<>(locals.size());
             IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
-            LinkedHashMap<String, Integer> parameterNames = new LinkedHashMap<>();
-            for (LocalValue local : locals) {
-                if (isReceiver(local, receiver)) {
-                    continue;
-                }
-                String base = sanitize(local.name().equals("this") ? "receiver" : local.name());
-                int occurrence = parameterNames.merge(base, 1, Integer::sum);
-                Parameter parameter = Parameter.arg(occurrence == 1 ? base : base + occurrence, local.type());
-                parameters.add(parameter);
-                replacements.put(local, parameter);
-            }
+            bindHelperParameters(locals, receiver, parameters, replacements);
 
             MethodDefinition helper = new MethodDefinition(owner, methodName, output.map(Variable::type).orElse(CD_void), parameters);
             if (receiver.isPresent()) {
@@ -1462,17 +1423,7 @@ final class StatementPlanner
             String methodName = helperName(method, "blocks");
             ArrayList<Parameter> parameters = new ArrayList<>(locals.size());
             IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
-            LinkedHashMap<String, Integer> parameterNames = new LinkedHashMap<>();
-            for (LocalValue local : locals) {
-                if (isReceiver(local, receiver)) {
-                    continue;
-                }
-                String base = sanitize(local.name().equals("this") ? "receiver" : local.name());
-                int occurrence = parameterNames.merge(base, 1, Integer::sum);
-                Parameter parameter = Parameter.arg(occurrence == 1 ? base : base + occurrence, local.type());
-                parameters.add(parameter);
-                replacements.put(local, parameter);
-            }
+            bindHelperParameters(locals, receiver, parameters, replacements);
 
             MethodDefinition helper = new MethodDefinition(owner, methodName, output.map(Variable::type).orElse(CD_void), parameters);
             if (receiver.isPresent()) {
@@ -1542,6 +1493,36 @@ final class StatementPlanner
         private static boolean isReceiver(LocalValue local, Optional<Variable> receiver)
         {
             return receiver.filter(value -> same(local, value)).isPresent();
+        }
+
+        private static void bindHelperParameters(
+                Collection<? extends LocalValue> locals,
+                Optional<Variable> receiver,
+                List<Parameter> parameters,
+                Map<LocalValue, BytecodeExpression> replacements)
+        {
+            Set<String> usedNames = new HashSet<>();
+            for (LocalValue local : locals) {
+                if (isReceiver(local, receiver)) {
+                    continue;
+                }
+                String base = sanitize(local.name().equals("this") ? "receiver" : local.name());
+                Parameter parameter = Parameter.arg(uniqueName(usedNames, base), local.type());
+                parameters.add(parameter);
+                replacements.put(local, parameter);
+            }
+        }
+
+        private static String uniqueName(Set<String> usedNames, String base)
+        {
+            if (usedNames.add(base)) {
+                return base;
+            }
+            int suffix = 2;
+            while (!usedNames.add(base + suffix)) {
+                suffix++;
+            }
+            return base + suffix;
         }
 
         private static BytecodeExpression[] helperArguments(Collection<? extends LocalValue> locals, Optional<Variable> receiver)
