@@ -15,18 +15,23 @@ package io.airlift.classfile;
 
 import org.junit.jupiter.api.Test;
 
+import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
 import static io.airlift.classfile.CodeBlock.block;
 import static io.airlift.classfile.CodeBlock.blockBuilder;
 import static io.airlift.classfile.Parameter.arg;
+import static java.lang.constant.ConstantDescs.CD_void;
 import static java.lang.reflect.AccessFlag.FINAL;
 import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.PUBLIC;
@@ -530,6 +535,410 @@ class TestTailContinuationSplitting
         thread.start();
         thread.join();
         assertThat(failure.get()).isNull();
+    }
+
+    // Exceeds a single 64-bit live-set word (90 accumulators plus shared and scratch) and forces both
+    // segment helpers (first loop updating only `shared`) and tail helpers (periodic never-taken early
+    // returns in the second loop).
+    @Test
+    void testSplittingPreservesMoreThan64LiveLocals()
+            throws ReflectiveOperationException
+    {
+        int variableCount = 90;
+        ClassDefinition definition = ClassDefinition.define(TestTailContinuationSplitting.class).access(PUBLIC, FINAL);
+        Parameter values = arg("values", int[].class);
+        MethodDefinition evaluate = definition.method("evaluate", int.class, values).access(PUBLIC, STATIC);
+        ArrayList<Variable> accumulators = new ArrayList<>(variableCount);
+        for (int index = 0; index < variableCount; index++) {
+            accumulators.add(evaluate.body().declare("acc" + index, constantInt(index)));
+        }
+        Variable shared = evaluate.body().declare("shared", constantInt(0));
+        Variable scratch = evaluate.body().declare(int.class, "scratch");
+        for (int index = 0; index < variableCount; index++) {
+            evaluate.body().append(block(
+                    scratch.set(values.getElement(constantInt(index % 3)).add(constantInt(index))),
+                    shared.set(shared.add(scratch))));
+        }
+        for (int index = 0; index < variableCount; index++) {
+            Variable acc = accumulators.get(index);
+            evaluate.body().append(block(
+                    scratch.set(values.getElement(constantInt(index % 3)).add(constantInt(index))),
+                    acc.set(acc.add(scratch))));
+            if (index % 25 == 24) {
+                evaluate.body().append(IfStatement.builder()
+                        .condition(acc.lessThan(constantInt(-1)))
+                        .then(block(constantInt(-1).ret()))
+                        .build());
+            }
+        }
+        BytecodeExpression sum = shared;
+        for (Variable acc : accumulators) {
+            sum = sum.add(acc);
+        }
+        evaluate.body().ret(sum);
+
+        ClassModel model = definition.build();
+        CompilationPolicy policy = CompilationPolicy.builder().targetMethodCodeLimit(100).build();
+        StatementPlanner.Result planned = StatementPlanner.plan(model, policy, Set.of(), false);
+        assertThat(helperCount(planned, "$segment$")).isPositive();
+        assertThat(helperCount(planned, "$tail$")).isPositive();
+        assertNoHelperParameter(planned, "scratch");
+
+        int[] input = {1, 2, 3};
+        int expected = 0;
+        for (int index = 0; index < variableCount; index++) {
+            expected += input[index % 3] + index;
+            expected += index + input[index % 3] + index;
+        }
+        for (Class<?> generated : defineNominalAndHidden(model, policy)) {
+            assertThat(generated.getMethod("evaluate", int[].class).invoke(null, (Object) input)).isEqualTo(expected);
+        }
+    }
+
+    // Both branches of each if/else write `scratch` before the following statement reads it, so cuts
+    // between iterations are safe and `scratch` is redeclared inside helpers instead of passed in.
+    @Test
+    void testIfElseDefiniteWriteAllowsCutForUninitializedLocal()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(TestTailContinuationSplitting.class).access(PUBLIC, FINAL);
+        Parameter values = arg("values", int[].class);
+        Parameter flag = arg("flag", boolean.class);
+        MethodDefinition evaluate = definition.method("evaluate", int.class, values, flag).access(PUBLIC, STATIC);
+        Variable total = evaluate.body().declare("total", constantInt(0));
+        Variable scratch = evaluate.body().declare(int.class, "scratch");
+        for (int round = 0; round < ROUNDS; round++) {
+            evaluate.body().append(IfStatement.builder()
+                    .condition(flag)
+                    .then(block(scratch.set(values.getElement(constantInt(round % 3)).add(constantInt(round)))))
+                    .otherwise(block(scratch.set(values.getElement(constantInt(round % 3)).add(constantInt(round * 2)))))
+                    .build());
+            evaluate.body().append(total.set(total.add(scratch)));
+        }
+        evaluate.body().ret(total);
+
+        ClassModel model = definition.build();
+        StatementPlanner.Result planned = StatementPlanner.plan(model, SPLITTING_POLICY, Set.of(), false);
+        assertThat(helperCount(planned, "$segment$")).isPositive();
+        assertNoHelperParameter(planned, "scratch");
+
+        int[] input = {1, 2, 3};
+        int expectedTrue = 0;
+        int expectedFalse = 0;
+        for (int round = 0; round < ROUNDS; round++) {
+            expectedTrue += input[round % 3] + round;
+            expectedFalse += input[round % 3] + round * 2;
+        }
+        for (Class<?> generated : defineNominalAndHidden(model, SPLITTING_POLICY)) {
+            Method method = generated.getMethod("evaluate", int[].class, boolean.class);
+            assertThat(method.invoke(null, input, true)).isEqualTo(expectedTrue);
+            assertThat(method.invoke(null, input, false)).isEqualTo(expectedFalse);
+        }
+    }
+
+    // Declares parameters out of order (`third, first, second`) and mixes segment and tail chunks so
+    // helper parameter lists must follow each chunk's first-encounter order rather than declaration order.
+    @Test
+    void testParameterOrderMatchesFirstEncounterInSegmentsAndTails()
+            throws ReflectiveOperationException
+    {
+        int rounds = 12;
+        ClassDefinition definition = ClassDefinition.define(TestTailContinuationSplitting.class).access(PUBLIC, FINAL);
+        Parameter third = arg("third", int[].class);
+        Parameter first = arg("first", int.class);
+        Parameter second = arg("second", int.class);
+        MethodDefinition evaluate = definition.method("evaluate", int.class, third, first, second).access(PUBLIC, STATIC);
+        Variable alpha = evaluate.body().declare("alpha", constantInt(1));
+        Variable beta = evaluate.body().declare("beta", constantInt(2));
+        for (int round = 0; round < rounds; round++) {
+            evaluate.body().append(sumLoop(third, alpha, round));
+            evaluate.body().append(IfStatement.builder()
+                    .condition(second.greaterThan(first))
+                    .then(block(alpha.set(alpha.add(second).add(first).add(beta))))
+                    .build());
+        }
+        for (int round = 0; round < rounds; round++) {
+            evaluate.body().append(sumLoop(third, alpha, round));
+            evaluate.body().append(IfStatement.builder()
+                    .condition(alpha.greaterThan(constantInt(1_000_000)))
+                    .then(block(beta.add(first).add(second).ret()))
+                    .build());
+        }
+        evaluate.body().ret(alpha.add(beta));
+
+        ClassModel model = definition.build();
+        StatementPlanner.Result planned = StatementPlanner.plan(model, SPLITTING_POLICY, Set.of(), false);
+        List<MethodDefinition.Model> segments = planned.model().methods().stream()
+                .filter(method -> method.name().contains("$segment$"))
+                .toList();
+        List<MethodDefinition.Model> tails = planned.model().methods().stream()
+                .filter(method -> method.name().contains("$tail$"))
+                .toList();
+        assertThat(segments).isNotEmpty();
+        assertThat(tails).isNotEmpty();
+        // Verify every helper's full parameter order against its body by stripping leading state-copy
+        // declarations (`alphaState = alpha`) and mapping uses of each state local back to its parameter.
+        for (MethodDefinition.Model helper : planned.model().methods()) {
+            if (!helper.name().contains("$segment$") && !helper.name().contains("$tail$")) {
+                continue;
+            }
+            IdentityHashMap<LocalValue, Parameter> stateToParameter = new IdentityHashMap<>();
+            List<Statement> bodyStatements = helper.body().statements();
+            int bodyStart = 0;
+            while (bodyStart < bodyStatements.size() &&
+                    bodyStatements.get(bodyStart) instanceof Statements.InitializedDeclaration declaration &&
+                    declaration.initializer() instanceof Parameter parameter) {
+                stateToParameter.put(declaration.variable(), parameter);
+                bodyStart++;
+            }
+            LinkedHashSet<Parameter> expectedOrder = new LinkedHashSet<>();
+            List<Statement> chunkStatements = bodyStatements.subList(bodyStart, bodyStatements.size()).stream()
+                    .flatMap(statement -> statement instanceof CodeBlock block ? block.statements().stream() : Stream.of(statement))
+                    .toList();
+            for (Statement statement : chunkStatements) {
+                List<LocalValue> locals;
+                if (statement instanceof Statements.Expression expression &&
+                        expression.expression() instanceof CoreExpression core &&
+                        core.node() instanceof ExpressionNode.SetVariable setVariable &&
+                        setVariable.value() instanceof CoreExpression rhs &&
+                        rhs.node() instanceof ExpressionNode.Invoke) {
+                    ArrayList<LocalValue> ordered = new ArrayList<>(ExpressionPlanner.locals(setVariable.value()));
+                    ordered.add(setVariable.variable());
+                    locals = ordered;
+                }
+                else {
+                    locals = ExpressionPlanner.locals(statement);
+                }
+                for (LocalValue local : locals) {
+                    if (local instanceof Parameter parameter) {
+                        expectedOrder.add(parameter);
+                    }
+                    else if (stateToParameter.containsKey(local)) {
+                        expectedOrder.add(stateToParameter.get(local));
+                    }
+                }
+            }
+            assertThat(helper.parameters()).containsExactlyElementsOf(expectedOrder);
+        }
+        assertThat(segments.getFirst().parameters())
+                .extracting(Parameter::name)
+                .containsExactly("second", "first", "alpha", "beta", "third");
+        assertThat(tails.getFirst().parameters())
+                .extracting(Parameter::name)
+                .containsExactly("alpha", "beta", "first", "second");
+
+        int expected = 1;
+        for (int round = 0; round < rounds; round++) {
+            expected += 6 + 3 * round;
+            expected += 5 + 3 + 2;
+        }
+        for (int round = 0; round < rounds; round++) {
+            expected += 6 + 3 * round;
+        }
+        expected += 2;
+        for (Class<?> generated : defineNominalAndHidden(model, SPLITTING_POLICY)) {
+            assertThat(generated.getMethod("evaluate", int[].class, int.class, int.class)
+                    .invoke(null, new int[] {1, 2, 3}, 3, 5))
+                    .isEqualTo(expected);
+        }
+    }
+
+    // Reassigning `this` inside a split chunk must be tracked as a write on both targets: nominal
+    // classes carry the new receiver back as a segment output and hidden classes keep it in a tail helper.
+    @Test
+    void testReassigningReceiverTracksWriteOnNominalAndHiddenTargets()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(TestTailContinuationSplitting.class).access(PUBLIC, FINAL);
+        definition.defaultConstructor().access(PUBLIC);
+        Parameter values = arg("values", int[].class);
+        MethodDefinition evaluate = definition.method("evaluate", int.class, values).access(PUBLIC);
+        Variable original = evaluate.body().declare("original", evaluate.thisVariable().cast(Object.class));
+        Variable total = evaluate.body().declare("total", constantInt(0));
+        for (int round = 0; round < 3; round++) {
+            evaluate.body().append(sumLoop(values, total, round));
+        }
+        CodeBlock.Builder reassign = blockBuilder();
+        Variable index = reassign.declare("index", constantInt(0));
+        evaluate.body().append(ForLoop.builder()
+                .initialize(reassign.build())
+                .condition(index.lessThan(values.length()))
+                .update(block(index.increment()))
+                .body(block(evaluate.thisVariable().set(BytecodeExpressions.newInstance(definition.type(), MethodTypeDesc.of(CD_void)))))
+                .build());
+        for (int round = 3; round < 6; round++) {
+            evaluate.body().append(sumLoop(values, total, round));
+        }
+        evaluate.body().ret(BytecodeExpressions.inlineIf(
+                evaluate.thisVariable().cast(Object.class).notEqual(original),
+                total.add(constantInt(1_000)),
+                total));
+
+        ClassModel model = definition.build();
+        StatementPlanner.Result nominalPlanned = StatementPlanner.plan(model, SPLITTING_POLICY, Set.of(), false);
+        assertThat(nominalPlanned.model().methods())
+                .anyMatch(method -> method.name().contains("$segment$") && method.returnType().equals(definition.type()));
+
+        int expected = 1_000;
+        for (int round = 0; round < 6; round++) {
+            expected += 6 + 3 * round;
+        }
+        for (Class<?> generated : defineNominalAndHidden(model, SPLITTING_POLICY)) {
+            Object instance = generated.getConstructor().newInstance();
+            assertThat(generated.getMethod("evaluate", int[].class).invoke(instance, (Object) new int[] {1, 2, 3}))
+                    .isEqualTo(expected);
+        }
+    }
+
+    // Capturing parameters `x` and `x2` alongside a top-level local `x` must pick the next unused
+    // suffix (`x3`) instead of colliding with `x2`.
+    @Test
+    void testDuplicateCapturedParameterNamesAvoidSuffixCollision()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(TestTailContinuationSplitting.class).access(PUBLIC, FINAL);
+        Parameter x = arg("x", int.class);
+        Parameter x2 = arg("x2", int.class);
+        MethodDefinition evaluate = definition.method("evaluate", int.class, x, x2).access(PUBLIC, STATIC);
+        Variable localX = evaluate.body().declare("x", x.add(x2));
+        for (int round = 0; round < 3; round++) {
+            DoWhileLoop.Builder loop = DoWhileLoop.builder();
+            evaluate.body().append(loop
+                    .body(block(
+                            localX.set(localX.add(x2).add(x)),
+                            IfStatement.builder()
+                                    .condition(localX.greaterThan(constantInt(1_000)))
+                                    .then(block(loop.breakLoop()))
+                                    .build()))
+                    .condition(BytecodeExpressions.constantFalse())
+                    .build());
+        }
+        evaluate.body().ret(localX);
+
+        ClassModel model = definition.build();
+        CompilationPolicy policy = CompilationPolicy.builder().targetMethodCodeLimit(64).build();
+        StatementPlanner.Result planned = StatementPlanner.plan(model, policy, Set.of(), true);
+        assertThat(planned.model().methods().stream()
+                .filter(method -> method.name().contains("$"))
+                .map(helper -> helper.parameters().stream().map(Parameter::name).toList()))
+                .isNotEmpty()
+                .allSatisfy(names -> assertThat(names).doesNotHaveDuplicates())
+                .anySatisfy(names -> assertThat(names).containsExactlyInAnyOrder("x", "x2", "x3"));
+
+        // localX starts at (3 + 5) = 8 and adds (3 + 5) three times => 32
+        for (Class<?> generated : defineNominalAndHidden(model, policy)) {
+            assertThat(generated.getMethod("evaluate", int.class, int.class).invoke(null, 3, 5))
+                    .isEqualTo(32);
+        }
+    }
+
+    // A top-level do/while with a `break` that does not reference an uninitialized local no longer
+    // keeps that local live across the loop, so the tail helper redeclares it instead of aborting.
+    @Test
+    void testDoWhileBreakDoesNotKeepUnassignedLocalLive()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(TestTailContinuationSplitting.class).access(PUBLIC, FINAL);
+        Parameter values = arg("values", int[].class);
+        MethodDefinition evaluate = definition.method("evaluate", int.class, values).access(PUBLIC, STATIC);
+        Variable total = evaluate.body().declare("total", constantInt(0));
+        Variable scratch = evaluate.body().declare(int.class, "scratch");
+        for (int round = 0; round < 3; round++) {
+            evaluate.body().append(sumLoop(values, total, round));
+        }
+        DoWhileLoop.Builder loop = DoWhileLoop.builder();
+        evaluate.body().append(loop
+                .body(block(
+                        total.set(total.add(values.getElement(constantInt(0)))),
+                        IfStatement.builder()
+                                .condition(total.greaterThan(constantInt(0)))
+                                .then(block(loop.breakLoop()))
+                                .build()))
+                .condition(BytecodeExpressions.constantFalse())
+                .build());
+        evaluate.body().append(scratch.set(values.getElement(constantInt(1)).multiply(constantInt(10))));
+        evaluate.body().ret(total.add(scratch));
+
+        ClassModel model = definition.build();
+        StatementPlanner.Result planned = StatementPlanner.plan(model, SPLITTING_POLICY, Set.of(), false);
+        assertThat(helperCount(planned, "$segment$")).isPositive();
+        assertThat(planned.model().methods().stream()
+                .filter(method -> method.name().contains("$"))
+                .flatMap(method -> method.body().statements().stream())
+                .flatMap(statement -> statement instanceof CodeBlock block ? block.statements().stream() : Stream.of(statement)))
+                .anyMatch(DoWhileLoop.class::isInstance);
+        assertNoHelperParameter(planned, "scratch");
+
+        int expected = 1 + 2 * 10;
+        for (int round = 0; round < 3; round++) {
+            expected += 6 + 3 * round;
+        }
+        for (Class<?> generated : defineNominalAndHidden(model, SPLITTING_POLICY)) {
+            assertThat(generated.getMethod("evaluate", int[].class).invoke(null, (Object) new int[] {1, 2, 3}))
+                    .isEqualTo(expected);
+        }
+    }
+
+    // Verifies the 250-, 500-, and 1,000-statement benchmark shapes split into both segments and tails
+    // under a pinned policy, exercising both fall-through and early-return paths on nominal and hidden targets.
+    @Test
+    void testTailSplitBenchmarkShapesCompileAndExecute()
+            throws ReflectiveOperationException
+    {
+        CompilationPolicy policy = CompilationPolicy.builder().targetMethodCodeLimit(7_200).build();
+        int[] flags = {0, 1, 2, 3, 0, 1, 2, 3};
+        long threshold = 25;
+        long[] fallThroughValues = {10, 20, 30, 40, 50, 60, 70, 80};
+        // Triggers the early return at statement 149 (returns 978; the next update is at statement 861,
+        // so the 1,000-statement shape distinguishes taking the return from continuing to 3,819).
+        long[] earlyReturnValues = {0, 0, 0, 0, 0, 86, 0, 0};
+        for (int statements : new int[] {250, 500, 1_000}) {
+            ClassModel model = BenchmarkClassfileGeneration.tailSplitModel(statements);
+            StatementPlanner.Result planned = StatementPlanner.plan(model, policy, Set.of(), true);
+            assertThat(helperCount(planned, "$segment$")).isPositive();
+            assertThat(helperCount(planned, "$tail$")).isPositive();
+
+            long expectedFallThrough = expectedTailSplitResult(statements, fallThroughValues, flags, threshold);
+            long expectedEarlyReturn = expectedTailSplitResult(statements, earlyReturnValues, flags, threshold);
+            assertThat(expectedEarlyReturn).isEqualTo(978L);
+            for (Class<?> generated : defineNominalAndHidden(model, policy)) {
+                Method evaluate = generated.getMethod("evaluate", long[].class, int[].class, long.class);
+                assertThat(evaluate.invoke(null, fallThroughValues, flags, threshold)).isEqualTo(expectedFallThrough);
+                assertThat(evaluate.invoke(null, earlyReturnValues, flags, threshold)).isEqualTo(expectedEarlyReturn);
+            }
+        }
+    }
+
+    private static long expectedTailSplitResult(int statements, long[] values, int[] flags, long threshold)
+    {
+        long total = 0;
+        for (int index = 0; index < statements; index++) {
+            int slot = index & 7;
+            if (flags[slot] == (index & 3) && values[slot] > threshold && total < threshold + index + 100L) {
+                long delta = (values[slot] + index) * 3L;
+                total += delta;
+                if ((index + 1) % 150 == 0 && total > threshold * 10L) {
+                    return total;
+                }
+            }
+        }
+        return total;
+    }
+
+    private static long helperCount(StatementPlanner.Result planned, String category)
+    {
+        return planned.generatedMethods().stream()
+                .filter(name -> name.contains(category))
+                .count();
+    }
+
+    private static void assertNoHelperParameter(StatementPlanner.Result planned, String parameterName)
+    {
+        assertThat(planned.model().methods().stream()
+                .filter(method -> method.name().contains("$"))
+                .flatMap(method -> method.parameters().stream()))
+                .extracting(Parameter::name)
+                .doesNotContain(parameterName);
     }
 
     // out starts at 5; `structure` updates it between filler loops, after which only the return reads it
