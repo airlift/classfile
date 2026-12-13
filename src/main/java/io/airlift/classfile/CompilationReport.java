@@ -17,6 +17,7 @@ import java.lang.classfile.ClassFile;
 import java.lang.classfile.attribute.CodeAttribute;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 
@@ -37,6 +38,32 @@ public record CompilationReport(CompilationPolicy policy, List<ClassInfo> classe
         requireNonNull(policy, "policy is null");
         classes = List.copyOf(requireNonNull(classes, "classes is null"));
         warnings = List.copyOf(new LinkedHashSet<>(requireNonNull(warnings, "warnings is null")));
+    }
+
+    static CompilationReport build(CompilationPolicy policy, ClassDesc primaryType, List<ClassInfo> classes)
+    {
+        requireNonNull(policy, "policy is null");
+        requireNonNull(primaryType, "primaryType is null");
+        classes = List.copyOf(requireNonNull(classes, "classes is null"));
+        ArrayList<CompilationWarning> warnings = new ArrayList<>();
+        if (policy.jitThresholdFallback()) {
+            warnings.add(new CompilationWarning(
+                    CompilationWarning.Category.JIT_THRESHOLD_FALLBACK,
+                    primaryType.displayName(),
+                    "HugeMethodLimit is not observable on this JVM; using the 8,000-byte HotSpot fallback with a 10% safety margin"));
+        }
+        for (ClassInfo classInfo : classes) {
+            for (MethodInfo method : classInfo.methods()) {
+                if (method.codeBytes() > policy.targetMethodCodeLimit()) {
+                    warnings.add(new CompilationWarning(
+                            CompilationWarning.Category.HUGE_METHOD,
+                            classInfo.type().displayName() + "." + method.name() + method.type().descriptorString(),
+                            "Emitted method is %s bytes, above the %s-byte optimizing-compilation target"
+                                    .formatted(method.codeBytes(), policy.targetMethodCodeLimit())));
+                }
+            }
+        }
+        return new CompilationReport(policy, classes, warnings);
     }
 
     static ClassInfo measure(ClassFile classFile, ClassDesc type, byte[] bytes)

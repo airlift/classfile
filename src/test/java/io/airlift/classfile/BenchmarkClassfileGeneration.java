@@ -73,6 +73,18 @@ public class BenchmarkClassfileGeneration
     }
 
     @Benchmark
+    public CompiledUnit compileUnit(BenchmarkData data)
+    {
+        return ClassCompiler.forTarget(data.target).compileUnit(data.model);
+    }
+
+    @Benchmark
+    public CompiledUnit compileUnitReusingCompiler(BenchmarkData data)
+    {
+        return data.compiler.compileUnit(data.model);
+    }
+
+    @Benchmark
     public void validateStructuredDepth(BenchmarkData data)
     {
         for (MethodDefinition.Model method : data.model.methods()) {

@@ -76,13 +76,13 @@ rather than symbolic generated-class references.
 3. Move eligible generated helpers — and, under constant-pool pressure, eligible
    authored `private static` methods — into companion classes when helper count or
    constant usage puts pressure on the primary class.
-4. Emit every physical class, measure the exact classfiles, optionally re-emit a
-   hidden-lambda owner to preserve a JIT boundary, enforce the configured hard method
-   limit, and produce a `CompilationReport`.
+4. Emit every physical class, optionally re-emit a hidden-lambda owner to preserve a
+   JIT boundary, and enforce the configured hard method limit.
 
-The first two steps use conservative size estimates to choose candidates. The final
-step parses the emitted classfiles with the JDK Class-File API and records exact code,
-stack, local, constant-pool, bootstrap, field, and classfile sizes.
+The first two steps use conservative size estimates to choose candidates. The first
+`CompiledUnit.report()` call parses any emitted classfile whose final measurement was
+not already kept during compilation and records exact code, stack, local,
+constant-pool, bootstrap, field, and classfile sizes.
 
 Planning is deterministic for a logical model, compilation policy, target, and JVM
 configuration. A change to any of those inputs may produce a different physical plan.
@@ -144,9 +144,11 @@ checks a lower configured hard limit after emission. `compileClass(...)`,
 `compileClassBundle(...)`, and `compileUnit(...)` each throw `CompilationException`
 if a method exceeds either limit.
 
-At the default limit, `compileClass(...)` and `compileClassBundle(...)` parse the
-emitted bytes only when hidden lambda targets may need padding. `compileUnit(...)`
-always measures the final classfiles for its report.
+At the default limit, `compileClass(...)`, `compileClassBundle(...)`, and
+`compileUnit(...)` parse the emitted bytes during compilation only when hidden
+lambda targets may need padding. `CompiledUnit.report()` computes and caches the
+report lazily on first access, reusing any measurements already taken during
+compilation.
 
 For descriptors, constant pools, and other bounded classfile structures, the
 compiler relies on the JDK Class-File API and the JVM's checks during class
@@ -189,10 +191,11 @@ target to inline through the adapter can inflate the consumer's C2 graph.
 The compiler therefore emits and parses the class once to measure exact implementation
 method sizes. A non-constructor target in the upper half of the range between
 `MaxInlineSize` and `FreqInlineSize` receives harmless load/pop padding that moves it
-one byte beyond `FreqInlineSize`; the class is then emitted, parsed, and measured
-again. Smaller targets and targets already above `FreqInlineSize` are not
-re-emitted. This is a JIT-boundary adjustment, not statement splitting, and the final
-measured classfile is the one recorded in `CompilationReport`.
+one or two bytes beyond `FreqInlineSize`; the class is then emitted again, and measured
+when a lower hard limit is configured or when `CompilationReport` is requested. Smaller
+targets and targets already above `FreqInlineSize` are not re-emitted. This is a
+JIT-boundary adjustment, not statement splitting, and the final emitted classfile is
+the one recorded in `CompilationReport`.
 
 The generated hidden type itself cannot be the functional interface returned by a
 same-owner LambdaMetafactory site. Such a site is rejected during compilation; define
@@ -715,7 +718,8 @@ currently participate in helper naming.
 
 ## Reports And Warnings
 
-Every `CompiledUnit` has a `CompilationReport`:
+Every `CompiledUnit` has a `CompilationReport`, computed lazily and cached on first
+access (and shared with units returned by `CompiledUnit.bind(...)`):
 
 ```java
 CompilationReport report = unit.report();

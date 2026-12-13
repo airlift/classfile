@@ -575,6 +575,29 @@ class TestCompiledUnit
     }
 
     @Test
+    void testJitThresholdFallbackWarningIsReported()
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedFallbackWarning" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        definition.method("evaluate", int.class).access(PUBLIC, STATIC).body().ret(constantInt(7));
+
+        CompilationPolicy policy = new CompilationPolicy(65_535, 7_200, 35, 325, true);
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget())
+                .policy(policy)
+                .compileUnit(definition.build());
+
+        CompilationReport report = unit.report();
+        assertThat(unit.report()).isSameAs(report);
+        assertThat(report.policy()).isEqualTo(policy);
+        assertThat(report.classes()).containsExactly(CompilationReport.measure(ClassFile.of(), type, unit.classfile(type)));
+        assertThat(report.warnings()).containsExactly(new CompilationWarning(
+                CompilationWarning.Category.JIT_THRESHOLD_FALLBACK,
+                type.displayName(),
+                "HugeMethodLimit is not observable on this JVM; using the 8,000-byte HotSpot fallback with a 10% safety margin"));
+    }
+
+    @Test
     void testOptimizationWarningDoesNotPreventDefinition()
             throws Exception
     {
