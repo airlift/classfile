@@ -15,12 +15,17 @@ package io.airlift.classfile;
 
 import org.junit.jupiter.api.Test;
 
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.CodeModel;
+import java.lang.classfile.MethodModel;
+import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
@@ -38,6 +43,11 @@ class TestSwitchRangeSplitting
     private static final CompilationPolicy SPLITTING_POLICY = CompilationPolicy.builder()
             .targetMethodCodeLimit(100)
             .hardMethodCodeLimit(1_000)
+            .build();
+    // Keeps range helpers called directly from eval so descriptor checks inspect the leaf calls.
+    private static final CompilationPolicy SINGLE_LEVEL_POLICY = CompilationPolicy.builder()
+            .targetMethodCodeLimit(1_200)
+            .hardMethodCodeLimit(4_000)
             .build();
     // the hard limit is left at the JVM limit for tests that compile an unsplit method
     private static final CompilationPolicy UNSPLIT_POLICY = CompilationPolicy.builder()
@@ -379,6 +389,192 @@ class TestSwitchRangeSplitting
         }
     }
 
+    @Test
+    void testParameterSelectorIsReused()
+            throws ReflectiveOperationException
+    {
+        int cases = 481;
+        int[] baseKeys = {Integer.MIN_VALUE, Integer.MAX_VALUE - (cases - 1)};
+        for (int baseIndex = 0; baseIndex < baseKeys.length; baseIndex++) {
+            int baseKey = baseKeys[baseIndex];
+            ClassDefinition definition = ClassDefinition.define(
+                            ClassDesc.of(TestSwitchRangeSplitting.class.getPackageName() + ".GeneratedReusedParameterSwitch_" + baseIndex))
+                    .access(PUBLIC, FINAL);
+            Parameter x = arg("x", int.class);
+            MethodDefinition method = definition.method("eval", int.class, x).access(PUBLIC, STATIC);
+            SwitchStatement.Builder builder = SwitchStatement.builder().expression(x);
+            for (int offset = 0; offset < cases; offset++) {
+                int key = baseKey + offset;
+                builder.caseValue(key, block(x.multiply(constantInt(offset + 1)).add(constantInt(offset)).ret()));
+            }
+            builder.defaultCase(block(constantInt(-1).ret()));
+            method.body().append(builder.build());
+
+            // Each range helper receives the selector once.
+            List<Class<?>> classes = defineNominalAndHidden(
+                    definition.build(),
+                    SINGLE_LEVEL_POLICY,
+                    unit -> assertSwitchHelperDescriptors(unit, "eval", "(I)I"));
+            for (Class<?> generated : classes) {
+                Method eval = generated.getMethod("eval", int.class);
+                for (int offset = 0; offset < cases; offset += 17) {
+                    int key = baseKey + offset;
+                    assertThat(eval.invoke(null, key)).isEqualTo(key * (offset + 1) + offset);
+                }
+                int maxKey = baseKey + cases - 1;
+                assertThat(eval.invoke(null, baseKey)).isEqualTo(baseKey);
+                assertThat(eval.invoke(null, maxKey)).isEqualTo(maxKey * cases + (cases - 1));
+                if (baseKey > Integer.MIN_VALUE) {
+                    assertThat(eval.invoke(null, baseKey - 1)).isEqualTo(-1);
+                }
+                if (maxKey < Integer.MAX_VALUE) {
+                    assertThat(eval.invoke(null, maxKey + 1)).isEqualTo(-1);
+                }
+            }
+        }
+    }
+
+    @Test
+    void testLocalVariableSelectors()
+            throws ReflectiveOperationException
+    {
+        int cases = 513;
+
+        // Top-level local variable read by cases is reused directly.
+        ClassDefinition readOnlyDef = ClassDefinition.define(
+                        ClassDesc.of(TestSwitchRangeSplitting.class.getPackageName() + ".GeneratedReadOnlyLocalSelectorSwitch"))
+                .access(PUBLIC, FINAL);
+        Parameter x = arg("x", int.class);
+        MethodDefinition readOnlyMethod = readOnlyDef.method("eval", int.class, x).access(PUBLIC, STATIC);
+        Variable selector = readOnlyMethod.body().declare("selector", x.add(constantInt(1)));
+        SwitchStatement.Builder readOnlyBuilder = SwitchStatement.builder().expression(selector);
+        for (int index = 0; index < cases; index++) {
+            readOnlyBuilder.caseValue(index, block(selector.multiply(constantInt(2)).add(constantInt(index)).ret()));
+        }
+        readOnlyBuilder.defaultCase(block(constantInt(-1).ret()));
+        readOnlyMethod.body().append(readOnlyBuilder.build());
+
+        for (Class<?> generated : defineNominalAndHidden(
+                readOnlyDef.build(),
+                SINGLE_LEVEL_POLICY,
+                unit -> assertSwitchHelperDescriptors(unit, "eval", "(I)I"))) {
+            Method eval = generated.getMethod("eval", int.class);
+            assertThat(eval.invoke(null, 99)).isEqualTo(100 * 2 + 100);
+            assertThat(eval.invoke(null, -2)).isEqualTo(-1);
+        }
+
+        // Top-level local variable written inside cases is also reused directly; each helper gets its own state copy.
+        ClassDefinition writtenDef = ClassDefinition.define(
+                        ClassDesc.of(TestSwitchRangeSplitting.class.getPackageName() + ".GeneratedWrittenLocalSelectorSwitch"))
+                .access(PUBLIC, FINAL);
+        Parameter y = arg("y", int.class);
+        MethodDefinition writtenMethod = writtenDef.method("eval", int.class, y).access(PUBLIC, STATIC);
+        Variable mutable = writtenMethod.body().declare("mutable", y);
+        SwitchStatement.Builder writtenBuilder = SwitchStatement.builder().expression(mutable);
+        for (int index = 0; index < cases; index++) {
+            writtenBuilder.caseValue(index, block(mutable.set(mutable.add(constantInt(index + 10))), mutable.multiply(constantInt(3)).ret()));
+        }
+        writtenBuilder.defaultCase(block(constantInt(-1).ret()));
+        writtenMethod.body().append(writtenBuilder.build());
+
+        for (Class<?> generated : defineNominalAndHidden(
+                writtenDef.build(),
+                SINGLE_LEVEL_POLICY,
+                unit -> assertSwitchHelperDescriptors(unit, "eval", "(I)I"))) {
+            Method eval = generated.getMethod("eval", int.class);
+            for (int key = 0; key < cases; key += 29) {
+                assertThat(eval.invoke(null, key)).isEqualTo((key + key + 10) * 3);
+            }
+            assertThat(eval.invoke(null, -1)).isEqualTo(-1);
+            assertThat(eval.invoke(null, cases)).isEqualTo(-1);
+        }
+
+        // Local assigned only inside branches (not at top level) falls back to a top-level copy so the switch still splits.
+        ClassDefinition branchedDef = ClassDefinition.define(
+                        ClassDesc.of(TestSwitchRangeSplitting.class.getPackageName() + ".GeneratedBranchAssignedSelectorSwitch"))
+                .access(PUBLIC, FINAL);
+        Parameter z = arg("z", int.class);
+        Parameter flag = arg("flag", boolean.class);
+        MethodDefinition branchedMethod = branchedDef.method("eval", int.class, z, flag).access(PUBLIC, STATIC);
+        Variable branchKey = branchedMethod.body().declare(int.class, "branchKey");
+        branchedMethod.body().append(IfStatement.builder()
+                .condition(flag)
+                .then(block(branchKey.set(z)))
+                .otherwise(block(branchKey.set(z.add(constantInt(1)))))
+                .build());
+        SwitchStatement.Builder branchedBuilder = SwitchStatement.builder().expression(branchKey);
+        for (int index = 0; index < cases; index++) {
+            branchedBuilder.caseValue(index, block(constantInt(index * 5 + 3).ret()));
+        }
+        branchedBuilder.defaultCase(block(constantInt(-1).ret()));
+        branchedMethod.body().append(branchedBuilder.build());
+
+        for (Class<?> generated : defineNominalAndHidden(
+                branchedDef.build(),
+                SINGLE_LEVEL_POLICY,
+                unit -> assertSwitchHelperDescriptors(unit, "eval", "(I)I"))) {
+            Method eval = generated.getMethod("eval", int.class, boolean.class);
+            assertThat(eval.invoke(null, 100, true)).isEqualTo(100 * 5 + 3);
+            assertThat(eval.invoke(null, 100, false)).isEqualTo(101 * 5 + 3);
+            assertThat(eval.invoke(null, -1, true)).isEqualTo(-1);
+            assertThat(eval.invoke(null, -1, false)).isEqualTo(3);
+        }
+    }
+
+    @Test
+    void testReusedSelectorParameterNameCollision()
+            throws ReflectiveOperationException
+    {
+        // Parameters `x` and `x2` plus a local also named `x` would collide on `x2` without skipping used names.
+        int cases = 513;
+        ClassDefinition definition = ClassDefinition.define(
+                        ClassDesc.of(TestSwitchRangeSplitting.class.getPackageName() + ".GeneratedParameterCollisionSwitch"))
+                .access(PUBLIC, FINAL);
+        Parameter x = arg("x", int.class);
+        Parameter x2 = arg("x2", int.class);
+        MethodDefinition method = definition.method("eval", int.class, x, x2).access(PUBLIC, STATIC);
+        Variable localX = method.body().declare("x", x.add(x2));
+        SwitchStatement.Builder builder = SwitchStatement.builder().expression(x);
+        for (int index = 0; index < cases; index++) {
+            builder.caseValue(index, block(x.add(x2).add(localX).add(constantInt(index)).ret()));
+        }
+        builder.defaultCase(block(constantInt(-1).ret()));
+        method.body().append(builder.build());
+
+        for (Class<?> generated : defineNominalAndHidden(
+                definition.build(),
+                SINGLE_LEVEL_POLICY,
+                unit -> assertSwitchHelperDescriptors(unit, "eval", "(III)I"))) {
+            Method eval = generated.getMethod("eval", int.class, int.class);
+            assertThat(eval.invoke(null, 42, 7)).isEqualTo(42 + 7 + (42 + 7) + 42);
+            assertThat(eval.invoke(null, -1, 7)).isEqualTo(-1);
+        }
+    }
+
+    private static void assertSwitchHelperDescriptors(CompiledUnit unit, String methodName, String expectedDescriptor)
+    {
+        CodeModel code = findMethodCode(unit, methodName);
+        assertThat(code.elementList().stream()
+                .filter(InvokeInstruction.class::isInstance)
+                .map(InvokeInstruction.class::cast)
+                .filter(invoke -> invoke.name().stringValue().contains("$switch$"))
+                .toList())
+                .isNotEmpty()
+                .allSatisfy(invoke -> assertThat(invoke.type().stringValue()).isEqualTo(expectedDescriptor));
+    }
+
+    private static CodeModel findMethodCode(CompiledUnit unit, String methodName)
+    {
+        for (ClassDesc type : unit.types()) {
+            for (MethodModel method : ClassFile.of().parse(unit.classfile(type)).methods()) {
+                if (method.methodName().equalsString(methodName)) {
+                    return method.code().orElseThrow();
+                }
+            }
+        }
+        throw new AssertionError("Method not found: " + methodName);
+    }
+
     private static ClassModel returningSwitch(int cases, Function<Parameter, CodeBlock> defaultCase, String name)
     {
         ClassDefinition definition = ClassDefinition.define(ClassDesc.of(TestSwitchRangeSplitting.class.getPackageName() + "." + name)).access(PUBLIC, FINAL);
@@ -408,14 +604,21 @@ class TestSwitchRangeSplitting
     // Defines the model on both targets, checking each target's own compilation produced range helpers.
     private static List<Class<?>> defineNominalAndHidden(ClassModel model, CompilationPolicy policy)
     {
+        return defineNominalAndHidden(model, policy, _ -> {});
+    }
+
+    private static List<Class<?>> defineNominalAndHidden(ClassModel model, CompilationPolicy policy, Consumer<CompiledUnit> inspect)
+    {
         List<Class<?>> classes = new ArrayList<>();
         StandardClassDefiner nominal = StandardClassDefiner.builder(TestSwitchRangeSplitting.class.getClassLoader()).build();
         CompiledUnit nominalUnit = ClassCompiler.forTarget(nominal.compilationTarget()).policy(policy).compileUnit(model);
         assertHasSwitchHelper(nominalUnit);
+        inspect.accept(nominalUnit);
         classes.add(nominal.defineUnit(nominalUnit).primaryClass());
         HiddenClassDefiner hidden = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
         CompiledUnit hiddenUnit = ClassCompiler.forTarget(hidden.compilationTarget()).policy(policy).compileUnit(model);
         assertHasSwitchHelper(hiddenUnit);
+        inspect.accept(hiddenUnit);
         classes.add(hidden.defineUnit(hiddenUnit).primaryClass());
         return classes;
     }

@@ -17,9 +17,9 @@ import java.lang.constant.ClassDesc;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
@@ -414,14 +414,21 @@ final class ExpressionPlanner
             while (!usedMethodNames.add(name));
             ArrayList<Parameter> parameters = new ArrayList<>(locals.size());
             IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
-            LinkedHashMap<String, Integer> names = new LinkedHashMap<>();
+            HashSet<String> usedNames = new HashSet<>();
             for (LocalValue local : locals) {
                 if (isReceiver(local, helperReceiver)) {
                     continue;
                 }
                 String baseName = local.name().equals("this") ? "receiver" : sanitize(local.name());
-                int occurrence = names.merge(baseName, 1, Integer::sum);
-                Parameter parameter = Parameter.arg(occurrence == 1 ? baseName : baseName + occurrence, local.type());
+                String parameterName = baseName;
+                if (!usedNames.add(parameterName)) {
+                    int suffix = 2;
+                    while (!usedNames.add(baseName + suffix)) {
+                        suffix++;
+                    }
+                    parameterName = baseName + suffix;
+                }
+                Parameter parameter = Parameter.arg(parameterName, local.type());
                 parameters.add(parameter);
                 replacements.put(local, parameter);
             }

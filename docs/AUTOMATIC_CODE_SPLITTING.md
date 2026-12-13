@@ -534,13 +534,14 @@ early return behavior.
 ### Large Switches
 
 A top-level `switch` over an `int` selector that is too large for one region is split
-by key range. The selector is evaluated once into a local. The cases, which are already
-sorted by key, are grouped into contiguous ranges, and each range becomes a helper
-holding a `switch` over only those cases. The caller compares the key against range
-bounds and calls one helper:
+by key range. When the selector is a parameter or a local assigned by a top-level
+statement before the switch, it is reused directly; otherwise it is evaluated once into
+a local. The cases, which are already sorted by key, are grouped into contiguous
+ranges, and each range becomes a helper holding a `switch` over only those cases. The
+caller compares the key against range bounds and calls one helper:
 
 ```java
-int switchKey1 = selector;
+int switchKey1 = row.hash();
 if (switchKey1 <= 699) {
     return evaluate$switch$1(switchKey1, arguments);
 }
