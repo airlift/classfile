@@ -32,6 +32,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
@@ -99,6 +100,12 @@ public class BenchmarkClassfileGeneration
     }
 
     @Benchmark
+    public StatementPlanner.Result planStatements(BenchmarkData data)
+    {
+        return StatementPlanner.plan(data.model, CompilationPolicy.defaults(), Set.of(), data.target.hiddenClass());
+    }
+
+    @Benchmark
     public MethodHandles.Lookup defineCompiledClass(BenchmarkData data)
     {
         return data.definer.defineCompiledClass(data.compiledClass);
@@ -135,7 +142,18 @@ public class BenchmarkClassfileGeneration
     @State(Scope.Thread)
     public static class BenchmarkData
     {
-        @Param({"STATE_1", "STATE_5", "STATE_64", "STATE_512", "WIDE_NESTED_50", "WIDE_SCOPE_512", "DEEP_EXPRESSION_512"})
+        @Param({
+                "STATE_1",
+                "STATE_5",
+                "STATE_64",
+                "STATE_512",
+                "WIDE_NESTED_50",
+                "WIDE_SCOPE_512",
+                "DEEP_EXPRESSION_512",
+                "TAIL_SPLIT_250",
+                "TAIL_SPLIT_500",
+                "TAIL_SPLIT_1000",
+        })
         private Shape shape;
 
         private MethodHandles.Lookup lookup;
@@ -154,10 +172,11 @@ public class BenchmarkClassfileGeneration
             target = definer.compilationTarget();
             compiler = ClassCompiler.forTarget(target);
             model = switch (shape) {
-                case STATE_1, STATE_5, STATE_64, STATE_512 -> stateModel(shape.fieldCount());
+                case STATE_1, STATE_5, STATE_64, STATE_512 -> stateModel(shape.size());
                 case WIDE_NESTED_50 -> wideNestedModel(50);
                 case WIDE_SCOPE_512 -> wideScopeModel(512);
                 case DEEP_EXPRESSION_512 -> deepExpressionModel(512);
+                case TAIL_SPLIT_250, TAIL_SPLIT_500, TAIL_SPLIT_1000 -> tailSplitModel(shape.size());
             };
             compiledClass = compiler.compileClass(model);
             classfile = compiledClass.classfile();
@@ -172,18 +191,21 @@ public class BenchmarkClassfileGeneration
         STATE_512(512),
         WIDE_NESTED_50(0),
         WIDE_SCOPE_512(0),
-        DEEP_EXPRESSION_512(0);
+        DEEP_EXPRESSION_512(0),
+        TAIL_SPLIT_250(250),
+        TAIL_SPLIT_500(500),
+        TAIL_SPLIT_1000(1_000);
 
-        private final int fieldCount;
+        private final int size;
 
-        Shape(int fieldCount)
+        Shape(int size)
         {
-            this.fieldCount = fieldCount;
+            this.size = size;
         }
 
-        public int fieldCount()
+        public int size()
         {
-            return fieldCount;
+            return size;
         }
     }
 
@@ -280,6 +302,42 @@ public class BenchmarkClassfileGeneration
             expression = expression.add(constantLong(1));
         }
         definition.method("value", long.class).access(PUBLIC, STATIC).body().ret(expression);
+        return definition.build();
+    }
+
+    static ClassModel tailSplitModel(int statementCount)
+    {
+        ClassDefinition definition = ClassDefinition.define(ClassDesc.of(BenchmarkClassfileGeneration.class.getPackageName() + ".GeneratedBenchmarkTailSplit"))
+                .access(PUBLIC, FINAL);
+        definition.defaultConstructor().access(PUBLIC);
+
+        Parameter values = Parameter.arg("values", long[].class);
+        Parameter flags = Parameter.arg("flags", int[].class);
+        Parameter threshold = Parameter.arg("threshold", long.class);
+        MethodDefinition method = definition.method("evaluate", long.class, values, flags, threshold).access(PUBLIC, STATIC);
+        Variable total = method.body().declare("total", constantLong(0));
+        for (int index = 0; index < statementCount; index++) {
+            int slot = index & 7;
+            BytecodeExpression value = values.getElement(constantInt(slot));
+            BytecodeExpression flag = flags.getElement(constantInt(slot));
+            BytecodeExpression condition = flag.equal(constantInt(index & 3))
+                    .and(value.greaterThan(threshold))
+                    .and(total.lessThan(threshold.add(constantLong(index + 100L))));
+            CodeBlock.Builder thenBlock = CodeBlock.blockBuilder();
+            Variable delta = thenBlock.declare("delta", value.add(constantLong(index)).multiply(constantLong(3)));
+            thenBlock.append(total.set(total.add(delta)));
+            if ((index + 1) % 150 == 0) {
+                thenBlock.append(IfStatement.builder()
+                        .condition(total.greaterThan(threshold.multiply(constantLong(10))))
+                        .then(CodeBlock.block(total.ret()))
+                        .build());
+            }
+            method.body().append(IfStatement.builder()
+                    .condition(condition)
+                    .then(thenBlock.build())
+                    .build());
+        }
+        method.body().ret(total);
         return definition.build();
     }
 

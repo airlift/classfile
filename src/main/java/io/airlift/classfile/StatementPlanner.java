@@ -17,19 +17,18 @@ import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.constant.MethodTypeDesc;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.NavigableMap;
 import java.util.Optional;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -56,6 +55,8 @@ final class StatementPlanner
     private static final int SWITCH_DISPATCH_FANOUT = 16;
     // a lookupswitch entry is 8 bytes and each case ends in a 3-byte goto; neither is in a case body's estimate
     private static final int SWITCH_ENTRY_ESTIMATE = 11 * REGION_ESTIMATE_TO_CODE_BUDGET_RATIO;
+    private static final int[] EMPTY_INTS = {};
+    private static final BitSet EMPTY_BITSET = new BitSet(0);
 
     private StatementPlanner() {}
 
@@ -189,7 +190,8 @@ final class StatementPlanner
                 }
             }
             CodeBlock body = extract(plannedMethod, List.of(), !ordinaryPlanning);
-            if (ordinaryPlanning && ExpressionPlanner.estimate(body) > triggerBudget) {
+            // An unchanged body is already known to exceed the trigger budget.
+            if (ordinaryPlanning && (same(body, plannedMethod.body()) || ExpressionPlanner.estimate(body) > triggerBudget)) {
                 body = extractTailContinuations(plannedMethod, body);
             }
             if (same(body, plannedMethod.body())) {
@@ -761,68 +763,327 @@ final class StatementPlanner
         private CodeBlock extractTailContinuations(MethodDefinition.Model method, CodeBlock body)
         {
             List<Statement> statements = body.statements();
-            if (statements.stream().anyMatch(StatementPlanner::containsRawJump) ||
-                    (hiddenClass && referencesOwner(method.returnType()))) {
+            if (statements.isEmpty() || (hiddenClass && referencesOwner(method.returnType()))) {
                 return body;
             }
+            Optional<TailBodyAnalysis> analyzed = TailBodyAnalysis.analyze(method, statements, hiddenClass, regionBudget);
+            if (analyzed.isEmpty()) {
+                return body;
+            }
+            TailBodyAnalysis analysis = analyzed.orElseThrow();
+            List<Integer> cuts = analysis.cuts;
+            // Only tail helpers nest, so only they count against the depth bound. Plan the frame
+            // sequence once before emitting any helpers so deep chains abort without allocating them.
+            // shortcut: gives up instead of coarsening deep chains; coarsen like extractTrailingContinuation if workloads hit it
+            Optional<List<PlannedFrame>> planned = planTailFrames(method, analysis, cuts);
+            if (planned.isEmpty() || !hasPlannedHelpers(planned.orElseThrow())) {
+                return body;
+            }
+            return body.withStatements(emitTailFrames(method, body, analysis, cuts, planned.orElseThrow()));
+        }
 
-            // A cut needs every prefix local that the rest reads to be assigned already, which only a
-            // local declared without an initializer can fail. Reads are located once, not per candidate.
-            Map<Variable, TreeMap<Integer, Boolean>> readsByVariable = new HashMap<>();
-            Map<Variable, Integer> lastReference = new HashMap<>();
-            for (int index = 0; index < statements.size(); index++) {
-                Statement statement = statements.get(index);
-                for (LocalValue local : ExpressionPlanner.locals(statement)) {
-                    if (local instanceof Variable variable) {
-                        lastReference.put(variable, index);
-                        FirstAccess access = firstAccess(statement, variable);
-                        if (access != FirstAccess.NONE) {
-                            readsByVariable.computeIfAbsent(variable, _ -> new TreeMap<>()).put(index, access == FirstAccess.READ);
+        private Optional<List<PlannedFrame>> planTailFrames(MethodDefinition.Model method, TailBodyAnalysis analysis, List<Integer> cuts)
+        {
+            int count = analysis.statementCount();
+            BitSet seenLocals = new BitSet(analysis.outerLocals.length);
+            BitSet entryLocals = new BitSet(analysis.trackedVariableCount);
+            BitSet seenWrites = new BitSet(analysis.trackedVariableCount);
+
+            ArrayList<PlannedFrame> frames = new ArrayList<>();
+            int first = 0;
+            boolean freshCaller = false;
+            long emittedEstimate = analysis.rangeEstimate(0, cuts.getFirst());
+            // Judged on the emitted code: a chunk moved into a helper assigns only its returned output in the caller.
+            BitSet assignedNow = new BitSet(analysis.declaredVariableCount());
+            analysis.addRangeAssigned(assignedNow, 0, cuts.getFirst());
+            Optional<PlannedInline> pendingInline = Optional.empty();
+
+            while (true) {
+                ArrayList<FrameStep> steps = new ArrayList<>();
+                pendingInline.ifPresent(steps::add);
+                pendingInline = Optional.empty();
+                int tailStart = -1;
+                for (int index = first; index < cuts.size(); index++) {
+                    int start = cuts.get(index);
+                    int end = index + 1 < cuts.size() ? cuts.get(index + 1) : count;
+                    Optional<SegmentPlan> foundSegment = planSegment(method, analysis, start, end, assignedNow, seenLocals, entryLocals, seenWrites);
+                    // A fresh caller always takes its first call, so nesting always makes progress.
+                    if (foundSegment.isPresent() && ((freshCaller && index == first) ||
+                            foundSegment.orElseThrow().callEstimate() <= methodBudget - emittedEstimate)) {
+                        SegmentPlan segment = foundSegment.orElseThrow();
+                        steps.add(new PlannedSegment(start, end, segment));
+                        emittedEstimate += segment.callEstimate();
+                        if (segment.outputId() >= 0 && segment.outputId() < analysis.declaredVariableCount()) {
+                            assignedNow.set(segment.outputId());
                         }
+                        continue;
+                    }
+                    Optional<BitSet> carried = planTailCarried(analysis, start, assignedNow);
+                    if (carried.isEmpty()) {
+                        steps.add(new PlannedInline(start, end));
+                        emittedEstimate += analysis.rangeEstimate(start, end);
+                        analysis.addRangeAssigned(assignedNow, start, end);
+                        continue;
+                    }
+                    // Stop as soon as the chain is too deep.
+                    if (frames.size() >= MAX_CONTINUATION_DEPTH) {
+                        return Optional.empty();
+                    }
+                    tailStart = start;
+                    assignedNow = carried.orElseThrow();
+                    if (foundSegment.isPresent()) {
+                        // The caller is full: continue with only calls in a fresh caller.
+                        first = index;
+                        freshCaller = true;
+                        emittedEstimate = 0;
+                    }
+                    else {
+                        first = index + 1;
+                        freshCaller = false;
+                        emittedEstimate = analysis.rangeEstimate(start, end);
+                        analysis.addRangeAssigned(assignedNow, start, end);
+                        pendingInline = Optional.of(new PlannedInline(start, end));
+                    }
+                    break;
+                }
+
+                frames.add(new PlannedFrame(steps, tailStart));
+                if (tailStart < 0) {
+                    return Optional.of(frames);
+                }
+            }
+        }
+
+        private static boolean hasPlannedHelpers(List<PlannedFrame> frames)
+        {
+            return frames.size() > 1 || frames.getFirst().steps().stream().anyMatch(PlannedSegment.class::isInstance);
+        }
+
+        private List<Statement> emitTailFrames(
+                MethodDefinition.Model method,
+                CodeBlock body,
+                TailBodyAnalysis analysis,
+                List<Integer> cuts,
+                List<PlannedFrame> frames)
+        {
+            List<Statement> statements = body.statements();
+            int frameCount = frames.size();
+            ChunkEntry[] tailEntries = frameCount == 1 ? new ChunkEntry[0] : buildTailEntries(analysis, frames);
+
+            ArrayList<ArrayList<Statement>> frameStatements = new ArrayList<>(frameCount);
+            frameStatements.add(new ArrayList<>(statements.subList(0, cuts.getFirst())));
+            for (int frameIndex = 1; frameIndex < frameCount; frameIndex++) {
+                ChunkEntry entry = tailEntries[frameIndex - 1];
+                ArrayList<Statement> chunk = new ArrayList<>(entry.redeclared().size() + frames.get(frameIndex).steps().size() + 1);
+                entry.redeclared().forEach(variable -> chunk.add(new Statements.Declaration(variable)));
+                frameStatements.add(chunk);
+            }
+
+            // Forward pass defines segment helpers in original traversal order.
+            for (int frameIndex = 0; frameIndex < frameCount; frameIndex++) {
+                ArrayList<Statement> emitted = frameStatements.get(frameIndex);
+                for (FrameStep step : frames.get(frameIndex).steps()) {
+                    switch (step) {
+                        case PlannedSegment segment -> emitted.addAll(emitSegment(method, body, segment.start(), segment.end(), segment.plan()));
+                        case PlannedInline inline -> emitted.addAll(statements.subList(inline.start(), inline.end()));
                     }
                 }
             }
 
-            ArrayList<Integer> cuts = new ArrayList<>();
-            Set<Variable> unassigned = new LinkedHashSet<>();
-            int estimated = 0;
-            for (int index = 0; index < statements.size(); index++) {
-                // Nothing after a return or throw can run, and a chunk made only of such code cannot complete.
-                if (index > 0 && endsAbruptly(statements.get(index - 1))) {
-                    break;
+            // Backward pass defines inner tail helpers before outer ones, so every call targets an earlier helper.
+            for (int frameIndex = frameCount - 1; frameIndex >= 1; frameIndex--) {
+                ChunkEntry entry = tailEntries[frameIndex - 1];
+                Continuation target = defineChunkHelper(method, "tail", method.returnType(), entry, body.withStatements(frameStatements.get(frameIndex)));
+                BytecodeExpression call = invokeChunk(target, entry);
+                frameStatements.get(frameIndex - 1).addAll(callThenReturn(call, method.returnType()).statements());
+            }
+            return frameStatements.getFirst();
+        }
+
+        // Single backward sweep over [earliestStart, N) using SequencedSet.addFirst to recover
+        // exact first-encounter local and redeclaration order for every tail helper.
+        private static ChunkEntry[] buildTailEntries(TailBodyAnalysis analysis, List<PlannedFrame> frames)
+        {
+            int tailCount = frames.size() - 1;
+            ChunkEntry[] entries = new ChunkEntry[tailCount];
+            LinkedHashSet<Integer> order = new LinkedHashSet<>();
+
+            int tailIndex = tailCount - 1;
+            int earliestStart = frames.getFirst().tailStart();
+            for (int index = analysis.statementCount() - 1; index >= earliestStart; index--) {
+                int[] referencedIds = analysis.referencedLocals[index];
+                for (int refIndex = referencedIds.length - 1; refIndex >= 0; refIndex--) {
+                    order.addFirst(referencedIds[refIndex]);
                 }
-                int current = index;
-                int candidateEstimate = ExpressionPlanner.estimate(statements.get(index));
-                if (estimated > 0 && (long) estimated + candidateEstimate > regionBudget &&
-                        unassigned.stream().noneMatch(variable -> lastReference.getOrDefault(variable, -1) >= current && isReadFrom(readsByVariable.get(variable), current))) {
-                    cuts.add(index);
-                    estimated = 0;
-                }
-                estimated += candidateEstimate;
-                switch (statements.get(index)) {
-                    case Statements.Declaration declaration -> unassigned.add(declaration.variable());
-                    case Statements.Expression expression when expression.expression() instanceof CoreExpression core && core.node() instanceof ExpressionNode.SetVariable set -> unassigned.remove(set.variable());
-                    default -> {}
+                while (tailIndex >= 0 && frames.get(tailIndex).tailStart() == index) {
+                    ArrayList<LocalValue> locals = new ArrayList<>();
+                    ArrayList<Variable> redeclared = new ArrayList<>();
+                    Optional<Variable> receiver = Optional.empty();
+                    BitSet live = analysis.liveIn[index];
+                    for (int id : order) {
+                        LocalValue local = analysis.outerLocals[id];
+                        if (id < analysis.declaredVariableCount()) {
+                            if (analysis.declarationIndex[id] < index) {
+                                if (live.get(id)) {
+                                    locals.add(local);
+                                }
+                                else {
+                                    redeclared.add((Variable) local);
+                                }
+                            }
+                        }
+                        else {
+                            locals.add(local);
+                            if (id == analysis.hiddenReceiverId) {
+                                receiver = Optional.of((Variable) local);
+                            }
+                        }
+                    }
+                    entries[tailIndex--] = new ChunkEntry(List.copyOf(locals), receiver, List.copyOf(redeclared));
                 }
             }
-            // A last chunk too small to be worth a call stays with the previous one.
-            while (!cuts.isEmpty() && statements.subList(cuts.getLast(), statements.size()).stream().mapToInt(ExpressionPlanner::estimate).sum() <= regionBudget / MIN_FINAL_CHUNK_BUDGET_DIVISOR) {
-                cuts.removeLast();
+            return entries;
+        }
+
+        // Plans statements [start, end) as a plain call, possible when they cannot return and leave at
+        // most one value that later statements read.
+        private Optional<SegmentPlan> planSegment(
+                MethodDefinition.Model method,
+                TailBodyAnalysis analysis,
+                int start,
+                int end,
+                BitSet assigned,
+                BitSet seenLocals,
+                BitSet entryLocals,
+                BitSet seenWrites)
+        {
+            // The final chunk may end in a throw instead of a return, so a call there could fall off the end.
+            if (end == analysis.statementCount() || analysis.rangeHasReturn(start, end)) {
+                return Optional.empty();
             }
-            if (cuts.isEmpty()) {
-                return body;
-            }
-            // Only tail helpers nest, so only they count against the depth bound. The dry run makes the
-            // same decisions without defining helpers.
-            // shortcut: gives up instead of coarsening deep chains; coarsen like extractTrailingContinuation if workloads hit it
-            if (appendChunks(method, body, cuts, 0, new ArrayList<>(statements.subList(0, cuts.getFirst())), Set.of(), false, 0, true) > MAX_CONTINUATION_DEPTH) {
-                return body;
+            seenLocals.clear();
+            entryLocals.clear();
+            seenWrites.clear();
+
+            BitSet liveAtStart = analysis.liveIn[start];
+            ArrayList<LocalValue> locals = new ArrayList<>();
+            ArrayList<Variable> redeclared = new ArrayList<>();
+            Optional<Variable> receiver = Optional.empty();
+            int parameterSlots = 0;
+
+            for (int index = start; index < end; index++) {
+                for (int id : analysis.referencedLocals[index]) {
+                    if (seenLocals.get(id)) {
+                        continue;
+                    }
+                    seenLocals.set(id);
+                    LocalValue local = analysis.outerLocals[id];
+                    if (id < analysis.declaredVariableCount()) {
+                        if (analysis.declarationIndex[id] >= start) {
+                            continue;
+                        }
+                        if (!liveAtStart.get(id)) {
+                            redeclared.add((Variable) local);
+                            continue;
+                        }
+                        if (!assigned.get(id)) {
+                            // the value may be unassigned at the cut, so it cannot be passed
+                            return Optional.empty();
+                        }
+                    }
+                    else if (id == analysis.hiddenReceiverId) {
+                        receiver = Optional.of((Variable) local);
+                    }
+                    parameterSlots += ExpressionPlanner.slotSize(local.type());
+                    if (!canPassParameter(analysis, id, local, parameterSlots)) {
+                        return Optional.empty();
+                    }
+                    if (id < analysis.trackedVariableCount) {
+                        entryLocals.set(id);
+                    }
+                    locals.add(local);
+                }
             }
 
-            int helperCount = helpers.size();
-            ArrayList<Statement> result = new ArrayList<>(statements.subList(0, cuts.getFirst()));
-            appendChunks(method, body, cuts, 0, result, Set.of(), false, 0, false);
-            return helpers.size() == helperCount ? body : body.withStatements(result);
+            // Top-level declarations used later must stay declared in the caller.
+            BitSet liveAtEnd = analysis.liveIn[end];
+            ArrayList<Variable> declaredLater = new ArrayList<>();
+            int outputId = -1;
+            for (int index = start; index < end; index++) {
+                int declarationId = analysis.topLevelDeclarationId[index];
+                if (declarationId >= 0 && analysis.lastReference[declarationId] >= end) {
+                    declaredLater.add((Variable) analysis.outerLocals[declarationId]);
+                    seenWrites.set(declarationId);
+                    if (liveAtEnd.get(declarationId)) {
+                        if (outputId >= 0) {
+                            return Optional.empty();
+                        }
+                        outputId = declarationId;
+                    }
+                }
+            }
+            for (int index = start; index < end; index++) {
+                for (int varId : analysis.writtenVariables[index]) {
+                    if (seenWrites.get(varId)) {
+                        continue;
+                    }
+                    seenWrites.set(varId);
+                    if (analysis.lastReference[varId] >= end && liveAtEnd.get(varId)) {
+                        if (outputId >= 0) {
+                            return Optional.empty();
+                        }
+                        outputId = varId;
+                    }
+                }
+            }
+
+            Optional<Variable> output = Optional.empty();
+            if (outputId >= 0) {
+                Variable variable = (Variable) analysis.outerLocals[outputId];
+                boolean assignedAtEnd = entryLocals.get(outputId) || analysis.isAssignedInRange(start, end, outputId);
+                if (!assignedAtEnd || (hiddenClass && referencesOwner(variable.type()))) {
+                    return Optional.empty();
+                }
+                output = Optional.of(variable);
+            }
+
+            ChunkEntry entry = new ChunkEntry(List.copyOf(locals), receiver, List.copyOf(redeclared));
+            int callEstimate = estimateSegmentCall(method, entry, output);
+            return Optional.of(new SegmentPlan(entry, output, outputId, List.copyOf(declaredLater), callEstimate));
+        }
+
+        // Checks whether statements from `start` to the end of the body can become a tail helper and
+        // returns its carried top-level declared variables.
+        private Optional<BitSet> planTailCarried(TailBodyAnalysis analysis, int start, BitSet assigned)
+        {
+            BitSet liveAtStart = analysis.liveIn[start];
+            BitSet carried = new BitSet(analysis.declaredVariableCount());
+            int parameterSlots = 0;
+            for (int id = 0; id < analysis.outerLocals.length; id++) {
+                if (analysis.lastReference[id] < start) {
+                    continue;
+                }
+                if (id < analysis.declaredVariableCount()) {
+                    if (analysis.declarationIndex[id] >= start || !liveAtStart.get(id)) {
+                        continue;
+                    }
+                    if (!assigned.get(id)) {
+                        return Optional.empty();
+                    }
+                    carried.set(id);
+                }
+                LocalValue local = analysis.outerLocals[id];
+                parameterSlots += ExpressionPlanner.slotSize(local.type());
+                if (!canPassParameter(analysis, id, local, parameterSlots)) {
+                    return Optional.empty();
+                }
+            }
+            return Optional.of(carried);
+        }
+
+        private boolean canPassParameter(TailBodyAnalysis analysis, int id, LocalValue local, int parameterSlots)
+        {
+            return !(hiddenClass && id != analysis.hiddenReceiverId && referencesOwner(local.type())) && parameterSlots <= 255;
         }
 
         // Splits an oversized top-level int `switch` into helpers that each hold a contiguous key range,
@@ -974,7 +1235,7 @@ final class StatementPlanner
             if (!abrupt) {
                 chunk.add(new Statements.Expression(BytecodeExpressions.ret()));
             }
-            Continuation target = defineChunkHelper(method, "switch", abrupt ? method.returnType() : CD_void, entry, body.withStatements(chunk), false);
+            Continuation target = defineChunkHelper(method, "switch", abrupt ? method.returnType() : CD_void, entry, body.withStatements(chunk));
             return Optional.of(invokeChunk(target, entry));
         }
 
@@ -1010,145 +1271,28 @@ final class StatementPlanner
             return returnType.equals(CD_void) ? CodeBlock.block(call, BytecodeExpressions.ret()) : CodeBlock.block(call.ret());
         }
 
-        // Appends chunks from cuts[first] to the end of the body to `emitted`, whose variables in
-        // `assignedAtStart` are definitely assigned before its first statement.
-        // Returns the number of tail helpers, which is the added nesting depth, with `depth` already above. A dry run defines no helpers.
-        private int appendChunks(
-                MethodDefinition.Model method,
-                CodeBlock body,
-                List<Integer> cuts,
-                int first,
-                List<Statement> emitted,
-                Set<Variable> assignedAtStart,
-                boolean freshCaller,
-                int depth,
-                boolean dryRun)
+        private List<Statement> emitSegment(MethodDefinition.Model method, CodeBlock body, int start, int end, SegmentPlan plan)
         {
-            List<Statement> statements = body.statements();
-            // Judged on the emitted code: a chunk moved into a helper no longer assigns in the caller.
-            Predicate<Variable> assigned = variable -> assignedAtStart.contains(variable) || isAssignedAtTopLevel(emitted, variable);
-            for (int index = first; index < cuts.size(); index++) {
-                int start = cuts.get(index);
-                int end = index + 1 < cuts.size() ? cuts.get(index + 1) : statements.size();
-                Optional<SegmentPlan> segment = segmentPlan(method, statements, start, end, assigned);
-                // A fresh caller always takes its first call, so nesting always makes progress.
-                if (segment.isPresent() && ((freshCaller && index == first) ||
-                        segment.orElseThrow().callEstimate() <= methodBudget - emitted.stream().mapToInt(ExpressionPlanner::estimate).sum())) {
-                    emitted.addAll(emitSegment(method, body, start, end, segment.orElseThrow(), dryRun));
-                    continue;
-                }
-                Optional<ChunkEntry> tail = chunkEntry(method, statements, start, statements.size(), assigned);
-                if (tail.isEmpty()) {
-                    emitted.addAll(statements.subList(start, end));
-                    continue;
-                }
-                // The dry run stops as soon as the chain is too deep, so a long chain cannot overflow the stack.
-                if (dryRun && depth >= MAX_CONTINUATION_DEPTH) {
-                    return MAX_CONTINUATION_DEPTH + 1;
-                }
-                ChunkEntry entry = tail.orElseThrow();
-                ArrayList<Statement> chunk = new ArrayList<>();
-                entry.redeclared().forEach(variable -> chunk.add(new Statements.Declaration(variable)));
-                Set<Variable> carried = entry.locals().stream()
-                        .filter(Variable.class::isInstance)
-                        .map(Variable.class::cast)
-                        .collect(Collectors.toCollection(LinkedHashSet::new));
-                // Inner helpers are defined first, so every generated call points to an earlier helper.
-                int nested;
-                if (segment.isPresent()) {
-                    // The caller is full: continue with only calls in a fresh caller.
-                    nested = appendChunks(method, body, cuts, index, chunk, carried, true, depth + 1, dryRun);
-                }
-                else {
-                    chunk.addAll(statements.subList(start, end));
-                    nested = appendChunks(method, body, cuts, index + 1, chunk, carried, false, depth + 1, dryRun);
-                }
-                Continuation target = defineChunkHelper(method, "tail", method.returnType(), entry, body.withStatements(chunk), dryRun);
-                BytecodeExpression call = invokeChunk(target, entry);
-                emitted.addAll(callThenReturn(call, method.returnType()).statements());
-                return nested + 1;
-            }
-            return 0;
-        }
-
-        // Plans statements [start, end) as a plain call, possible when they cannot return and leave at
-        // most one value that later statements read.
-        private Optional<SegmentPlan> segmentPlan(MethodDefinition.Model method, List<Statement> statements, int start, int end, Predicate<Variable> assigned)
-        {
-            List<Statement> segment = statements.subList(start, end);
-            // The final chunk may end in a throw instead of a return, so a call there could fall off the end.
-            if (end == statements.size() || segment.stream().anyMatch(StatementPlanner::containsReturn)) {
-                return Optional.empty();
-            }
-            Optional<ChunkEntry> found = chunkEntry(method, statements, start, end, assigned);
-            if (found.isEmpty()) {
-                return Optional.empty();
-            }
-            ChunkEntry entry = found.orElseThrow();
-
-            List<Statement> rest = statements.subList(end, statements.size());
-            LinkedHashSet<LocalValue> later = new LinkedHashSet<>();
-            rest.forEach(statement -> later.addAll(ExpressionPlanner.locals(statement)));
-            // Top-level declarations used later must stay declared in the caller.
-            ArrayList<Variable> declaredLater = new ArrayList<>();
-            for (Statement statement : segment) {
-                switch (statement) {
-                    case Statements.Declaration declaration when later.contains(declaration.variable()) -> declaredLater.add(declaration.variable());
-                    case Statements.InitializedDeclaration declaration when later.contains(declaration.variable()) -> declaredLater.add(declaration.variable());
-                    default -> {}
-                }
-            }
-            LinkedHashSet<Variable> writes = new LinkedHashSet<>(declaredLater);
-            segment.forEach(statement -> collectWrittenVariables(statement, writes));
-            List<Variable> outputs = writes.stream()
-                    .filter(variable -> later.contains(variable) && isLiveAtStart(rest, List.of(), variable))
-                    .toList();
-            if (outputs.size() > 1) {
-                return Optional.empty();
-            }
-            Optional<Variable> output = outputs.stream().findFirst();
-            if (output.isPresent()) {
-                Variable variable = output.orElseThrow();
-                boolean assignedAtEnd = entry.locals().contains(variable) || isAssignedAtTopLevel(segment, variable);
-                if (!assignedAtEnd || (hiddenClass && referencesOwner(variable.type()))) {
-                    return Optional.empty();
-                }
-            }
-
-            BytecodeExpression estimatedCall = invokeChunk(placeholder(method, output.map(Variable::type).orElse(CD_void), entry), entry);
-            int callEstimate = ExpressionPlanner.estimate(output.map(variable -> variable.set(estimatedCall)).orElse(estimatedCall));
-            return Optional.of(new SegmentPlan(entry, output, List.copyOf(declaredLater), callEstimate));
-        }
-
-        private List<Statement> emitSegment(MethodDefinition.Model method, CodeBlock body, int start, int end, SegmentPlan plan, boolean dryRun)
-        {
-            ArrayList<Statement> chunk = new ArrayList<>();
+            ArrayList<Statement> chunk = new ArrayList<>(plan.entry().redeclared().size() + (end - start) + 1);
             plan.entry().redeclared().forEach(variable -> chunk.add(new Statements.Declaration(variable)));
             chunk.addAll(body.statements().subList(start, end));
             chunk.add(new Statements.Expression(plan.output().map(Variable::ret).orElseGet(BytecodeExpressions::ret)));
-            Continuation target = defineChunkHelper(method, "segment", plan.output().map(Variable::type).orElse(CD_void), plan.entry(), body.withStatements(chunk), dryRun);
+            Continuation target = defineChunkHelper(method, "segment", plan.output().map(Variable::type).orElse(CD_void), plan.entry(), body.withStatements(chunk));
             BytecodeExpression call = invokeChunk(target, plan.entry());
 
-            ArrayList<Statement> caller = new ArrayList<>();
+            ArrayList<Statement> caller = new ArrayList<>(plan.declaredLater().size() + 1);
             plan.declaredLater().forEach(variable -> caller.add(new Statements.Declaration(variable)));
             caller.add(new Statements.Expression(plan.output().map(variable -> variable.set(call)).orElse(call)));
             return caller;
         }
 
-        // A call target with the helper's descriptor, for estimates and dry runs.
-        private static Continuation placeholder(MethodDefinition.Model method, ClassDesc returnType, ChunkEntry entry)
+        private Continuation defineChunkHelper(
+                MethodDefinition.Model method,
+                String category,
+                ClassDesc returnType,
+                ChunkEntry entry,
+                CodeBlock chunk)
         {
-            return new Continuation(method.name(), MethodTypeDesc.of(returnType, entry.locals().stream()
-                    .filter(local -> !isReceiver(local, entry.receiver()))
-                    .map(LocalValue::type)
-                    .toArray(ClassDesc[]::new)));
-        }
-
-        private Continuation defineChunkHelper(MethodDefinition.Model method, String category, ClassDesc returnType, ChunkEntry entry, CodeBlock chunk, boolean dryRun)
-        {
-            if (dryRun) {
-                return placeholder(method, returnType, entry);
-            }
             String methodName = helperName(method, category);
             ArrayList<Parameter> parameters = new ArrayList<>(entry.locals().size());
             IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
@@ -1166,12 +1310,11 @@ final class StatementPlanner
 
             // Parameters are not assignable, so each carried variable the chunk writes gets a helper local.
             Set<Variable> chunkWrites = writtenVariables(chunk);
-            LinkedHashMap<String, Integer> localNames = new LinkedHashMap<>();
+            HashSet<String> usedLocalNames = new HashSet<>();
             for (LocalValue local : entry.locals()) {
                 if (local instanceof Variable variable && chunkWrites.contains(variable)) {
                     String base = sanitize(variable.name()) + "State";
-                    int occurrence = localNames.merge(base, 1, Integer::sum);
-                    replacements.put(variable, helper.body().declare(occurrence == 1 ? base : base + occurrence, replacements.get(variable)));
+                    replacements.put(variable, helper.body().declare(uniqueName(usedLocalNames, base), replacements.get(variable)));
                 }
             }
             // The chunk keeps the original body's scope, so its declarations stay valid.
@@ -1187,6 +1330,17 @@ final class StatementPlanner
             return entry.receiver()
                     .map(receiver -> receiver.invokeSpecial(owner, target.name(), target.methodType(), arguments))
                     .orElseGet(() -> BytecodeExpressions.invokeStatic(owner, target.name(), target.methodType(), arguments));
+        }
+
+        private int estimateSegmentCall(MethodDefinition.Model method, ChunkEntry entry, Optional<Variable> output)
+        {
+            ClassDesc returnType = output.map(Variable::type).orElse(CD_void);
+            Continuation placeholder = new Continuation(method.name(), MethodTypeDesc.of(returnType, entry.locals().stream()
+                    .filter(local -> !isReceiver(local, entry.receiver()))
+                    .map(LocalValue::type)
+                    .toArray(ClassDesc[]::new)));
+            BytecodeExpression estimatedCall = invokeChunk(placeholder, entry);
+            return ExpressionPlanner.estimate(output.map(variable -> variable.set(estimatedCall)).orElse(estimatedCall));
         }
 
         // Describes the values statements [start, end) need from before `start`, or empty if they
@@ -1555,7 +1709,18 @@ final class StatementPlanner
 
         private record SwitchCallee(int upper, BytecodeExpression call) {}
 
-        private record SegmentPlan(ChunkEntry entry, Optional<Variable> output, List<Variable> declaredLater, int callEstimate) {}
+        private record SegmentPlan(ChunkEntry entry, Optional<Variable> output, int outputId, List<Variable> declaredLater, int callEstimate) {}
+
+        private sealed interface FrameStep
+                permits PlannedSegment, PlannedInline {}
+
+        private record PlannedSegment(int start, int end, SegmentPlan plan)
+                implements FrameStep {}
+
+        private record PlannedInline(int start, int end)
+                implements FrameStep {}
+
+        private record PlannedFrame(List<FrameStep> steps, int tailStart) {}
 
         private record BodyAnalysis(int estimate, boolean complexScopedBlocks) {}
 
@@ -2075,14 +2240,551 @@ final class StatementPlanner
         return occurrence == 1 ? base : base + occurrence;
     }
 
-    // Whether the value held before statement `index` may be read, given the statements that read or write it.
-    private static boolean isReadFrom(NavigableMap<Integer, Boolean> accesses, int index)
+    // Single-pass per-statement scanner collecting return/raw-jump presence, outer-local encounter
+    // order, and written tracked variables without allocating streams or temporary sets.
+    private static final class StatementScan
     {
-        if (accesses == null) {
+        private final IdentityHashMap<LocalValue, Integer> localIds;
+        private final int trackedVariableCount;
+        private final LinkedHashSet<Integer> referencedIds = new LinkedHashSet<>();
+        private final BitSet writes;
+        private final Set<SyntheticExpression> activeSynthetics = Collections.newSetFromMap(new IdentityHashMap<>());
+        private boolean hasReturn;
+        private boolean hasRawJump;
+
+        private StatementScan(IdentityHashMap<LocalValue, Integer> localIds, int trackedVariableCount)
+        {
+            this.localIds = localIds;
+            this.trackedVariableCount = trackedVariableCount;
+            this.writes = new BitSet(trackedVariableCount);
+        }
+
+        private boolean scan(Statement statement)
+        {
+            referencedIds.clear();
+            writes.clear();
+            hasReturn = false;
+            hasRawJump = false;
+            visitStatement(statement);
+            return !hasRawJump;
+        }
+
+        private int[] copyReferencedIds()
+        {
+            if (referencedIds.isEmpty()) {
+                return EMPTY_INTS;
+            }
+            int[] result = new int[referencedIds.size()];
+            int out = 0;
+            for (int id : referencedIds) {
+                result[out++] = id;
+            }
+            return result;
+        }
+
+        private int[] copyWrites()
+        {
+            int count = writes.cardinality();
+            if (count == 0) {
+                return EMPTY_INTS;
+            }
+            int[] result = new int[count];
+            int out = 0;
+            for (int id = writes.nextSetBit(0); id >= 0; id = writes.nextSetBit(id + 1)) {
+                result[out++] = id;
+            }
+            return result;
+        }
+
+        private void visitStatement(Statement statement)
+        {
+            if (hasRawJump) {
+                return;
+            }
+            switch (statement) {
+                case BytecodeExpression expression -> visitExpression(expression);
+                case Statements.Expression expression -> visitExpression(expression.expression());
+                case Statements.InitializedDeclaration declaration -> visitExpression(declaration.initializer());
+                case Statements.Declaration _,
+                     Statements.Comment _,
+                     LoopJump _ -> {}
+                case Statements.Jump _,
+                     Statements.LabelBinding _ -> hasRawJump = true;
+                case CodeBlock block -> block.statements().forEach(this::visitStatement);
+                case IfStatement value -> {
+                    visitExpression(value.condition());
+                    visitStatement(value.ifTrue());
+                    visitStatement(value.ifFalse());
+                }
+                case ForLoop value -> {
+                    visitStatement(value.initializer());
+                    visitExpression(value.condition());
+                    visitStatement(value.update());
+                    visitStatement(value.body());
+                }
+                case WhileLoop value -> {
+                    visitExpression(value.condition());
+                    visitStatement(value.body());
+                }
+                case DoWhileLoop value -> {
+                    visitStatement(value.body());
+                    visitExpression(value.condition());
+                }
+                case SwitchStatement value -> {
+                    visitExpression(value.expression());
+                    for (SwitchStatement.Case item : value.cases()) {
+                        visitStatement(item.body());
+                    }
+                    visitStatement(value.defaultCase());
+                }
+                case TryCatch value -> {
+                    visitStatement(value.tryBlock());
+                    for (TryCatch.CatchClause item : value.catches()) {
+                        visitStatement(item.body());
+                    }
+                    value.finallyBlock().ifPresent(this::visitStatement);
+                }
+                case Statements.ConstructorInvocation invocation -> visitExpressions(invocation.arguments());
+            }
+        }
+
+        private void visitExpression(BytecodeExpression expression)
+        {
+            if (hasRawJump) {
+                return;
+            }
+            switch (expression) {
+                case LocalValue local -> {
+                    Integer id = localIds.get(local);
+                    if (id != null) {
+                        referencedIds.add(id);
+                    }
+                }
+                case SyntheticExpression synthetic -> {
+                    if (!activeSynthetics.add(synthetic)) {
+                        throw new CompilationException("Recursive synthetic expression: " + synthetic);
+                    }
+                    try {
+                        ExpressionPlan plan = requireNonNull(synthetic.expansion(ExpansionContext.INSTANCE), "synthetic expansion is null");
+                        visitStatement(plan.setup());
+                        visitExpression(plan.value());
+                    }
+                    finally {
+                        activeSynthetics.remove(synthetic);
+                    }
+                }
+                case CoreExpression core -> {
+                    ExpressionNode node = core.node();
+                    hasReturn |= ModelValidator.isReturn(node);
+                    switch (node) {
+                        case ExpressionNode.SetVariable set -> recordWrite(set.variable());
+                        case ExpressionNode.Increment increment -> recordWrite(increment.variable());
+                        case ExpressionNode.Constant _,
+                             ExpressionNode.Binary _,
+                             ExpressionNode.Unary _,
+                             ExpressionNode.Cast _,
+                             ExpressionNode.InstanceOf _,
+                             ExpressionNode.InlineIf _,
+                             ExpressionNode.ArrayLength _,
+                             ExpressionNode.ArrayGet _,
+                             ExpressionNode.ArraySet _,
+                             ExpressionNode.NewArray _,
+                             ExpressionNode.FieldGet _,
+                             ExpressionNode.FieldSet _,
+                             ExpressionNode.Invoke _,
+                             ExpressionNode.NewInstance _,
+                             ExpressionNode.DynamicConstant _,
+                             ExpressionNode.BoundConstant _,
+                             ExpressionNode.PlaceholderConstant _,
+                             ExpressionNode.BoundMethodHandleInvocation _,
+                             ExpressionNode.PlaceholderHandleInvocation _,
+                             ExpressionNode.LinkedMethodInvocation _,
+                             ExpressionNode.InvokeDynamic _,
+                             ExpressionNode.Adapter _ -> {}
+                    }
+                    visitExpressions(node.children());
+                }
+            }
+        }
+
+        private void visitExpressions(List<BytecodeExpression> expressions)
+        {
+            for (int index = 0; index < expressions.size() && !hasRawJump; index++) {
+                visitExpression(expressions.get(index));
+            }
+        }
+
+        private void recordWrite(Variable variable)
+        {
+            Integer id = localIds.get(variable);
+            if (id != null && id < trackedVariableCount) {
+                writes.set(id);
+            }
+        }
+    }
+
+    // Precomputed per-statement summaries and cut-boundary live sets for extractTailContinuations.
+    //
+    // Outer local id layout in `outerLocals`:
+    //   [0, declarationIndex.length)         top-level declared variables (indexed by `declarationIndex`)
+    //   [declarationIndex.length, trackedVariableCount)  receiver `this` for instance methods (write/liveness-tracked)
+    //   [trackedVariableCount, outerLocals.length)       method parameters
+    //
+    // Arrays indexed by local id: `outerLocals`, `lastReference`.
+    // Arrays indexed by top-level declared variable id: `declarationIndex`.
+    // Arrays indexed by statement index [0, count): `topLevelDeclarationId`, `topLevelAssignedId`,
+    // `referencedLocals`, `writtenVariables`.
+    // Arrays indexed by statement boundary [0, count]: `suffixEstimate`, `returnSuffix`, `liveIn`
+    // (populated at cut boundaries only).
+    private static final class TailBodyAnalysis
+    {
+        private final int trackedVariableCount;
+        private final int hiddenReceiverId;
+        private final LocalValue[] outerLocals;
+        private final int[] declarationIndex;
+        private final int[] topLevelDeclarationId;
+        private final int[] topLevelAssignedId;
+        private final long[] suffixEstimate;
+        private final int[] returnSuffix;
+        private final int[][] referencedLocals;
+        private final int[][] writtenVariables;
+        private final int[] lastReference;
+        private final BitSet[] liveIn;
+        private final List<Integer> cuts;
+
+        private TailBodyAnalysis(
+                int trackedVariableCount,
+                int hiddenReceiverId,
+                LocalValue[] outerLocals,
+                int[] declarationIndex,
+                int[] topLevelDeclarationId,
+                int[] topLevelAssignedId,
+                long[] suffixEstimate,
+                int[] returnSuffix,
+                int[][] referencedLocals,
+                int[][] writtenVariables,
+                int[] lastReference,
+                BitSet[] liveIn,
+                List<Integer> cuts)
+        {
+            this.trackedVariableCount = trackedVariableCount;
+            this.hiddenReceiverId = hiddenReceiverId;
+            this.outerLocals = outerLocals;
+            this.declarationIndex = declarationIndex;
+            this.topLevelDeclarationId = topLevelDeclarationId;
+            this.topLevelAssignedId = topLevelAssignedId;
+            this.suffixEstimate = suffixEstimate;
+            this.returnSuffix = returnSuffix;
+            this.referencedLocals = referencedLocals;
+            this.writtenVariables = writtenVariables;
+            this.lastReference = lastReference;
+            this.liveIn = liveIn;
+            this.cuts = cuts;
+        }
+
+        private static Optional<TailBodyAnalysis> analyze(MethodDefinition.Model method, List<Statement> statements, boolean hiddenClass, int regionBudget)
+        {
+            int count = statements.size();
+            ArrayList<LocalValue> outerLocalList = new ArrayList<>();
+            IdentityHashMap<LocalValue, Integer> localIds = new IdentityHashMap<>();
+            int[] topLevelDeclarationId = new int[count];
+            int[] topLevelAssignedId = new int[count];
+            Arrays.fill(topLevelDeclarationId, -1);
+            Arrays.fill(topLevelAssignedId, -1);
+            ArrayList<Integer> declarationIndices = new ArrayList<>();
+            BitSet uninitializedDeclarations = new BitSet();
+
+            for (int index = 0; index < count; index++) {
+                switch (statements.get(index)) {
+                    case Statements.Declaration declaration -> {
+                        int id = registerVariable(declaration.variable(), index, true, outerLocalList, localIds, declarationIndices, uninitializedDeclarations);
+                        topLevelDeclarationId[index] = id;
+                    }
+                    case Statements.InitializedDeclaration declaration -> {
+                        int id = registerVariable(declaration.variable(), index, false, outerLocalList, localIds, declarationIndices, uninitializedDeclarations);
+                        topLevelDeclarationId[index] = id;
+                        topLevelAssignedId[index] = id;
+                    }
+                    default -> {}
+                }
+            }
+            int declaredVariableCount = outerLocalList.size();
+            int hiddenReceiverId = -1;
+            if (!method.isStatic()) {
+                int thisId = localIds.computeIfAbsent(method.thisVariable(), key -> {
+                    outerLocalList.add(key);
+                    return outerLocalList.size() - 1;
+                });
+                if (hiddenClass) {
+                    hiddenReceiverId = thisId;
+                }
+            }
+            int trackedVariableCount = outerLocalList.size();
+            for (Parameter parameter : method.parameters()) {
+                localIds.computeIfAbsent(parameter, key -> {
+                    outerLocalList.add(key);
+                    return outerLocalList.size() - 1;
+                });
+            }
+
+            int[] declarationIndex = declarationIndices.stream().mapToInt(Integer::intValue).toArray();
+            int[] firstTopLevelAssign = new int[declaredVariableCount];
+            Arrays.fill(firstTopLevelAssign, count);
+            for (int index = 0; index < count; index++) {
+                if (statements.get(index) instanceof Statements.Expression(CoreExpression core) &&
+                        core.node() instanceof ExpressionNode.SetVariable set) {
+                    Integer id = localIds.get(set.variable());
+                    if (id != null && id < trackedVariableCount) {
+                        topLevelAssignedId[index] = id;
+                        if (id < declaredVariableCount && uninitializedDeclarations.get(id) &&
+                                index > declarationIndex[id] && firstTopLevelAssign[id] == count) {
+                            firstTopLevelAssign[id] = index;
+                        }
+                    }
+                }
+            }
+
+            long[] suffixEstimate = new long[count + 1];
+            for (int index = count - 1; index >= 0; index--) {
+                suffixEstimate[index] = suffixEstimate[index + 1] + ExpressionPlanner.estimate(statements.get(index));
+            }
+
+            // When no local is declared without an initializer, cuts depend only on estimates and abrupt
+            // ends, so we can select cuts up front and snapshot live sets only at cut boundaries.
+            List<Integer> cuts = uninitializedDeclarations.isEmpty()
+                    ? selectCuts(statements, suffixEstimate, new boolean[0], regionBudget)
+                    : List.of();
+            if (uninitializedDeclarations.isEmpty() && cuts.isEmpty()) {
+                return Optional.empty();
+            }
+
+            LocalValue[] outerLocals = outerLocalList.toArray(LocalValue[]::new);
+            int[] returnSuffix = new int[count + 1];
+            int[][] referencedLocals = new int[count][];
+            int[][] writtenVariables = new int[count][];
+            int[] lastReference = new int[outerLocals.length];
+            Arrays.fill(lastReference, -1);
+            BitSet[] liveIn = new BitSet[count + 1];
+
+            BitSet live = new BitSet(trackedVariableCount);
+            BitSet lastSnapshot = EMPTY_BITSET;
+            BitSet unassigned = new BitSet(declaredVariableCount);
+            boolean[] blockedByUnassigned = uninitializedDeclarations.isEmpty() ? new boolean[0] : new boolean[count];
+            if (!uninitializedDeclarations.isEmpty()) {
+                for (int id = uninitializedDeclarations.nextSetBit(0); id >= 0; id = uninitializedDeclarations.nextSetBit(id + 1)) {
+                    if (firstTopLevelAssign[id] == count) {
+                        unassigned.set(id);
+                    }
+                }
+            }
+
+            int cutCursor = cuts.size() - 1;
+            StatementScan scan = new StatementScan(localIds, trackedVariableCount);
+            for (int index = count - 1; index >= 0; index--) {
+                Statement statement = statements.get(index);
+                if (!scan.scan(statement)) {
+                    return Optional.empty();
+                }
+                returnSuffix[index] = returnSuffix[index + 1] + (scan.hasReturn ? 1 : 0);
+
+                int[] referencedIds = scan.copyReferencedIds();
+                referencedLocals[index] = referencedIds;
+                for (int id : referencedIds) {
+                    if (lastReference[id] < 0) {
+                        lastReference[id] = index;
+                    }
+                }
+                writtenVariables[index] = scan.copyWrites();
+
+                updateLiveIn(statement, referencedIds, topLevelDeclarationId[index], outerLocals, trackedVariableCount, live);
+                if (uninitializedDeclarations.isEmpty()) {
+                    if (cutCursor >= 0 && cuts.get(cutCursor) == index) {
+                        lastSnapshot = snapshotLive(live, lastSnapshot);
+                        liveIn[index] = lastSnapshot;
+                        cutCursor--;
+                    }
+                }
+                else {
+                    int assignedId = topLevelAssignedId[index];
+                    if (assignedId >= 0 && assignedId < declaredVariableCount && firstTopLevelAssign[assignedId] == index) {
+                        unassigned.set(assignedId);
+                    }
+                    int declarationId = topLevelDeclarationId[index];
+                    if (declarationId >= 0 && uninitializedDeclarations.get(declarationId)) {
+                        unassigned.clear(declarationId);
+                    }
+                    blockedByUnassigned[index] = live.intersects(unassigned);
+                }
+            }
+
+            if (!uninitializedDeclarations.isEmpty()) {
+                cuts = selectCuts(statements, suffixEstimate, blockedByUnassigned, regionBudget);
+                if (cuts.isEmpty()) {
+                    return Optional.empty();
+                }
+                live.clear();
+                lastSnapshot = EMPTY_BITSET;
+                cutCursor = cuts.size() - 1;
+                for (int index = count - 1; index >= cuts.getFirst(); index--) {
+                    updateLiveIn(statements.get(index), referencedLocals[index], topLevelDeclarationId[index], outerLocals, trackedVariableCount, live);
+                    if (cutCursor >= 0 && cuts.get(cutCursor) == index) {
+                        lastSnapshot = snapshotLive(live, lastSnapshot);
+                        liveIn[index] = lastSnapshot;
+                        cutCursor--;
+                    }
+                }
+            }
+
+            return Optional.of(new TailBodyAnalysis(
+                    trackedVariableCount,
+                    hiddenReceiverId,
+                    outerLocals,
+                    declarationIndex,
+                    topLevelDeclarationId,
+                    topLevelAssignedId,
+                    suffixEstimate,
+                    returnSuffix,
+                    referencedLocals,
+                    writtenVariables,
+                    lastReference,
+                    liveIn,
+                    cuts));
+        }
+
+        private static void updateLiveIn(
+                Statement statement,
+                int[] referencedIds,
+                int topLevelDeclarationId,
+                LocalValue[] outerLocals,
+                int trackedVariableCount,
+                BitSet live)
+        {
+            // No top-level statement can jump out here: raw jumps abort analysis above, and the
+            // validator rejects loop jumps outside their enclosing loop. The opaque constructs
+            // therefore read every tracked local they reference without needing `jumpsOut`.
+            boolean opaque = statement instanceof ForLoop || statement instanceof WhileLoop ||
+                    statement instanceof SwitchStatement || statement instanceof TryCatch;
+            for (int id : referencedIds) {
+                if (id >= trackedVariableCount) {
+                    continue;
+                }
+                if (opaque) {
+                    live.set(id);
+                }
+                else {
+                    switch (firstAccess(statement, (Variable) outerLocals[id])) {
+                        case READ -> live.set(id);
+                        case WRITE -> live.clear(id);
+                        case NONE -> {}
+                    }
+                }
+            }
+            if (topLevelDeclarationId >= 0) {
+                live.clear(topLevelDeclarationId);
+            }
+        }
+
+        private static BitSet snapshotLive(BitSet live, BitSet previous)
+        {
+            if (live.isEmpty()) {
+                return EMPTY_BITSET;
+            }
+            if (live.equals(previous)) {
+                return previous;
+            }
+            return BitSet.valueOf(live.toLongArray());
+        }
+
+        private static List<Integer> selectCuts(List<Statement> statements, long[] suffixEstimate, boolean[] blockedByUnassigned, int regionBudget)
+        {
+            // A cut needs every prefix local that the rest reads to be assigned already, which only
+            // a local declared without an initializer can fail.
+            ArrayList<Integer> cuts = new ArrayList<>();
+            long estimated = 0;
+            for (int index = 0; index < statements.size(); index++) {
+                // Nothing after a return or throw can run, and a chunk made only of such code cannot complete.
+                if (index > 0 && endsAbruptly(statements.get(index - 1))) {
+                    break;
+                }
+                long candidateEstimate = suffixEstimate[index] - suffixEstimate[index + 1];
+                if (estimated > 0 && estimated + candidateEstimate > regionBudget &&
+                        (blockedByUnassigned.length == 0 || !blockedByUnassigned[index])) {
+                    cuts.add(index);
+                    estimated = 0;
+                }
+                estimated += candidateEstimate;
+            }
+            // A last chunk too small to be worth a call stays with the previous one.
+            int minFinalChunkBudget = regionBudget / MIN_FINAL_CHUNK_BUDGET_DIVISOR;
+            while (!cuts.isEmpty() && suffixEstimate[cuts.getLast()] <= minFinalChunkBudget) {
+                cuts.removeLast();
+            }
+            return cuts;
+        }
+
+        private static int registerVariable(
+                Variable variable,
+                int index,
+                boolean uninitialized,
+                List<LocalValue> outerLocalList,
+                Map<LocalValue, Integer> localIds,
+                List<Integer> declarationIndices,
+                BitSet uninitializedDeclarations)
+        {
+            Integer existing = localIds.get(variable);
+            if (existing != null) {
+                return existing;
+            }
+            int id = outerLocalList.size();
+            outerLocalList.add(variable);
+            localIds.put(variable, id);
+            declarationIndices.add(index);
+            if (uninitialized) {
+                uninitializedDeclarations.set(id);
+            }
+            return id;
+        }
+
+        private int statementCount()
+        {
+            return referencedLocals.length;
+        }
+
+        private int declaredVariableCount()
+        {
+            return declarationIndex.length;
+        }
+
+        private long rangeEstimate(int start, int end)
+        {
+            return suffixEstimate[start] - suffixEstimate[end];
+        }
+
+        private boolean rangeHasReturn(int start, int end)
+        {
+            return returnSuffix[start] > returnSuffix[end];
+        }
+
+        private boolean isAssignedInRange(int start, int end, int varId)
+        {
+            for (int index = start; index < end; index++) {
+                if (topLevelAssignedId[index] == varId) {
+                    return true;
+                }
+            }
             return false;
         }
-        Map.Entry<Integer, Boolean> next = accesses.ceilingEntry(index);
-        return next != null && next.getValue();
+
+        private void addRangeAssigned(BitSet target, int start, int end)
+        {
+            int declaredCount = declaredVariableCount();
+            for (int index = start; index < end; index++) {
+                int assignedId = topLevelAssignedId[index];
+                if (assignedId >= 0 && assignedId < declaredCount) {
+                    target.set(assignedId);
+                }
+            }
+        }
     }
 
     private static boolean containsRawJump(Statement statement)
