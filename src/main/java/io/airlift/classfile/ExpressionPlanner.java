@@ -152,7 +152,7 @@ final class ExpressionPlanner
                 case WhileLoop value -> consume(12) && fits(value.condition()) && fits(value.body());
                 case DoWhileLoop value -> consume(12) && fits(value.condition()) && fits(value.body());
                 case SwitchStatement value -> {
-                    if (!consume(16) || !fits(value.expression())) {
+                    if (!consume(ClassCompiler.estimateSwitchOverhead(value)) || !fits(value.expression())) {
                         yield false;
                     }
                     for (SwitchStatement.Case caseValue : value.cases()) {
@@ -609,7 +609,10 @@ final class ExpressionPlanner
             case ForLoop value -> 16 + estimate(value.initializer()) + estimate(value.condition()) + estimate(value.update()) + estimate(value.body());
             case WhileLoop value -> 12 + estimate(value.condition()) + estimate(value.body());
             case DoWhileLoop value -> 12 + estimate(value.condition()) + estimate(value.body());
-            case SwitchStatement value -> 16 + estimate(value.expression()) + value.cases().stream().mapToInt(item -> estimate(item.body())).sum() + estimate(value.defaultCase());
+            case SwitchStatement value -> ClassCompiler.estimateSwitchOverhead(value) +
+                    estimate(value.expression()) +
+                    value.cases().stream().mapToInt(item -> estimate(item.body())).sum() +
+                    estimate(value.defaultCase());
             case TryCatch value -> 24 + estimate(value.tryBlock()) + value.catches().stream().mapToInt(item -> estimate(item.body())).sum() + value.finallyBlock().map(ExpressionPlanner::estimate).orElse(0);
             case LoopJump _,
                  Statements.Jump _ -> 8;
@@ -661,7 +664,7 @@ final class ExpressionPlanner
                 collectMetrics(value.body(), counter);
             }
             case SwitchStatement value -> {
-                counter.estimate += 16;
+                counter.estimate += ClassCompiler.estimateSwitchOverhead(value);
                 collectMetrics(value.expression(), counter);
                 value.cases().forEach(item -> collectMetrics(item.body(), counter));
                 collectMetrics(value.defaultCase(), counter);
