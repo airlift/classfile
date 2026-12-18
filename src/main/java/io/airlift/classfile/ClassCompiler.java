@@ -779,22 +779,22 @@ public final class ClassCompiler
         emitExpression(statement.expression(), context);
         Label defaultLabel = context.code().newLabel();
         Label end = context.code().newLabel();
-        Map<Integer, Label> labels = new LinkedHashMap<>();
-        List<SwitchCase> cases = statement.cases().stream()
-                .map(caseValue -> {
-                    Label label = context.code().newLabel();
-                    labels.put(caseValue.key(), label);
-                    return SwitchCase.of(caseValue.key(), label);
-                })
-                .toList();
-        context.code().lookupswitch(defaultLabel, cases);
+        List<SwitchCase> cases = new ArrayList<>(statement.cases().size());
         for (SwitchStatement.Case caseValue : statement.cases()) {
-            context.code().labelBinding(labels.get(caseValue.key()));
-            emitBlock(caseValue.body(), context, true);
-            context.code().goto_(end);
+            cases.add(SwitchCase.of(caseValue.key(), context.code().newLabel()));
+        }
+        context.code().lookupswitch(defaultLabel, cases);
+        for (int index = 0; index < cases.size(); index++) {
+            context.code().labelBinding(cases.get(index).target());
+            CodeBlock body = statement.cases().get(index).body();
+            emitBlock(body, context, true);
+            if (ModelValidator.canCompleteNormally(body)) {
+                context.code().goto_(end);
+            }
         }
         context.code().labelBinding(defaultLabel);
         emitBlock(statement.defaultCase(), context, true);
+        // Even an unreachable jump out of a case needs an instruction to target.
         context.code().labelBinding(end).nop();
     }
 

@@ -54,7 +54,8 @@ final class StatementPlanner
     private static final int MAX_CONTINUATION_DEPTH = 256;
     private static final int MIN_FINAL_CHUNK_BUDGET_DIVISOR = 8;
     private static final int SWITCH_DISPATCH_FANOUT = 16;
-    // a lookupswitch entry is 8 bytes and each case ends in a 3-byte goto; neither is in a case body's estimate
+    // Budget an 8-byte lookupswitch entry and a 3-byte goto per case. The emitter
+    // may omit the goto when the arm cannot complete normally.
     private static final int SWITCH_ENTRY_ESTIMATE = 11 * REGION_ESTIMATE_TO_CODE_BUDGET_RATIO;
     private static final int[] EMPTY_INTS = {};
     private static final BitSet EMPTY_BITSET = new BitSet(0);
