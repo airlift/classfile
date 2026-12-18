@@ -13,10 +13,13 @@
  */
 package io.airlift.classfile;
 
+import java.lang.classfile.ClassFile;
 import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.AccessFlag;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -25,21 +28,33 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
+import static java.lang.constant.ConstantDescs.CD_MethodHandles_Lookup;
 import static java.util.Objects.requireNonNull;
 
-/// Defines nominal generated classes in a dedicated generated class loader.
+/// Defines nominal generated classes in a dedicated generated class loader, and can host
+/// [HiddenClassDefiner]s in that same loader.
 ///
 /// Compile for this definer's [StandardClassDefiner#compilationTarget()] so visibility and runtime
 /// package checks reflect the loader that will define the classes.
 ///
-/// A definer is safe to share across threads within a bounded generation scope. Every class
-/// defined through one instance shares its generated loader and therefore its unloading lifetime;
-/// do not retain one definer for an unbounded stream of generated classes.
+/// A definer is safe to share across threads. Every nominal class defined through one instance
+/// shares its generated loader and therefore its unloading lifetime; do not define an unbounded
+/// stream of nominal classes or host an unbounded number of distinct packages through one definer.
+/// Hidden classes defined through [StandardClassDefiner#hiddenClassDefinerBuilder(String)] unload
+/// independently unless configured with [MethodHandles.Lookup.ClassOption#STRONG].
 public final class StandardClassDefiner
 {
+    private static final String HIDDEN_CLASS_HOST_SIMPLE_NAME = "$ClassfileHiddenClassHost";
+    private static final ClassDesc METHOD_HANDLES = DescriptorUtils.classDesc(MethodHandles.class);
+    private static final MethodTypeDesc LOOKUP_METHOD_TYPE = MethodTypeDesc.of(CD_MethodHandles_Lookup);
+
     private final GeneratedClassLoader classLoader;
     private final boolean initialize;
+    private final ConcurrentMap<String, MethodHandles.Lookup> hiddenClassHosts = new ConcurrentHashMap<>();
+    private final Object hiddenClassHostsLock = new Object();
 
     private StandardClassDefiner(ClassLoader parent, ClassLoader overrideLoader, RuntimeData runtimeData, boolean initialize)
     {
@@ -57,6 +72,40 @@ public final class StandardClassDefiner
     public CompilationTarget compilationTarget()
     {
         return CompilationTarget.forClassLoader(classLoader);
+    }
+
+    /// Returns a builder for a [HiddenClassDefiner] hosted in this definer's generated class
+    /// loader and the supplied runtime package.
+    ///
+    /// `packageName` is a dotted binary package name, or the empty string `""` for the unnamed
+    /// package. Prohibited `java` / `java.*` packages and invalid package names are rejected with
+    /// [IllegalArgumentException]. The hosted package is a runtime package in this definer's
+    /// generated class loader and does not grant package-private access to application classes in a
+    /// same-named package loaded by another loader.
+    ///
+    /// The first call for a package defines a synthetic host class in that package and caches its
+    /// lookup on this definer, so subsequent calls for the same package reuse that host and share
+    /// a compatible [CompilationTarget] whenever the [MethodHandles.Lookup.ClassOption#NESTMATE]
+    /// option agrees. Configuring [MethodHandles.Lookup.ClassOption#NESTMATE] nests defined hidden
+    /// classes with the empty synthetic host class (and other `NESTMATE` hidden classes in the same
+    /// hosted package), not with nominal classes defined by this definer. The returned builder uses
+    /// default [HiddenClassDefiner.Builder] settings rather than inheriting this definer's nominal
+    /// runtime data or initialization flag.
+    public HiddenClassDefiner.Builder hiddenClassDefinerBuilder(String packageName)
+    {
+        requireNonNull(packageName, "packageName is null");
+        MethodHandles.Lookup hostLookup = hiddenClassHosts.get(packageName);
+        if (hostLookup == null) {
+            validateHiddenClassPackage(packageName);
+            synchronized (hiddenClassHostsLock) {
+                hostLookup = hiddenClassHosts.get(packageName);
+                if (hostLookup == null) {
+                    hostLookup = defineHiddenClassHost(packageName);
+                    hiddenClassHosts.put(packageName, hostLookup);
+                }
+            }
+        }
+        return HiddenClassDefiner.builder(hostLookup);
     }
 
     /// Compiles and defines one model as a nominal class using this definer's target.
@@ -220,6 +269,61 @@ public final class StandardClassDefiner
         }
     }
 
+    private MethodHandles.Lookup defineHiddenClassHost(String packageName)
+    {
+        GeneratedClassLoader.HostReservation host = classLoader.reserveHiddenClassHost(packageName);
+        boolean hostClassLoaded = false;
+        try {
+            Class<?> hostClass = Class.forName(host.binaryName(), true, classLoader);
+            if (hostClass.getClassLoader() != classLoader) {
+                throw new IllegalStateException("Hidden class host was not loaded by generated class loader: " + host.binaryName());
+            }
+            hostClassLoaded = true;
+            Module selfModule = StandardClassDefiner.class.getModule();
+            Module hostModule = hostClass.getModule();
+            if (selfModule.isNamed()) {
+                selfModule.addReads(hostModule);
+            }
+            MethodHandles.Lookup privateLookup = MethodHandles.privateLookupIn(hostClass, MethodHandles.lookup());
+            return (MethodHandles.Lookup) privateLookup
+                    .findStatic(hostClass, "lookup", MethodType.methodType(MethodHandles.Lookup.class))
+                    .invokeExact();
+        }
+        catch (Error e) {
+            throw e;
+        }
+        catch (Throwable e) {
+            throw new IllegalStateException("Unable to create hidden class host lookup for package " + packageName, e);
+        }
+        finally {
+            if (!hostClassLoaded) {
+                classLoader.releasePending(host.reservation());
+            }
+        }
+    }
+
+    private static void validateHiddenClassPackage(String packageName)
+    {
+        if (packageName.equals("java") || packageName.startsWith("java.")) {
+            throw new IllegalArgumentException("Prohibited package name: " + packageName);
+        }
+        // Validate JVMS binary package syntax using ClassDesc.
+        ClassDesc.of(packageName, HIDDEN_CLASS_HOST_SIMPLE_NAME);
+    }
+
+    private static byte[] hiddenClassHostClassfile(ClassDesc type)
+    {
+        return ClassFile.of().build(type, classBuilder -> classBuilder
+                .withFlags(AccessFlag.FINAL, AccessFlag.SYNTHETIC)
+                .withMethodBody(
+                        "lookup",
+                        LOOKUP_METHOD_TYPE,
+                        ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC | ClassFile.ACC_SYNTHETIC,
+                        codeBuilder -> codeBuilder
+                                .invokestatic(METHOD_HANDLES, "lookup", LOOKUP_METHOD_TYPE)
+                                .areturn()));
+    }
+
     /// Links each defined class without initializing it, so the JVM rejects a defective class at
     /// definition. The Java SE specification lets the JVM link a class lazily, and
     /// `ClassLoader.resolveClass` does not link a class in OpenJDK. HotSpot links a class before
@@ -359,6 +463,22 @@ public final class StandardClassDefiner
             return reservation;
         }
 
+        private synchronized HostReservation reserveHiddenClassHost(String packageName)
+        {
+            for (int suffix = 0; ; suffix++) {
+                String simpleName = suffix == 0 ? HIDDEN_CLASS_HOST_SIMPLE_NAME : HIDDEN_CLASS_HOST_SIMPLE_NAME + "$" + suffix;
+                ClassDesc type = ClassDesc.of(packageName, simpleName);
+                String name = binaryName(type);
+                if (!pending.containsKey(name) && findLoadedClass(name) == null) {
+                    Reservation reservation = new Reservation();
+                    PendingClass pendingClass = new PendingClass(hiddenClassHostClassfile(type), reservation);
+                    reservation.classes.put(name, pendingClass);
+                    pending.put(name, pendingClass);
+                    return new HostReservation(name, reservation);
+                }
+            }
+        }
+
         private synchronized void releasePending(Reservation reservation)
         {
             reservation.classes.forEach((name, pendingClass) -> {
@@ -457,6 +577,8 @@ public final class StandardClassDefiner
                 reservation.runtimeDataNames.add(name);
             }
         }
+
+        private record HostReservation(String binaryName, Reservation reservation) {}
 
         private static final class Reservation
         {

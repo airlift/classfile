@@ -856,12 +856,21 @@ required for privileged access. Direct single-class definition therefore returns
 lookup, while unit definition returns `DefinedUnit` with a lookup for every physical
 hidden class.
 
+`StandardClassDefiner.hiddenClassDefinerBuilder(packageName)` can also host hidden
+classes inside its generated class loader when no source-defined host class exists or
+when hidden classes need the definer's `overrideLoader`. The definer lazily defines one
+synthetic nominal host class per hosted package, caches its full-privilege lookup on the
+definer, and returns a fresh `HiddenClassDefiner.Builder` rooted at that lookup. Each
+distinct hosted package retains its synthetic host class for the lifetime of the
+`StandardClassDefiner`, while the hosted hidden classes unload independently unless
+`ClassOption.STRONG` is configured.
+
 Builders and compilers are not required to be thread-safe. A fully built runtime
 definer may be reused concurrently. Each definition call keeps its linkage state
 local, while the nominal definer protects its pending classfiles and runtime bindings
-with the generated class loader monitor. A failed definition releases only classfiles
-from that operation that remain pending; JVM classes already loaded or initialized
-cannot be rolled back.
+with the generated class loader monitor and serializes per-package hidden-host creation
+under a dedicated lock. A failed definition releases only classfiles from that operation
+that remain pending; JVM classes already loaded or initialized cannot be rolled back.
 
 ## Dependencies
 
