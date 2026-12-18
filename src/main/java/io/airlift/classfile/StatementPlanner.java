@@ -32,6 +32,7 @@ import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
+import static io.airlift.classfile.HelperNames.sanitize;
 import static io.airlift.classfile.Identity.different;
 import static io.airlift.classfile.Identity.same;
 import static java.lang.constant.ConstantDescs.CD_void;
@@ -64,15 +65,14 @@ final class StatementPlanner
     {
         requireNonNull(expressionHelpers, "expressionHelpers is null");
         Planner planner = new Planner(
-                definition.type(),
+                definition,
                 Math.max(64, policy.targetMethodCodeLimit() * METHOD_ESTIMATE_TO_CODE_BUDGET_RATIO),
                 Math.max(64, policy.targetMethodCodeLimit() * REGION_ESTIMATE_TO_CODE_BUDGET_RATIO),
                 Math.max(1, policy.hardMethodCodeLimit() * 9 / 10),
                 policy.targetMethodCodeLimit(),
                 policy.frequentInlineSize(),
                 hiddenClass,
-                expressionHelpers,
-                definition.methods().stream().map(MethodDefinition.Model::name).collect(Collectors.toSet()));
+                expressionHelpers);
         ArrayList<MethodDefinition.Model> methods = new ArrayList<>();
         for (MethodDefinition.Model method : definition.methods()) {
             methods.add(planner.method(method));
@@ -111,22 +111,20 @@ final class StatementPlanner
         private final Set<String> expressionHelpers;
         private final ArrayList<MethodDefinition.Model> helpers = new ArrayList<>();
         private final ArrayList<String> names = new ArrayList<>();
-        private final Set<String> usedMethodNames;
-        private int nextHelper;
+        private final HelperNames helperNames;
         private int nextSwitchKey;
 
         private Planner(
-                ClassDesc owner,
+                ClassModel definition,
                 int methodBudget,
                 int regionBudget,
                 int continuationHardEstimateBudget,
                 int targetMethodCodeLimit,
                 int frequentInlineSize,
                 boolean hiddenClass,
-                Set<String> expressionHelpers,
-                Set<String> usedMethodNames)
+                Set<String> expressionHelpers)
         {
-            this.owner = owner;
+            this.owner = definition.type();
             this.methodBudget = methodBudget;
             this.regionBudget = regionBudget;
             this.continuationHardEstimateBudget = continuationHardEstimateBudget;
@@ -138,7 +136,7 @@ final class StatementPlanner
             this.complexBlockEstimate = complexSequenceBudget > frequentInlineSize * 2 ? frequentInlineSize : Integer.MAX_VALUE;
             this.hiddenClass = hiddenClass;
             this.expressionHelpers = Set.copyOf(expressionHelpers);
-            this.usedMethodNames = new LinkedHashSet<>(usedMethodNames);
+            helperNames = new HelperNames(definition);
         }
 
         private MethodDefinition.Model method(MethodDefinition.Model method)
@@ -1693,12 +1691,7 @@ final class StatementPlanner
 
         private String helperName(String sourceName, String category)
         {
-            String name;
-            do {
-                name = sanitize(sourceName) + "$" + category + "$" + ++nextHelper;
-            }
-            while (!usedMethodNames.add(name));
-            return name;
+            return helperNames.next(sanitize(sourceName), category);
         }
 
         private record Continuation(String name, MethodTypeDesc methodType) {}
@@ -2960,15 +2953,5 @@ final class StatementPlanner
         NONE,
         READ,
         WRITE,
-    }
-
-    private static String sanitize(String name)
-    {
-        StringBuilder result = new StringBuilder();
-        for (int index = 0; index < name.length(); index++) {
-            char character = name.charAt(index);
-            result.append(Character.isJavaIdentifierPart(character) ? character : '_');
-        }
-        return result.isEmpty() ? "generated" : result.toString();
     }
 }
