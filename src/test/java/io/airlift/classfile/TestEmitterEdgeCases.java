@@ -32,10 +32,16 @@ import static io.airlift.classfile.BytecodeExpressions.constantInt;
 import static io.airlift.classfile.BytecodeExpressions.constantLong;
 import static io.airlift.classfile.BytecodeExpressions.constantString;
 import static io.airlift.classfile.BytecodeExpressions.constantTrue;
+import static io.airlift.classfile.BytecodeExpressions.newArray;
 import static io.airlift.classfile.ClassfileTestUtils.defineHidden;
+import static io.airlift.classfile.DescriptorUtils.classDesc;
+import static java.lang.constant.ConstantDescs.CD_Object;
+import static java.lang.constant.ConstantDescs.CD_String;
 import static java.lang.constant.ConstantDescs.CD_int;
+import static java.lang.constant.ConstantDescs.CD_long;
 import static java.lang.constant.ConstantDescs.CD_void;
 import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.lang.reflect.AccessFlag.STATIC;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -434,6 +440,170 @@ class TestEmitterEdgeCases
         assertThat(generated.getMethod("sourceBeforeCopyWrite", int.class).invoke(null, 42)).isEqualTo(42);
     }
 
+    @Test
+    void testRedundantCheckcastsAreElidedAndRequiredCheckcastsStay()
+            throws Exception
+    {
+        ClassDefinition classDefinition = generatedClass("ElideCheckcast");
+        FieldDefinition label = classDefinition.field("label", String.class).access(PRIVATE, FINAL).build();
+        Parameter labelParam = Parameter.arg("label", String.class);
+        MethodDefinition initWithLabel = classDefinition.constructor(labelParam).access(PUBLIC);
+        initWithLabel.body()
+                .invokeSuperConstructor()
+                .append(initWithLabel.thisVariable().setField(label, labelParam))
+                .ret();
+
+        Parameter stringParam = Parameter.arg("value", String.class);
+        classDefinition.method("upcastToObject", CD_Object, stringParam)
+                .access(PUBLIC, STATIC)
+                .body()
+                .ret(stringParam.cast(Object.class));
+
+        Parameter sameParam = Parameter.arg("value", String.class);
+        classDefinition.method("identityCast", CD_String, sameParam)
+                .access(PUBLIC, STATIC)
+                .body()
+                .ret(sameParam.cast(String.class));
+
+        Parameter boxedLong = Parameter.arg("value", Long.class);
+        classDefinition.method("unboxExactWrapper", CD_long, boxedLong)
+                .access(PUBLIC, STATIC)
+                .body()
+                .ret(boxedLong.cast(long.class));
+
+        Parameter objectToLong = Parameter.arg("value", Object.class);
+        classDefinition.method("unboxObject", CD_long, objectToLong)
+                .access(PUBLIC, STATIC)
+                .body()
+                .ret(objectToLong.cast(long.class));
+
+        Parameter objectParam = Parameter.arg("value", Object.class);
+        classDefinition.method("downcastToString", CD_String, objectParam)
+                .access(PUBLIC, STATIC)
+                .body()
+                .ret(objectParam.cast(String.class));
+
+        Parameter objectForLocal = Parameter.arg("value", Object.class);
+        MethodDefinition localCast = classDefinition.method("castMutableLocal", CD_String, objectForLocal)
+                .access(PUBLIC, STATIC);
+        Variable local = localCast.body().declare(String.class, "local");
+        localCast.body()
+                .append(local.set(objectForLocal))
+                .ret(local.cast(String.class));
+
+        // Reassigning `this` widens its verifier slot; casting back to the owner must keep checkcast.
+        Parameter replacement = Parameter.arg("replacement", Object.class);
+        MethodDefinition reassignedThis = classDefinition.method("reassignedThis", CD_String, replacement)
+                .access(PUBLIC);
+        reassignedThis.body()
+                .append(reassignedThis.thisVariable().set(replacement))
+                .ret(reassignedThis.thisVariable().cast(classDefinition.type()).getField(label));
+
+        // Interface slots accept any object in the verifier, so cast(Runnable) must remain.
+        Parameter runnableParam = Parameter.arg("runnable", Runnable.class);
+        classDefinition.method("interfaceIdentityCast", classDesc(Runnable.class), runnableParam)
+                .access(PUBLIC, STATIC)
+                .body()
+                .ret(runnableParam.cast(Runnable.class));
+
+        // Verifier accepts Object in an interface slot but not an array; array-to-Object cast must remain.
+        classDefinition.method("arrayAsObjectReturnedAsRunnable", classDesc(Runnable.class))
+                .access(PUBLIC, STATIC)
+                .body()
+                .ret(newArray(String[].class, 0).cast(Object.class));
+
+        // An Object variable holding an array has verifier type String[], so variable.cast(Object) must remain.
+        MethodDefinition arrayInObjectLocal = classDefinition.method("arrayInObjectLocalReturnedAsRunnable", classDesc(Runnable.class))
+                .access(PUBLIC, STATIC);
+        Variable arrayLocal = arrayInObjectLocal.body().declare(Object.class, "arrayLocal");
+        arrayInObjectLocal.body()
+                .append(arrayLocal.set(newArray(String[].class, 0)))
+                .ret(arrayLocal.cast(Object.class));
+
+        CompiledClass compiledClass = compile(classDefinition);
+
+        assertThat(opcodes(code(compiledClass, "upcastToObject"))).doesNotContain(Opcode.CHECKCAST);
+        assertThat(opcodes(code(compiledClass, "identityCast"))).doesNotContain(Opcode.CHECKCAST);
+        assertThat(opcodes(code(compiledClass, "unboxExactWrapper"))).doesNotContain(Opcode.CHECKCAST);
+        assertThat(opcodes(code(compiledClass, "unboxObject"))).contains(Opcode.CHECKCAST);
+        assertThat(opcodes(code(compiledClass, "downcastToString"))).contains(Opcode.CHECKCAST);
+        assertThat(opcodes(code(compiledClass, "castMutableLocal"))).contains(Opcode.CHECKCAST);
+        assertThat(opcodes(code(compiledClass, "reassignedThis"))).contains(Opcode.CHECKCAST);
+        assertThat(opcodes(code(compiledClass, "interfaceIdentityCast"))).contains(Opcode.CHECKCAST);
+        assertThat(opcodes(code(compiledClass, "arrayAsObjectReturnedAsRunnable"))).contains(Opcode.CHECKCAST);
+        assertThat(opcodes(code(compiledClass, "arrayInObjectLocalReturnedAsRunnable"))).contains(Opcode.CHECKCAST);
+
+        Class<?> generated = define(compiledClass);
+        assertThat(generated.getMethod("upcastToObject", String.class).invoke(null, "hi")).isEqualTo("hi");
+        assertThat(generated.getMethod("identityCast", String.class).invoke(null, "hi")).isEqualTo("hi");
+        assertThat(generated.getMethod("unboxExactWrapper", Long.class).invoke(null, 42L)).isEqualTo(42L);
+        assertThat(generated.getMethod("unboxObject", Object.class).invoke(null, 42L)).isEqualTo(42L);
+        assertThat(generated.getMethod("downcastToString", Object.class).invoke(null, "hi")).isEqualTo("hi");
+        assertThat(generated.getMethod("castMutableLocal", Object.class).invoke(null, "hi")).isEqualTo("hi");
+        Object first = generated.getConstructor(String.class).newInstance("first");
+        Object second = generated.getConstructor(String.class).newInstance("second");
+        assertThat(generated.getMethod("reassignedThis", Object.class).invoke(first, second)).isEqualTo("second");
+        Runnable runnable = () -> {};
+        assertThat(generated.getMethod("interfaceIdentityCast", Runnable.class).invoke(null, runnable)).isSameAs(runnable);
+        assertThat(generated.getMethod("arrayAsObjectReturnedAsRunnable").invoke(null)).isInstanceOf(String[].class);
+        assertThat(generated.getMethod("arrayInObjectLocalReturnedAsRunnable").invoke(null)).isInstanceOf(String[].class);
+    }
+
+    @Test
+    void testHiddenClassOwnerNameCastIsNotElided()
+            throws Exception
+    {
+        // Hidden class deliberately shares the binary name of a loaded class (WidenedConstructor).
+        // The parameter descriptor resolves to the loaded class while `checkcast` to `this_class`
+        // establishes the hidden class type so field access on the hidden class verifies.
+        ClassDesc sharedName = classDesc(WidenedConstructor.class);
+        ClassDefinition classDefinition = ClassDefinition.define(sharedName).access(PUBLIC, FINAL);
+        FieldDefinition hiddenField = classDefinition.field("hiddenField", String.class).access(PRIVATE, FINAL).build();
+        Parameter value = Parameter.arg("value", sharedName);
+        classDefinition.method("readHiddenField", CD_String, value)
+                .access(PUBLIC, STATIC)
+                .body()
+                .ret(value.cast(sharedName).getField(hiddenField));
+
+        CompiledClass compiledClass = compile(classDefinition);
+
+        assertThat(opcodes(code(compiledClass, "readHiddenField"))).contains(Opcode.CHECKCAST);
+        Class<?> generated = define(compiledClass);
+        assertThat(generated.getMethod("readHiddenField", WidenedConstructor.class)).isNotNull();
+    }
+
+    @Test
+    void testGeneratedBundleClassCastElidedAndInterfaceCastKept()
+    {
+        // A generated class in the same bundle is known not to be an interface, so identity checkcast is elided.
+        ClassDesc generatedClassType = ClassDesc.of(getClass().getPackageName() + ".GeneratedClassTarget" + NEXT_CLASS_ID.incrementAndGet());
+        ClassDefinition holder = generatedClass("GeneratedClassCastHolder");
+        Parameter value = Parameter.arg("value", generatedClassType);
+        holder.method("identity", generatedClassType, value)
+                .access(PUBLIC, STATIC)
+                .body()
+                .ret(value.cast(generatedClassType));
+
+        ClassDefinition target = ClassDefinition.define(generatedClassType).access(PUBLIC, FINAL);
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        CompiledClassBundle bundle = ClassCompiler.forTarget(definer.compilationTarget())
+                .compileClassBundle(List.of(target.build(), holder.build()));
+        assertThat(opcodes(code(bundle.classfile(holder.type()), "identity"))).doesNotContain(Opcode.CHECKCAST);
+
+        // When target is a generated interface in the bundle, checkcast must stay.
+        ClassDesc ifaceType = ClassDesc.of(getClass().getPackageName() + ".GeneratedInterfaceTarget" + NEXT_CLASS_ID.incrementAndGet());
+        ClassDefinition iface = ClassDefinition.defineInterface(ifaceType).access(PUBLIC);
+        ClassDefinition ifaceHolder = generatedClass("GeneratedInterfaceCastHolder");
+        Parameter ifaceValue = Parameter.arg("value", ifaceType);
+        ifaceHolder.method("identity", ifaceType, ifaceValue)
+                .access(PUBLIC, STATIC)
+                .body()
+                .ret(ifaceValue.cast(ifaceType));
+        CompiledClassBundle ifaceBundle = ClassCompiler.forTarget(definer.compilationTarget())
+                .compileClassBundle(List.of(iface.build(), ifaceHolder.build()));
+        assertThat(opcodes(code(ifaceBundle.classfile(ifaceHolder.type()), "identity"))).contains(Opcode.CHECKCAST);
+    }
+
     private ClassDefinition generatedClass(String suffix)
     {
         ClassDesc type = ClassDesc.of(getClass().getPackageName() + ".Generated" + suffix + NEXT_CLASS_ID.incrementAndGet());
@@ -447,7 +617,12 @@ class TestEmitterEdgeCases
 
     private static CodeAttribute code(CompiledClass compiled, String name)
     {
-        return ClassFile.of().parse(compiled.classfile()).methods().stream()
+        return code(compiled.classfile(), name);
+    }
+
+    private static CodeAttribute code(byte[] classfile, String name)
+    {
+        return ClassFile.of().parse(classfile).methods().stream()
                 .filter(method -> method.methodName().equalsString(name))
                 .findFirst()
                 .orElseThrow()

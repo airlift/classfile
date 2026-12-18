@@ -137,6 +137,16 @@ final class LinkageContext
                 .equals(hierarchyResolver.getClassInfo(requireNonNull(type, "type is null")));
     }
 
+    boolean isKnownClass(ClassDesc type)
+    {
+        ClassDesc elementType = RuntimeDataRequirements.componentType(requireNonNull(type, "type is null"));
+        if (elementType.isPrimitive()) {
+            return true;
+        }
+        ClassHierarchyResolver.ClassHierarchyInfo info = hierarchyResolver.getClassInfo(elementType);
+        return info != null && !ClassHierarchyResolver.ClassHierarchyInfo.ofInterface().equals(info);
+    }
+
     /// Returns whether the verifier accepts a value of the source type where the target type is
     /// declared (JVMS 4.10.1.2). An interface target accepts any non-array reference; an array is
     /// accepted only by `Cloneable` and `Serializable`. A type that does not resolve, or a hidden

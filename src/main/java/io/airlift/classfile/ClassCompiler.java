@@ -1328,7 +1328,9 @@ public final class ClassCompiler
         ClassDesc targetType = cast.type();
         emitExpression(cast.value(), context);
         if (!sourceType.isPrimitive() && !targetType.isPrimitive()) {
-            context.code().checkcast(cast.type());
+            if (!canElideReferenceCast(cast.value(), sourceType, targetType, context)) {
+                context.code().checkcast(targetType);
+            }
         }
         else if (sourceType.isPrimitive() && !targetType.isPrimitive()) {
             ClassDesc wrapper = DescriptorUtils.boxedType(sourceType);
@@ -1337,9 +1339,10 @@ public final class ClassCompiler
         }
         else if (!sourceType.isPrimitive()) {
             ClassDesc wrapper = DescriptorUtils.boxedType(targetType);
-            context.code()
-                    .checkcast(wrapper)
-                    .invokevirtual(wrapper, targetType.displayName() + "Value", MethodTypeDesc.of(targetType));
+            if (!(sourceType.equals(wrapper) && hasAssignableVerifierType(cast.value(), context))) {
+                context.code().checkcast(wrapper);
+            }
+            context.code().invokevirtual(wrapper, targetType.displayName() + "Value", MethodTypeDesc.of(targetType));
         }
         else {
             TypeKind source = kind(sourceType);
@@ -1357,6 +1360,69 @@ public final class ClassCompiler
                 context.code().i2s();
             }
         }
+    }
+
+    private static boolean canElideReferenceCast(BytecodeExpression value, ClassDesc sourceType, ClassDesc targetType, EmitContext context)
+    {
+        if (targetType.equals(ConstantDescs.CD_Object)) {
+            // Keep array-to-Object casts and non-assignable values (such as an Object variable
+            // holding an array): the verifier accepts Object in an interface-typed slot but
+            // rejects arrays, so dropping checkcast Object can break verification.
+            return !sourceType.isArray() && hasAssignableVerifierType(value, context);
+        }
+        if (!sourceType.equals(targetType)) {
+            return false;
+        }
+        if (context.linkage().hiddenClass() && HiddenClassLinkage.namesOwner(targetType, context.definition().type())) {
+            // A hidden class can share a loaded class's name; the cast establishes the hidden type.
+            return false;
+        }
+        // Keep casts to interfaces (and arrays of interfaces) or unresolved types: the verifier
+        // allows any reference in an interface-typed slot, so checkcast is the only runtime check.
+        return context.linkage().isKnownClass(targetType) && hasAssignableVerifierType(value, context);
+    }
+
+    // Parallel to LinkageValidator.isExact, with a different requirement: dropping a cast only
+    // needs the JVM verifier type to be assignable to the expression's model type (so immutable
+    // parameters qualify and omitted Object casts stay valid), whereas LinkageValidator needs the
+    // verifier type to equal the model type so it never rejects a valid narrower value. Variables
+    // (including `this`, which can be reassigned) are excluded because a wider reference may have
+    // been stored in the slot.
+    private static boolean hasAssignableVerifierType(BytecodeExpression expression, EmitContext context)
+    {
+        return switch (expression) {
+            case Parameter _ -> true;
+            case Variable _,
+                 SyntheticExpression _ -> false;
+            case CoreExpression core -> switch (core.node()) {
+                case ExpressionNode.Constant constant -> constant.value() != null;
+                case ExpressionNode.Cast cast -> !cast.value().type().isPrimitive() || cast.type().equals(DescriptorUtils.boxedType(cast.value().type()));
+                case ExpressionNode.FieldGet _,
+                     ExpressionNode.Invoke _,
+                     ExpressionNode.NewInstance _,
+                     ExpressionNode.NewArray _,
+                     ExpressionNode.DynamicConstant _,
+                     ExpressionNode.BoundConstant _,
+                     ExpressionNode.PlaceholderConstant _ -> true;
+                case ExpressionNode.InvokeDynamic dynamic -> !(context.linkage().hiddenClass() &&
+                        HiddenClassLinkage.namesOwner(dynamic.type(), context.definition().type()) &&
+                        HiddenClassLinkage.rewrites(dynamic.callSite(), context.definition().type()));
+                case ExpressionNode.Binary _,
+                     ExpressionNode.Unary _,
+                     ExpressionNode.InstanceOf _,
+                     ExpressionNode.InlineIf _,
+                     ExpressionNode.ArrayLength _,
+                     ExpressionNode.ArrayGet _,
+                     ExpressionNode.ArraySet _,
+                     ExpressionNode.FieldSet _,
+                     ExpressionNode.BoundMethodHandleInvocation _,
+                     ExpressionNode.PlaceholderHandleInvocation _,
+                     ExpressionNode.LinkedMethodInvocation _,
+                     ExpressionNode.SetVariable _,
+                     ExpressionNode.Increment _,
+                     ExpressionNode.Adapter _ -> false;
+            };
+        };
     }
 
     private static void emitInlineIf(ExpressionNode.InlineIf inlineIf, EmitContext context)
