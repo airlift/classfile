@@ -551,6 +551,84 @@ class TestSwitchRangeSplitting
         }
     }
 
+    @Test
+    void testSwitchEstimateReflectsTableVsLookupOverhead()
+            throws ReflectiveOperationException
+    {
+        int cases = 200;
+        ClassModel contiguous = constantReturningSwitch(cases, 1, "GeneratedContiguousSwitch");
+        ClassModel gapped = constantReturningSwitch(cases, 2, "GeneratedGappedSwitch");
+
+        // Trigger budget is 6,600 (= 3 * 2,200). Contiguous stride-1 tableswitch estimates to ~6,054
+        // (unsplit) while gapped stride-2 lookupswitch estimates to ~7,646 (split).
+        CompilationPolicy policy = CompilationPolicy.builder()
+                .targetMethodCodeLimit(2_200)
+                .build();
+        assertThat(switchHelpers(contiguous, policy)).isEmpty();
+        assertThat(switchHelpers(gapped, policy)).isNotEmpty();
+
+        StandardClassDefiner definer = StandardClassDefiner.builder(TestSwitchRangeSplitting.class.getClassLoader()).build();
+        Method contiguousEval = definer.defineUnit(ClassCompiler.forTarget(definer.compilationTarget()).policy(policy).compileUnit(contiguous))
+                .primaryClass()
+                .getMethod("eval", int.class);
+        Method gappedEval = definer.defineUnit(ClassCompiler.forTarget(definer.compilationTarget()).policy(policy).compileUnit(gapped))
+                .primaryClass()
+                .getMethod("eval", int.class);
+        assertThat(contiguousEval.invoke(null, 50)).isEqualTo(100_050);
+        assertThat(contiguousEval.invoke(null, cases)).isEqualTo(-1);
+        assertThat(gappedEval.invoke(null, 50 * 2)).isEqualTo(100_050);
+        assertThat(gappedEval.invoke(null, 50 * 2 + 1)).isEqualTo(-1);
+    }
+
+    @Test
+    void testSparseSwitchNearHugeMethodLimitSplitsUnderDefaultPolicy()
+            throws ReflectiveOperationException
+    {
+        int cases = 700;
+        ClassModel dense = constantReturningSwitch(cases, 1, "GeneratedDense700Switch");
+        ClassModel sparse = constantReturningSwitch(cases, 10, "GeneratedSparse700Switch");
+
+        StandardClassDefiner definer = StandardClassDefiner.builder(TestSwitchRangeSplitting.class.getClassLoader()).build();
+        CompiledUnit denseUnit = ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(dense);
+        CompiledUnit sparseUnit = ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(sparse);
+
+        // Dense 700-case tableswitch fits under the default target in one method; sparse 700-case
+        // lookupswitch would exceed HugeMethodLimit without range splitting.
+        assertThat(denseUnit.report().classes().stream()
+                .flatMap(classInfo -> classInfo.methods().stream())
+                .map(CompilationReport.MethodInfo::name))
+                .noneMatch(name -> name.contains("$switch$"));
+        assertThat(sparseUnit.report().classes().stream()
+                .flatMap(classInfo -> classInfo.methods().stream())
+                .map(CompilationReport.MethodInfo::name))
+                .anyMatch(name -> name.contains("$switch$"));
+        assertThat(denseUnit.report().classes().stream().flatMap(classInfo -> classInfo.methods().stream()))
+                .allSatisfy(info -> assertThat(info.codeBytes()).isLessThanOrEqualTo(denseUnit.report().policy().targetMethodCodeLimit()));
+        assertThat(sparseUnit.report().classes().stream().flatMap(classInfo -> classInfo.methods().stream()))
+                .allSatisfy(info -> assertThat(info.codeBytes()).isLessThanOrEqualTo(sparseUnit.report().policy().targetMethodCodeLimit()));
+
+        Method denseEval = definer.defineUnit(denseUnit).primaryClass().getMethod("eval", int.class);
+        Method sparseEval = definer.defineUnit(sparseUnit).primaryClass().getMethod("eval", int.class);
+        assertThat(denseEval.invoke(null, 350)).isEqualTo(100_350);
+        assertThat(denseEval.invoke(null, -1)).isEqualTo(-1);
+        assertThat(sparseEval.invoke(null, 350 * 10)).isEqualTo(100_350);
+        assertThat(sparseEval.invoke(null, 350 * 10 + 1)).isEqualTo(-1);
+    }
+
+    private static ClassModel constantReturningSwitch(int cases, int stride, String name)
+    {
+        ClassDefinition definition = ClassDefinition.define(ClassDesc.of(TestSwitchRangeSplitting.class.getPackageName() + "." + name)).access(PUBLIC, FINAL);
+        Parameter x = arg("x", int.class);
+        MethodDefinition method = definition.method("eval", int.class, x).access(PUBLIC, STATIC);
+        SwitchStatement.Builder builder = SwitchStatement.builder().expression(x);
+        for (int index = 0; index < cases; index++) {
+            builder.caseValue(index * stride, block(constantInt(index + 100_000).ret()));
+        }
+        builder.defaultCase(block(constantInt(-1).ret()));
+        method.body().append(builder.build());
+        return definition.build();
+    }
+
     private static void assertSwitchHelperDescriptors(CompiledUnit unit, String methodName, String expectedDescriptor)
     {
         CodeModel code = findMethodCode(unit, methodName);

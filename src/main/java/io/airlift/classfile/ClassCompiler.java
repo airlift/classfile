@@ -78,6 +78,14 @@ public final class ClassCompiler
 {
     private static final boolean[] NO_ALIAS_COPY_DECLARATIONS = {};
     private static final int LAMBDA_BOUNDARY_PADDING_PAIR_BYTES = 2;
+    // Worst-case switch instruction sizes in bytes (opcode + up to 3 alignment bytes + header + entries).
+    private static final int TABLE_SWITCH_HEADER_BYTES = 1 + 3 + 12; // default, low, high
+    private static final int TABLE_SWITCH_ENTRY_BYTES = 4;
+    private static final int LOOKUP_SWITCH_HEADER_BYTES = 1 + 3 + 8; // default, npairs
+    private static final int LOOKUP_SWITCH_ENTRY_BYTES = 8;
+    private static final int SWITCH_CASE_EXIT_BYTES = 3; // goto to end
+    private static final int SWITCH_TRAILING_NOP_BYTES = 1; // trailing nop
+    private static final int SWITCH_EMPTY_OVERHEAD_BYTES = 1 + SWITCH_TRAILING_NOP_BYTES; // pop + trailing nop
 
     private final CompilationTarget target;
     private final Optional<Object> classData;
@@ -804,19 +812,80 @@ public final class ClassCompiler
         context.code().goto_(jump.kind() == LoopJump.Kind.BREAK ? labels.breakTarget() : labels.continueTarget());
     }
 
+    private static long tableSwitchBytes(int count)
+    {
+        return TABLE_SWITCH_HEADER_BYTES + TABLE_SWITCH_ENTRY_BYTES * (long) count;
+    }
+
+    private static long lookupSwitchBytes(int count)
+    {
+        return LOOKUP_SWITCH_HEADER_BYTES + LOOKUP_SWITCH_ENTRY_BYTES * (long) count;
+    }
+
+    private static boolean useTableSwitch(List<SwitchStatement.Case> cases, int from, int to)
+    {
+        int count = to - from;
+        // Emit tableswitch only for contiguous (gap-free) key ranges of at least 2 cases:
+        // gap-free tables always shrink bytecode (16 + 4 * count < 12 + 8 * count) with zero
+        // profiling overhead, whereas gapped tables regress tier-3 C1 and x86 C2 via per-slot
+        // switch profiling. Single-case switches stay on lookupswitch (both are 17..20 bytes),
+        // and high == Integer.MAX_VALUE stays on lookupswitch because JDK's
+        // BoundTableSwitchInstruction.cases() loops `int i <= high` and wraps during disassembly.
+        if (count < 2 || cases.get(to - 1).key() == Integer.MAX_VALUE) {
+            return false;
+        }
+        long span = (long) cases.get(to - 1).key() - (long) cases.get(from).key() + 1L;
+        return span == count;
+    }
+
+    static int estimateSwitchOverhead(SwitchStatement statement)
+    {
+        List<SwitchStatement.Case> cases = statement.cases();
+        return estimateSwitchOverhead(cases, 0, cases.size());
+    }
+
+    static int estimateSwitchOverhead(List<SwitchStatement.Case> cases, int from, int to)
+    {
+        int count = to - from;
+        long bytes;
+        if (count == 0) {
+            bytes = SWITCH_EMPTY_OVERHEAD_BYTES;
+        }
+        else {
+            long instructionBytes = useTableSwitch(cases, from, to) ? tableSwitchBytes(count) : lookupSwitchBytes(count);
+            bytes = instructionBytes + (long) SWITCH_CASE_EXIT_BYTES * count + SWITCH_TRAILING_NOP_BYTES;
+        }
+        long scaled = bytes * StatementPlanner.REGION_ESTIMATE_TO_CODE_BUDGET_RATIO;
+        return (int) Math.min(Integer.MAX_VALUE / 4, scaled);
+    }
+
     private static void emitSwitch(SwitchStatement statement, EmitContext context)
     {
+        List<SwitchStatement.Case> modelCases = statement.cases();
+        if (modelCases.isEmpty()) {
+            emitExpressionStatement(statement.expression(), context);
+            emitBlock(statement.defaultCase(), context, true);
+            // Even a jump in dead code must target an instruction.
+            context.code().nop();
+            return;
+        }
+
         emitExpression(statement.expression(), context);
         Label defaultLabel = context.code().newLabel();
         Label end = context.code().newLabel();
-        List<SwitchCase> cases = new ArrayList<>(statement.cases().size());
-        for (SwitchStatement.Case caseValue : statement.cases()) {
+        List<SwitchCase> cases = new ArrayList<>(modelCases.size());
+        for (SwitchStatement.Case caseValue : modelCases) {
             cases.add(SwitchCase.of(caseValue.key(), context.code().newLabel()));
         }
-        context.code().lookupswitch(defaultLabel, cases);
+        if (useTableSwitch(modelCases, 0, modelCases.size())) {
+            context.code().tableswitch(modelCases.getFirst().key(), modelCases.getLast().key(), defaultLabel, cases);
+        }
+        else {
+            context.code().lookupswitch(defaultLabel, cases);
+        }
         for (int index = 0; index < cases.size(); index++) {
             context.code().labelBinding(cases.get(index).target());
-            CodeBlock body = statement.cases().get(index).body();
+            CodeBlock body = modelCases.get(index).body();
             emitBlock(body, context, true);
             if (ModelValidator.canCompleteNormally(body)) {
                 context.code().goto_(end);

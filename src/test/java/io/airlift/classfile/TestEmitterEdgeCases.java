@@ -13,6 +13,7 @@
  */
 package io.airlift.classfile;
 
+import io.airlift.classfile.tool.ClassFileDiagnostics;
 import org.junit.jupiter.api.Test;
 
 import java.lang.classfile.Attributes;
@@ -20,6 +21,8 @@ import java.lang.classfile.ClassFile;
 import java.lang.classfile.Instruction;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.attribute.CodeAttribute;
+import java.lang.classfile.instruction.LookupSwitchInstruction;
+import java.lang.classfile.instruction.TableSwitchInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Method;
@@ -222,6 +225,26 @@ class TestEmitterEdgeCases
     }
 
     @Test
+    void testTerminalEmptySwitchWithDeadLoopInDefault()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = generatedClass("TerminalEmptySwitchLoop");
+        Parameter flag = Parameter.arg("flag", boolean.class);
+        MethodDefinition method = definition.method("choose", int.class, flag).access(PUBLIC, STATIC);
+        Variable value = method.body().declare("value", constantInt(7));
+        method.body().append(SwitchStatement.builder()
+                .expression(constantInt(1))
+                .defaultCase(CodeBlock.block(
+                        constantInt(9).ret(),
+                        WhileLoop.builder().condition(flag).body(value.set(constantInt(8))).build()))
+                .build());
+
+        CompiledClass compiled = compile(definition);
+        assertThat(ClassFileDiagnostics.verify(compiled.classfile())).isEmpty();
+        assertThat(define(compiled).getMethod("choose", boolean.class).invoke(null, false)).isEqualTo(9);
+    }
+
+    @Test
     void testTerminalIfWithEmptyNestedElse()
             throws ReflectiveOperationException
     {
@@ -277,6 +300,15 @@ class TestEmitterEdgeCases
             throws ReflectiveOperationException
     {
         ClassDefinition definition = generatedClass("SwitchTargets");
+        Parameter contiguousKey = Parameter.arg("key", int.class);
+        definition.method("contiguous", int.class, contiguousKey).access(PUBLIC, STATIC).body()
+                .append(SwitchStatement.builder()
+                        .expression(contiguousKey)
+                        .caseValue(1, constantInt(11).ret())
+                        .caseValue(-1, constantInt(9).ret())
+                        .caseValue(0, constantInt(10).ret())
+                        .defaultCase(constantInt(42).ret())
+                        .build());
         Parameter denseKey = Parameter.arg("key", int.class);
         definition.method("dense", int.class, denseKey).access(PUBLIC, STATIC).body()
                 .append(SwitchStatement.builder()
@@ -298,12 +330,16 @@ class TestEmitterEdgeCases
                 .ret(result);
 
         CompiledClass compiled = compile(definition);
-        assertThat(opcodes(code(compiled, "dense")))
-                .contains(Opcode.LOOKUPSWITCH)
-                .doesNotContain(Opcode.GOTO, Opcode.NOP)
-                .containsOnlyOnce(Opcode.ATHROW);
+        assertThat(opcodes(code(compiled, "contiguous"))).contains(Opcode.TABLESWITCH).doesNotContain(Opcode.GOTO, Opcode.NOP).containsOnlyOnce(Opcode.ATHROW);
+        assertThat(opcodes(code(compiled, "dense"))).contains(Opcode.LOOKUPSWITCH).doesNotContain(Opcode.GOTO, Opcode.NOP).containsOnlyOnce(Opcode.ATHROW);
         assertThat(opcodes(code(compiled, "sparse"))).contains(Opcode.LOOKUPSWITCH, Opcode.GOTO);
         Class<?> generated = define(compiled);
+        Method contiguous = generated.getMethod("contiguous", int.class);
+        assertThat(contiguous.invoke(null, -2)).isEqualTo(42);
+        assertThat(contiguous.invoke(null, -1)).isEqualTo(9);
+        assertThat(contiguous.invoke(null, 0)).isEqualTo(10);
+        assertThat(contiguous.invoke(null, 1)).isEqualTo(11);
+        assertThat(contiguous.invoke(null, 2)).isEqualTo(42);
         Method dense = generated.getMethod("dense", int.class);
         assertThat(dense.invoke(null, -2)).isEqualTo(42);
         assertThat(dense.invoke(null, -1)).isEqualTo(9);
@@ -324,6 +360,163 @@ class TestEmitterEdgeCases
         assertThatThrownBy(() -> builder.caseValue(7, constantInt(2).ret()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("case already exists: 7");
+    }
+
+    @Test
+    void testEmptySwitchEvaluatesSelectorBeforeDefault()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = generatedClass("EmptySwitch");
+
+        Parameter withDefaultCounter = Parameter.arg("counter", AtomicInteger.class);
+        MethodDefinition withDefault = definition.method("withDefault", int.class, withDefaultCounter).access(PUBLIC, STATIC);
+        Variable result = withDefault.body().declare("result", constantInt(0));
+        withDefault.body()
+                .append(SwitchStatement.builder()
+                        .expression(withDefaultCounter.invoke("incrementAndGet", int.class))
+                        .defaultCase(result.set(withDefaultCounter.invoke("get", int.class).multiply(constantInt(10))))
+                        .build())
+                .ret(result);
+
+        Parameter withoutDefaultCounter = Parameter.arg("counter", AtomicInteger.class);
+        MethodDefinition withoutDefault = definition.method("withoutDefault", int.class, withoutDefaultCounter).access(PUBLIC, STATIC);
+        withoutDefault.body()
+                .append(SwitchStatement.builder()
+                        .expression(withoutDefaultCounter.invoke("incrementAndGet", int.class))
+                        .build())
+                .ret(withoutDefaultCounter.invoke("get", int.class));
+
+        CompiledClass compiled = compile(definition);
+        assertThat(ClassFileDiagnostics.verify(compiled.classfile())).isEmpty();
+        assertThat(opcodes(code(compiled, "withDefault")))
+                .contains(Opcode.POP)
+                .doesNotContain(Opcode.TABLESWITCH, Opcode.LOOKUPSWITCH);
+        assertThat(opcodes(code(compiled, "withoutDefault")))
+                .contains(Opcode.POP)
+                .doesNotContain(Opcode.TABLESWITCH, Opcode.LOOKUPSWITCH);
+
+        Class<?> generated = define(compiled);
+        AtomicInteger counter = new AtomicInteger(5);
+        assertThat(generated.getMethod("withDefault", AtomicInteger.class).invoke(null, counter)).isEqualTo(60);
+        assertThat(counter).hasValue(6);
+        assertThat(generated.getMethod("withoutDefault", AtomicInteger.class).invoke(null, counter)).isEqualTo(7);
+        assertThat(counter).hasValue(7);
+    }
+
+    @Test
+    void testSwitchTableAndLookupSelection()
+            throws ReflectiveOperationException
+    {
+        // Single-case switches stay on lookupswitch (32-bit offsets, inline keys).
+        assertSwitchSelection(new int[] {0}, false);
+        assertSwitchSelection(new int[] {42}, false);
+
+        // Contiguous (gap-free) ranges of 2+ cases use tableswitch; any gap uses lookupswitch.
+        assertSwitchSelection(new int[] {0, 1}, true);
+        assertSwitchSelection(new int[] {0, 2}, false);
+        assertSwitchSelection(new int[] {0, 1, 2}, true);
+        assertSwitchSelection(new int[] {0, 1, 3}, false);
+        assertSwitchSelection(new int[] {0, 2, 4}, false);
+        assertSwitchSelection(new int[] {10, 11, 12, 13}, true);
+        assertSwitchSelection(new int[] {10, 12, 14, 16}, false);
+        assertSwitchSelection(new int[] {-3, -2, -1, 0, 1, 2, 3}, true);
+
+        // Extreme int bounds: MIN_VALUE and MAX_VALUE - 1 use tableswitch, while high == MAX_VALUE
+        // stays on lookupswitch so JDK disassembly does not wrap in BoundTableSwitchInstruction.cases().
+        assertSwitchSelection(new int[] {Integer.MIN_VALUE, Integer.MIN_VALUE + 1}, true);
+        assertSwitchSelection(new int[] {Integer.MAX_VALUE - 2, Integer.MAX_VALUE - 1}, true);
+        assertSwitchSelection(new int[] {Integer.MAX_VALUE - 1, Integer.MAX_VALUE}, false);
+    }
+
+    @Test
+    void testSingleCaseSwitchWithLargeBodyCompilesWithinJvmLimit()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = generatedClass("LargeSingleCaseSwitch");
+        Parameter key = Parameter.arg("key", int.class);
+        Parameter flag = Parameter.arg("flag", boolean.class);
+        MethodDefinition method = definition.method("run", int.class, key, flag).access(PUBLIC, STATIC);
+        Variable counter = method.body().declare("counter", constantInt(0));
+        CodeBlock.Builder caseBody = CodeBlock.blockBuilder();
+        for (int index = 0; index < 5_200; index++) {
+            caseBody.append(IfStatement.builder()
+                    .condition(flag)
+                    .then(counter.increment())
+                    .build());
+        }
+        method.body()
+                .append(SwitchStatement.builder()
+                        .expression(key)
+                        .caseValue(1, caseBody.build())
+                        .defaultCase(counter.set(constantInt(-1)))
+                        .build())
+                .ret(counter);
+
+        CompiledClass compiled = compile(definition);
+        List<Opcode> allOpcodes = ClassFile.of().parse(compiled.classfile()).methods().stream()
+                .flatMap(entry -> entry.findAttribute(Attributes.code()).stream())
+                .flatMap(entry -> opcodes(entry).stream())
+                .toList();
+        assertThat(allOpcodes).contains(Opcode.LOOKUPSWITCH).doesNotContain(Opcode.TABLESWITCH);
+        Method run = define(compiled).getMethod("run", int.class, boolean.class);
+        assertThat(run.invoke(null, 1, true)).isEqualTo(5_200);
+        assertThat(run.invoke(null, 0, true)).isEqualTo(-1);
+    }
+
+    private void assertSwitchSelection(int[] keys, boolean expectTableSwitch)
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = generatedClass("SwitchSelection");
+        Parameter input = Parameter.arg("input", int.class);
+        MethodDefinition method = definition.method("select", CD_int, input).access(PUBLIC, STATIC);
+        Variable result = method.body().declare("result", constantInt(0));
+        SwitchStatement.Builder switchBuilder = SwitchStatement.builder().expression(input);
+        for (int index = 0; index < keys.length; index++) {
+            switchBuilder.caseValue(keys[index], result.set(constantInt(100 + index)));
+        }
+        switchBuilder.defaultCase(result.set(constantInt(-1)));
+        method.body()
+                .append(switchBuilder.build())
+                .ret(result);
+
+        CompiledClass compiled = compile(definition);
+        assertThat(ClassFileDiagnostics.verify(compiled.classfile())).isEmpty();
+        assertThat(ClassFileDiagnostics.disassemble(compiled.classfile())).contains("verification: OK");
+
+        CodeAttribute code = code(compiled, "select");
+        if (expectTableSwitch) {
+            List<TableSwitchInstruction> switches = code.elementStream()
+                    .filter(TableSwitchInstruction.class::isInstance)
+                    .map(TableSwitchInstruction.class::cast)
+                    .toList();
+            assertThat(switches).hasSize(1);
+            assertThat(switches.getFirst().lowValue()).isEqualTo(keys[0]);
+            assertThat(switches.getFirst().highValue()).isEqualTo(keys[keys.length - 1]);
+        }
+        else {
+            List<LookupSwitchInstruction> switches = code.elementStream()
+                    .filter(LookupSwitchInstruction.class::isInstance)
+                    .map(LookupSwitchInstruction.class::cast)
+                    .toList();
+            assertThat(switches).hasSize(1);
+            assertThat(switches.getFirst().cases()).hasSize(keys.length);
+        }
+
+        Method select = define(compiled).getMethod("select", int.class);
+        int low = keys[0];
+        int high = keys[keys.length - 1];
+        if (low > Integer.MIN_VALUE) {
+            assertThat(select.invoke(null, low - 1)).isEqualTo(-1);
+        }
+        if (high < Integer.MAX_VALUE) {
+            assertThat(select.invoke(null, high + 1)).isEqualTo(-1);
+        }
+        for (int index = 0; index < keys.length; index++) {
+            assertThat(select.invoke(null, keys[index])).isEqualTo(100 + index);
+            if (index > 0 && (long) keys[index] - keys[index - 1] > 1L) {
+                assertThat(select.invoke(null, keys[index - 1] + 1)).isEqualTo(-1);
+            }
+        }
     }
 
     @Test
