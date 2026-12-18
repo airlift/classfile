@@ -13,13 +13,16 @@
  */
 package io.airlift.classfile;
 
+import java.lang.classfile.Attributes;
 import java.lang.classfile.ClassFile;
+import java.lang.classfile.MethodModel;
 import java.lang.classfile.attribute.CodeAttribute;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
 
@@ -68,23 +71,46 @@ public record CompilationReport(CompilationPolicy policy, List<ClassInfo> classe
 
     static ClassInfo measure(ClassFile classFile, ClassDesc type, byte[] bytes)
     {
+        return measure(classFile, type, bytes, Optional.empty());
+    }
+
+    static ClassInfo measure(ClassFile classFile, ClassModel definition, byte[] bytes)
+    {
+        return measure(classFile, definition.type(), bytes, Optional.of(definition));
+    }
+
+    private static ClassInfo measure(ClassFile classFile, ClassDesc type, byte[] bytes, Optional<ClassModel> definition)
+    {
         requireNonNull(classFile, "classFile is null");
         requireNonNull(type, "type is null");
         java.lang.classfile.ClassModel model = classFile.parse(requireNonNull(bytes, "bytes is null"));
-        List<MethodInfo> methods = model.methods().stream()
-                .map(method -> {
-                    CodeAttribute code = method.code()
-                            .filter(CodeAttribute.class::isInstance)
-                            .map(CodeAttribute.class::cast)
-                            .orElse(null);
-                    return new MethodInfo(
-                            method.methodName().stringValue(),
-                            method.methodTypeSymbol(),
-                            code == null ? 0 : code.codeLength(),
-                            code == null ? 0 : code.maxStack(),
-                            code == null ? 0 : code.maxLocals());
-                })
-                .toList();
+        // The emitter writes methods in physical definition order. During emission we can
+        // reuse their names and descriptors. A lazy report has only the classfile bytes.
+        if (definition.isPresent() && definition.orElseThrow().methods().size() != model.methods().size()) {
+            throw new IllegalStateException("Emitted method count differs from the physical definition for " + type.displayName());
+        }
+        List<MethodInfo> methods = new ArrayList<>(model.methods().size());
+        for (int index = 0; index < model.methods().size(); index++) {
+            MethodModel method = model.methods().get(index);
+            String name;
+            MethodTypeDesc descriptor;
+            if (definition.isPresent()) {
+                MethodDefinition.Model physical = definition.orElseThrow().methods().get(index);
+                name = physical.name();
+                descriptor = physical.methodType();
+            }
+            else {
+                name = method.methodName().stringValue();
+                descriptor = method.methodTypeSymbol();
+            }
+            CodeAttribute code = method.findAttribute(Attributes.code()).orElse(null);
+            methods.add(new MethodInfo(
+                    name,
+                    descriptor,
+                    code == null ? 0 : code.codeLength(),
+                    code == null ? 0 : code.maxStack(),
+                    code == null ? 0 : code.maxLocals()));
+        }
         return new ClassInfo(
                 type,
                 bytes.length,

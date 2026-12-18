@@ -469,7 +469,11 @@ class TestCompiledUnit
         CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget())
                 .policy(policy)
                 .compileUnit(definition.build());
-        assertThat(unit.report().classes().getFirst().methods())
+        CompilationReport.ClassInfo measured = unit.report().classes().getFirst();
+        // The 500-byte hard limit forces measurement during emission. Check that
+        // reusing the physical method metadata agrees with parsing the bytes alone.
+        assertThat(measured).isEqualTo(CompilationReport.measure(ClassFile.of(), measured.type(), unit.classfile(measured.type())));
+        assertThat(measured.methods())
                 .extracting(CompilationReport.MethodInfo::name)
                 .anyMatch(name -> name.startsWith("_init_$expression$"));
 
