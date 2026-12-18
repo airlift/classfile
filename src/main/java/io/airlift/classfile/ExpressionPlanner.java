@@ -206,7 +206,7 @@ final class ExpressionPlanner
                         }
                         fits = consume(8);
                         if (fits) {
-                            List<BytecodeExpression> children = node.children();
+                            List<BytecodeExpression> children = core.children();
                             for (int index = children.size() - 1; index >= 0; index--) {
                                 budgetPending.push(children.get(index));
                             }
@@ -385,7 +385,7 @@ final class ExpressionPlanner
             {
                 this.expression = expression;
                 this.conditional = conditional;
-                this.children = expression instanceof CoreExpression core ? core.node().children() : List.of();
+                this.children = expression instanceof CoreExpression core ? core.children() : List.of();
                 this.rewrittenChildren = new ArrayList<>(children.size());
             }
         }
@@ -568,7 +568,7 @@ final class ExpressionPlanner
                 }
                 case CoreExpression core -> {
                     estimate += 8;
-                    for (BytecodeExpression child : core.node().children()) {
+                    for (BytecodeExpression child : core.children()) {
                         pending.push(child);
                     }
                 }
@@ -710,7 +710,7 @@ final class ExpressionPlanner
                          ExpressionNode.Increment _,
                          ExpressionNode.Adapter _ -> 0;
                 };
-                core.node().children().forEach(child -> collectMetrics(child, counter));
+                core.children().forEach(child -> collectMetrics(child, counter));
             }
         }
     }
@@ -744,7 +744,7 @@ final class ExpressionPlanner
         while (!pending.isEmpty()) {
             switch (pending.pop()) {
                 case LocalValue _ -> {}
-                case CoreExpression core -> core.node().children().forEach(pending::push);
+                case CoreExpression core -> core.children().forEach(pending::push);
                 case SyntheticExpression synthetic -> {
                     ExpressionPlan plan = requireNonNull(synthetic.expansion(ExpansionContext.INSTANCE), "synthetic expansion is null");
                     if (!plan.setup().isEmpty()) {
@@ -761,7 +761,7 @@ final class ExpressionPlanner
     {
         switch (expression) {
             case LocalValue local -> locals.add(local);
-            case CoreExpression core -> core.node().children().forEach(child -> collectLocals(child, locals, active));
+            case CoreExpression core -> core.children().forEach(child -> collectLocals(child, locals, active));
             case SyntheticExpression synthetic -> {
                 if (!active.add(synthetic)) {
                     throw new CompilationException("Recursive synthetic expression: " + synthetic);

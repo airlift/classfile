@@ -15,15 +15,19 @@ package io.airlift.classfile;
 
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
+import java.util.List;
 
 final class CoreExpression
         implements BytecodeExpression
 {
     private final ExpressionNode node;
-
+    private final List<BytecodeExpression> children;
     CoreExpression(ExpressionNode node)
     {
         this.node = node;
+        // The edges are immutable. Validation, planning and linkage all walk them, often more
+        // than once, but each placement still resolves its own locals and synthetic expansions.
+        children = node.children();
     }
 
     @Override
@@ -35,6 +39,11 @@ final class CoreExpression
     ExpressionNode node()
     {
         return node;
+    }
+
+    List<BytecodeExpression> children()
+    {
+        return children;
     }
 
     @Override

@@ -434,7 +434,7 @@ final class ClassSharder
                              ExpressionNode.Increment _,
                              ExpressionNode.Adapter _ -> {}
                     }
-                    for (BytecodeExpression child : node.children()) {
+                    for (BytecodeExpression child : core.children()) {
                         if (pinAll) {
                             return;
                         }
@@ -551,7 +551,7 @@ final class ClassSharder
                          ExpressionNode.Increment _,
                          ExpressionNode.Adapter _ -> false;
                 };
-                yield sensitive || core.node().children().stream().anyMatch(child -> requiresPrimaryClass(child, logicalOwner, candidates, linkage));
+                yield sensitive || core.children().stream().anyMatch(child -> requiresPrimaryClass(child, logicalOwner, candidates, linkage));
             }
         };
     }
@@ -725,7 +725,7 @@ final class ClassSharder
                              ExpressionNode.Increment _,
                              ExpressionNode.Adapter _ -> {}
                     }
-                    node.children().forEach(this::visit);
+                    core.children().forEach(this::visit);
                 }
             }
         }
@@ -863,7 +863,7 @@ final class ClassSharder
                      ExpressionNode.SetVariable _,
                      ExpressionNode.Increment _,
                      ExpressionNode.Adapter _ -> 0;
-            }) + core.node().children().stream().mapToInt(ClassSharder::constantReferences).sum();
+            }) + core.children().stream().mapToInt(ClassSharder::constantReferences).sum();
         };
     }
 

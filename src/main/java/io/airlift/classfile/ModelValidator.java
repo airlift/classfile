@@ -541,13 +541,14 @@ final class ModelValidator
         {
             return switch (expression) {
                 case LocalValue _ -> Completion.CONTINUES;
-                case CoreExpression core -> analyzeNode(core.node());
+                case CoreExpression core -> analyzeCore(core);
                 case SyntheticExpression synthetic -> analyzeSynthetic(synthetic);
             };
         }
 
-        private Completion analyzeNode(ExpressionNode node)
+        private Completion analyzeCore(CoreExpression core)
         {
+            ExpressionNode node = core.node();
             if (node instanceof ExpressionNode.InlineIf inlineIf) {
                 Completion condition = analyzeExpression(inlineIf.condition());
                 if (!condition.fallsThrough()) {
@@ -568,7 +569,7 @@ final class ModelValidator
                 return new Completion(true, left.normalExit() || right.normalExit());
             }
 
-            Completion children = analyzeExpressions(node.children());
+            Completion children = analyzeExpressions(core.children());
             if (!children.fallsThrough()) {
                 return children;
             }
@@ -703,7 +704,7 @@ final class ModelValidator
                             scan(binary.left(), controlled);
                             scan(binary.right(), true);
                         }
-                        default -> core.node().children().forEach(child -> scan(child, controlled));
+                        default -> core.children().forEach(child -> scan(child, controlled));
                     }
                     if (core.node() instanceof ExpressionNode.FieldSet fieldSet &&
                             !fieldSet.isStatic() &&
@@ -904,7 +905,7 @@ final class ModelValidator
                     case LocalValue _ -> {}
                     case CoreExpression core -> {
                         validateReturnNode(core.node(), returnType);
-                        List<BytecodeExpression> children = core.node().children();
+                        List<BytecodeExpression> children = core.children();
                         for (int index = children.size() - 1; index >= 0; index--) {
                             pending.push(children.get(index));
                         }
@@ -1509,7 +1510,7 @@ final class ModelValidator
                         if (operandsBelow && stackedLevel > 0 && isReturn(node)) {
                             noteStackedReturn();
                         }
-                        pushChildren(node, itemStacked, itemCondition);
+                        pushChildren(core, itemStacked, itemCondition);
                     }
                     case SyntheticExpression synthetic -> {
                         if (!activeExpressions.add(synthetic)) {
@@ -1572,13 +1573,13 @@ final class ModelValidator
         // before it leaves a value on the operand stack. A child is a condition when the emitter
         // branches on it instead of pushing its value, as it does through the negations and short
         // circuits of a condition.
-        private void pushChildren(ExpressionNode node, boolean stacked, boolean condition)
+        private void pushChildren(CoreExpression core, boolean stacked, boolean condition)
         {
             boolean firstStacked = stacked;
             boolean laterStacked = true;
             boolean firstCondition = false;
             boolean laterCondition = false;
-            switch (node) {
+            switch (core.node()) {
                 // Short circuits branch on each value before evaluating the next one.
                 case ExpressionNode.Binary binary when isLogical(binary) -> {
                     laterStacked = stacked;
@@ -1601,7 +1602,7 @@ final class ModelValidator
                 case ExpressionNode.NewArray newArray when newArray.length() == null -> firstStacked = true;
                 default -> {}
             }
-            List<BytecodeExpression> children = node.children();
+            List<BytecodeExpression> children = core.children();
             for (int index = children.size() - 1; index >= 0; index--) {
                 push(children.get(index), index == 0 ? firstStacked : laterStacked, index == 0 ? firstCondition : laterCondition);
             }
@@ -1956,7 +1957,7 @@ final class ModelValidator
                                 children = List.of(fieldSet.value());
                             }
                             else {
-                                children = core.node().children();
+                                children = core.children();
                             }
                             for (int index = children.size() - 1; index >= 0; index--) {
                                 pending.push(new Pending(children.get(index), current.states(), current.constructorInvocationAllowed()));

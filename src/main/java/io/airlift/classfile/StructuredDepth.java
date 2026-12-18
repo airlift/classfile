@@ -50,7 +50,7 @@ final class StructuredDepth
             switch (value) {
                 case LocalValue _ -> {}
                 case CoreExpression core -> {
-                    List<BytecodeExpression> children = core.node().children();
+                    List<BytecodeExpression> children = core.children();
                     if (queued) {
                         children.forEach(child -> visit(child, depth, recursion + 1, true, pending));
                     }
