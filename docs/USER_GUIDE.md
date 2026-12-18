@@ -774,6 +774,31 @@ privilege access. Both requirements are checked before classfile emission. Pass
 `MethodHandles.Lookup.ClassOption.NESTMATE` to the definer builder when the generated
 class must be a nestmate of the lookup class.
 
+When generated hidden classes belong in a package without a source-defined host class, or
+need an `overrideLoader` (for example to see plugin types), keep a `StandardClassDefiner`
+and call `standardDefiner.hiddenClassDefinerBuilder(packageName)`:
+
+```java
+StandardClassDefiner standardDefiner = StandardClassDefiner.builder(parentClassLoader)
+        .overrideLoader(pluginClassLoader)
+        .build();
+
+HiddenClassDefiner definer = standardDefiner.hiddenClassDefinerBuilder("com.example.$gen")
+        .build();
+```
+
+The first call for a package defines a synthetic host class in `standardDefiner`'s loader
+and caches its lookup on `standardDefiner`, so repeated calls for that package reuse the
+same host and share a compatible `CompilationTarget` whenever the `NESTMATE` option agrees
+(allowing a `CompiledUnit` to be defined repeatedly with different `runtimeData`). The
+hosted package is a new runtime package in `standardDefiner`'s loader, so it does not
+grant package-private access to application classes in a same-named package loaded by
+another loader, and `ClassOption.NESTMATE` nests only with the synthetic host class and
+other `NESTMATE` hidden classes in that hosted package. Each distinct hosted package
+retains one synthetic host class in `standardDefiner`'s loader. Nominal classes and hidden
+classes can then both be defined through the same `StandardClassDefiner`, while the hidden
+classes still unload independently unless `ClassOption.STRONG` is configured.
+
 Every automatically generated companion is hidden as well. Companions are defined in
 dependency order, their method handles are extracted, and callers are linked through
 runtime data. Generated class names are not used to link them.
@@ -924,12 +949,13 @@ boundaries:
 - **Authoring is not thread-safe.** Mutable definition and block builders are intended
   for single-threaded construction. Finalized models and blocks are immutable and
   reusable.
-- **Runtime definers are reusable concurrently within a bounded scope.** Independent
-  definition calls may safely share a definer across threads. A nominal definer owns one
-  generated loader, so every class and runtime binding defined through it shares that
-  loader's lifetime. Use a definer per bounded unit or batch rather than retaining one for
-  an unbounded stream of generated classes. Hidden definers do not impose the same
-  loader-granular unloading lifetime.
+- **Runtime definers are reusable concurrently.** Independent definition calls may safely
+  share a definer across threads. A nominal definer owns one generated loader, so every
+  nominal class, hosted-package anchor, and runtime binding defined through it shares that
+  loader's lifetime; keep nominal classes and hosted packages bounded per definer. Hidden
+  classes defined through `HiddenClassDefiner` or
+  `StandardClassDefiner.hiddenClassDefinerBuilder(packageName)` unload independently
+  unless `ClassOption.STRONG` is configured.
 
 When a method satisfies the JVM's hard limits but cannot be improved safely, the
 default is to emit runnable code and report the missed optimization. A final method

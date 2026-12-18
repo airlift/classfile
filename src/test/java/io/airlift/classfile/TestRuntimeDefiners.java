@@ -38,6 +38,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -72,6 +73,7 @@ import static java.lang.constant.ConstantDescs.CD_Throwable;
 import static java.lang.constant.ConstantDescs.CD_int;
 import static java.lang.constant.ConstantDescs.CD_void;
 import static java.lang.invoke.MethodHandles.Lookup.ClassOption.NESTMATE;
+import static java.lang.invoke.MethodHandles.Lookup.ClassOption.STRONG;
 import static java.lang.reflect.AccessFlag.ABSTRACT;
 import static java.lang.reflect.AccessFlag.FINAL;
 import static java.lang.reflect.AccessFlag.INTERFACE;
@@ -1762,6 +1764,292 @@ class TestRuntimeDefiners
 
         assertThat(generated.getMethod("bound").invoke(null)).isSameAs(boundValue);
         assertThat(generated.getMethod("pluginType").invoke(null)).isSameAs(duplicateRuntimeData);
+    }
+
+    @Test
+    void testStandardDefinerHostsHiddenClasses()
+            throws Throwable
+    {
+        DuplicateClassLoader overrideLoader = new DuplicateClassLoader();
+        Class<?> overridePublicValue = overrideLoader.define(classBytes(PublicValue.class));
+
+        String packageName = "io.example.$gen";
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader())
+                .overrideLoader(overrideLoader)
+                .build();
+
+        // Define a package-private nominal class with runtime data in the same package.
+        String nominalBound = new String("nominal-bound");
+        ClassDefinition nominalDefinition = ClassDefinition.define(ClassDesc.of(packageName, "PackageHelper"));
+        MethodDefinition nominalHelper = nominalDefinition.method("value", String.class).access(STATIC);
+        nominalHelper.body().ret(boundConstant(nominalBound, String.class));
+        Class<?> nominalClass = definer.defineClass(nominalDefinition.build());
+
+        // Host a hidden class in the same definer and package: it shares the loader, runtime
+        // package, and overrideLoader.
+        String hiddenBound = new String("hidden-bound");
+        ClassDefinition hiddenDefinition = ClassDefinition.define(ClassDesc.of(packageName, "HiddenConsumer"))
+                .access(PUBLIC, FINAL);
+        hiddenDefinition.method("nominalValue", String.class).access(PUBLIC, STATIC).body()
+                .ret(invokeStatic(nominalHelper));
+        hiddenDefinition.method("hiddenValue", String.class).access(PUBLIC, STATIC).body()
+                .ret(boundConstant(hiddenBound, String.class));
+        hiddenDefinition.method("pluginType", Class.class).access(PUBLIC, STATIC).body()
+                .ret(BytecodeExpressions.constantClass(PublicValue.class));
+
+        HiddenClassDefiner hiddenDefiner = definer.hiddenClassDefinerBuilder(packageName).build();
+        Class<?> hiddenClass = hiddenDefiner.defineClass(hiddenDefinition.build()).lookupClass();
+        assertThat(hiddenClass.isHidden()).isTrue();
+        assertThat(hiddenClass.getPackageName()).isEqualTo(packageName);
+        assertThat(hiddenClass.getClassLoader()).isSameAs(nominalClass.getClassLoader());
+        assertThat(hiddenClass.getMethod("nominalValue").invoke(null)).isSameAs(nominalBound);
+        assertThat(hiddenClass.getMethod("hiddenValue").invoke(null)).isSameAs(hiddenBound);
+        assertThat(hiddenClass.getMethod("pluginType").invoke(null)).isSameAs(overridePublicValue);
+    }
+
+    @Test
+    void testStandardDefinerHostedHiddenTargetCompatibility()
+            throws Throwable
+    {
+        String packageName = "io.example.$gen";
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+
+        // Repeated calls for the same package share one cached host lookup and compatible target
+        // when NESTMATE agrees, so one CompiledUnit can be defined repeatedly with distinct class data.
+        ClassDefinition templateDefinition = ClassDefinition.define(ClassDesc.of(packageName, "ReusableTemplate"))
+                .access(PUBLIC, FINAL);
+        templateDefinition.method("data", String.class).access(PUBLIC, STATIC).body()
+                .ret(classData(String.class));
+        ClassModel templateModel = templateDefinition.build();
+        CompiledUnit templateUnit = ClassCompiler.forTarget(definer.hiddenClassDefinerBuilder(packageName).build().compilationTarget())
+                .compileUnit(templateModel);
+
+        String firstData = new String("first");
+        String secondData = new String("second");
+        Class<?> firstHidden = definer.hiddenClassDefinerBuilder(packageName)
+                .runtimeData(RuntimeData.ofClassData(firstData))
+                .build()
+                .defineUnit(templateUnit)
+                .primaryClass();
+        Class<?> secondHidden = definer.hiddenClassDefinerBuilder(packageName)
+                .runtimeData(RuntimeData.ofClassData(secondData))
+                .build()
+                .defineUnit(templateUnit)
+                .primaryClass();
+        assertThat(firstHidden).isNotSameAs(secondHidden);
+        assertThat(firstHidden.getMethod("data").invoke(null)).isSameAs(firstData);
+        assertThat(secondHidden.getMethod("data").invoke(null)).isSameAs(secondData);
+
+        // NESTMATE participates in target identity, while matching NESTMATE builders are compatible.
+        HiddenClassDefiner nestmateDefiner = definer.hiddenClassDefinerBuilder(packageName)
+                .options(NESTMATE)
+                .runtimeData(RuntimeData.ofClassData(firstData))
+                .build();
+        assertThatThrownBy(() -> nestmateDefiner.defineUnit(templateUnit))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("cannot be defined by");
+        CompiledUnit nestmateUnit = ClassCompiler.forTarget(definer.hiddenClassDefinerBuilder(packageName).options(NESTMATE).build().compilationTarget())
+                .compileUnit(templateModel);
+        assertThat(nestmateDefiner.defineUnit(nestmateUnit).primaryClass().getMethod("data").invoke(null)).isSameAs(firstData);
+
+        // Different packages and different StandardClassDefiners have incompatible targets.
+        HiddenClassDefiner otherPackageDefiner = definer.hiddenClassDefinerBuilder("io.example.other")
+                .runtimeData(RuntimeData.ofClassData(firstData))
+                .build();
+        assertThatThrownBy(() -> otherPackageDefiner.defineUnit(templateUnit))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("cannot be defined by");
+        HiddenClassDefiner otherStandardDefiner = StandardClassDefiner.builder(getClass().getClassLoader())
+                .build()
+                .hiddenClassDefinerBuilder(packageName)
+                .runtimeData(RuntimeData.ofClassData(firstData))
+                .build();
+        assertThatThrownBy(() -> otherStandardDefiner.defineUnit(templateUnit))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("cannot be defined by");
+    }
+
+    @Test
+    void testStandardDefinerHostedHiddenUsesBuilderDefaults()
+            throws Throwable
+    {
+        // Hosted builders use HiddenClassDefiner defaults rather than inheriting nominal runtimeData or initialize(false).
+        StandardClassDefiner customized = StandardClassDefiner.builder(getClass().getClassLoader())
+                .runtimeData(RuntimeData.ofClassData("nominal-only"))
+                .initialize(false)
+                .build();
+        AtomicInteger initialized = new AtomicInteger();
+        ClassDefinition initProbe = ClassDefinition.define(ClassDesc.of("io.example.defaults", "InitProbe"))
+                .access(PUBLIC, FINAL);
+        initProbe.classInitializer().body()
+                .append(boundConstant(initialized, AtomicInteger.class).invoke("incrementAndGet", int.class).pop());
+        MethodHandles.Lookup defaultHidden = customized.hiddenClassDefinerBuilder("io.example.defaults")
+                .build()
+                .defineClass(initProbe.build());
+        assertThat(initialized.get()).isEqualTo(1);
+        assertThat(MethodHandles.classData(defaultHidden, "_", RuntimeData.class).classData()).isEmpty();
+
+        ClassDefinition noData = ClassDefinition.define(ClassDesc.of("io.example.defaults", "NoData"))
+                .access(PUBLIC, FINAL);
+        MethodHandles.Lookup noDataLookup = customized.hiddenClassDefinerBuilder("io.example.defaults")
+                .build()
+                .defineClass(noData.build());
+        assertThat(MethodHandles.classData(noDataLookup, "_", Object.class)).isNull();
+
+        // Set-once options on the returned HiddenClassDefiner.Builder remain unset.
+        ClassDefinition overrideDefaults = ClassDefinition.define(ClassDesc.of("io.example.defaults", "OverrideDefaults"))
+                .access(PUBLIC, FINAL);
+        overrideDefaults.classInitializer().body()
+                .append(boundConstant(initialized, AtomicInteger.class).invoke("incrementAndGet", int.class).pop());
+        overrideDefaults.method("data", String.class).access(PUBLIC, STATIC).body()
+                .ret(classData(String.class));
+        MethodHandles.Lookup overridden = customized.hiddenClassDefinerBuilder("io.example.defaults")
+                .runtimeData(RuntimeData.ofClassData("hidden-data"))
+                .initialize(false)
+                .build()
+                .defineClass(overrideDefaults.build());
+        assertThat(initialized.get()).isEqualTo(1);
+        assertThat(overridden.findStatic(overridden.lookupClass(), "data", MethodType.methodType(String.class)).invoke())
+                .isEqualTo("hidden-data");
+        assertThat(initialized.get()).isEqualTo(2);
+    }
+
+    @Test
+    void testStandardDefinerHiddenHostPackageValidation()
+            throws ReflectiveOperationException
+    {
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+
+        // Unnamed package and packages that merely start with "java" (not "java" or "java.*") are accepted.
+        for (String validPackage : List.of("", "javafoo", "javax.example")) {
+            ClassDefinition definition = ClassDefinition.define(ClassDesc.of(validPackage, "ValidHostedHidden"))
+                    .access(PUBLIC, FINAL);
+            definition.method("value", int.class).access(PUBLIC, STATIC).body().ret(constantInt(13));
+            Class<?> defined = definer.hiddenClassDefinerBuilder(validPackage).build().defineClass(definition.build()).lookupClass();
+            assertThat(defined.isHidden()).isTrue();
+            assertThat(defined.getPackageName()).isEqualTo(validPackage);
+            assertThat(defined.getMethod("value").invoke(null)).isEqualTo(13);
+        }
+
+        // Invalid and prohibited packages are rejected.
+        assertThatThrownBy(() -> definer.hiddenClassDefinerBuilder(null))
+                .isInstanceOf(NullPointerException.class);
+        for (String invalidPackage : List.of("java", "java.lang", ".leading", "trailing.", "double..dot", "slash/name")) {
+            assertThatThrownBy(() -> definer.hiddenClassDefinerBuilder(invalidPackage))
+                    .as("packageName=%s", invalidPackage)
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    void testStandardDefinerHiddenHostNameCollisions()
+            throws ReflectiveOperationException
+    {
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+
+        // Pre-existing nominal classes with the default host name and $1 fallback advance to $2.
+        String collidingPackage = "io.example.colliding";
+        Class<?> firstNominal = definer.defineClass(ClassDefinition.define(ClassDesc.of(collidingPackage, "$ClassfileHiddenClassHost"))
+                .access(PUBLIC, FINAL)
+                .build());
+        definer.defineClass(ClassDefinition.define(ClassDesc.of(collidingPackage, "$ClassfileHiddenClassHost$1"))
+                .access(PUBLIC, FINAL)
+                .build());
+
+        ClassDefinition afterCollision = ClassDefinition.define(ClassDesc.of(collidingPackage, "HiddenAfterCollision"))
+                .access(PUBLIC, FINAL);
+        afterCollision.method("value", int.class).access(PUBLIC, STATIC).body().ret(constantInt(17));
+        Class<?> afterCollisionClass = definer.hiddenClassDefinerBuilder(collidingPackage)
+                .build()
+                .defineClass(afterCollision.build())
+                .lookupClass();
+        assertThat(afterCollisionClass.getMethod("value").invoke(null)).isEqualTo(17);
+        assertThat(Class.forName(collidingPackage + ".$ClassfileHiddenClassHost$2", false, firstNominal.getClassLoader()).getClassLoader())
+                .isSameAs(firstNominal.getClassLoader());
+
+        // Defining a nominal class with the reserved host name after hosting hidden classes fails as already defined.
+        String hostedPackage = "io.example.alreadyhosted";
+        definer.hiddenClassDefinerBuilder(hostedPackage);
+        ClassDefinition lateCollision = ClassDefinition.define(ClassDesc.of(hostedPackage, "$ClassfileHiddenClassHost"))
+                .access(PUBLIC, FINAL);
+        assertThatThrownBy(() -> definer.defineClass(lateCollision.build()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("already defined");
+    }
+
+    @Test
+    void testStandardDefinerConcurrentHiddenHostCreation()
+            throws ExecutionException, InterruptedException, ReflectiveOperationException
+    {
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        String concurrentPackage = "io.example.concurrent";
+        int concurrency = 8;
+        CyclicBarrier startGate = new CyclicBarrier(concurrency);
+        List<Future<HiddenClassDefiner>> definers = new ArrayList<>();
+        try (ExecutorService executor = Executors.newFixedThreadPool(concurrency)) {
+            for (int index = 0; index < concurrency; index++) {
+                definers.add(executor.submit(() -> {
+                    startGate.await();
+                    return definer.hiddenClassDefinerBuilder(concurrentPackage).build();
+                }));
+            }
+        }
+
+        ClassDefinition concurrentModel = ClassDefinition.define(ClassDesc.of(concurrentPackage, "ConcurrentHidden"))
+                .access(PUBLIC, FINAL);
+        concurrentModel.method("value", int.class).access(PUBLIC, STATIC).body().ret(constantInt(23));
+        CompiledUnit sharedUnit = ClassCompiler.forTarget(definers.getFirst().get().compilationTarget())
+                .compileUnit(concurrentModel.build());
+        ClassLoader generatedLoader = null;
+        for (Future<HiddenClassDefiner> future : definers) {
+            Class<?> defined = future.get().defineUnit(sharedUnit).primaryClass();
+            generatedLoader = defined.getClassLoader();
+            assertThat(defined.getMethod("value").invoke(null)).isEqualTo(23);
+        }
+
+        // Only a single host class should have been defined for the package.
+        assertThat(Class.forName(concurrentPackage + ".$ClassfileHiddenClassHost", false, generatedLoader).getClassLoader())
+                .isSameAs(generatedLoader);
+        ClassLoader loader = generatedLoader;
+        assertThatThrownBy(() -> Class.forName(concurrentPackage + ".$ClassfileHiddenClassHost$1", false, loader))
+                .isInstanceOf(ClassNotFoundException.class);
+    }
+
+    @Test
+    void testStandardDefinerHostedHiddenUnloadingAndStrongRetention()
+            throws InterruptedException, ReflectiveOperationException
+    {
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        try {
+            WeakReference<Class<?>> weakHidden = defineCollectableHostedHiddenClass(definer, "io.example.collectable", false);
+            WeakReference<Class<?>> strongHidden = defineCollectableHostedHiddenClass(definer, "io.example.collectable", true);
+            long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (weakHidden.get() != null && System.nanoTime() < deadline) {
+                System.gc();
+                Thread.sleep(Duration.ofMillis(10));
+            }
+            assertThat(weakHidden.get()).isNull();
+            assertThat(strongHidden.get()).isNotNull();
+        }
+        finally {
+            Reference.reachabilityFence(definer);
+        }
+    }
+
+    private static WeakReference<Class<?>> defineCollectableHostedHiddenClass(StandardClassDefiner definer, String packageName, boolean strong)
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(ClassDesc.of(packageName, strong ? "StrongHostedHidden" : "CollectableHostedHidden"))
+                .access(PUBLIC, FINAL);
+        definition.method("value", String.class).access(PUBLIC, STATIC).body()
+                .ret(boundConstant("collectable", String.class));
+        HiddenClassDefiner.Builder builder = definer.hiddenClassDefinerBuilder(packageName);
+        if (strong) {
+            builder = builder.options(STRONG);
+        }
+        Class<?> hidden = builder.build().defineClass(definition.build()).lookupClass();
+        assertThat(hidden.getMethod("value").invoke(null)).isEqualTo("collectable");
+        return new WeakReference<>(hidden);
     }
 
     @SuppressWarnings("UnusedMethod") // Referenced by a method handle in generated code.
