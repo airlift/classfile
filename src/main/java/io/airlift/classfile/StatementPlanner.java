@@ -74,10 +74,13 @@ final class StatementPlanner
                 hiddenClass,
                 expressionHelpers);
         ArrayList<MethodDefinition.Model> methods = new ArrayList<>();
+        boolean changed = false;
         for (MethodDefinition.Model method : definition.methods()) {
-            methods.add(planner.method(method));
+            MethodDefinition.Model planned = planner.method(method);
+            methods.add(planned);
+            changed |= different(planned, method);
         }
-        if (planner.helpers.isEmpty()) {
+        if (!changed && planner.helpers.isEmpty()) {
             return new Result(definition, List.of());
         }
         methods.addAll(planner.helpers);
@@ -184,6 +187,12 @@ final class StatementPlanner
                 }
             }
             boolean ordinaryPlanning = analysis.estimate() > triggerBudget;
+            if (ordinaryPlanning && analysis.initializers() >= 2 && method.body().labels().isEmpty()) {
+                CodeBlock scoped = scopeTemporaries(method.body());
+                if (different(scoped, method.body())) {
+                    method = copy(method, scoped);
+                }
+            }
             CodeBlock body = extract(method, List.of(), !ordinaryPlanning);
             // An unchanged body is already known to exceed the trigger budget.
             if (ordinaryPlanning && (same(body, method.body()) || ExpressionPlanner.estimate(body) > triggerBudget)) {
@@ -195,6 +204,7 @@ final class StatementPlanner
         private BodyAnalysis analyze(CodeBlock body)
         {
             int bodyEstimate = 0;
+            int initializers = 0;
             int largestBranch = 0;
             boolean hasSynthetic = false;
             int count = 0;
@@ -205,6 +215,9 @@ final class StatementPlanner
                 ExpressionPlanner.Metrics metrics = ExpressionPlanner.metrics(statement);
                 bodyEstimate += metrics.estimate();
                 hasSynthetic |= metrics.hasSynthetic();
+                if (statement instanceof Statements.InitializedDeclaration) {
+                    initializers++;
+                }
                 if (statement instanceof CodeBlock || statement instanceof IfStatement) {
                     largestBranch = Math.max(largestBranch, metrics.estimate());
                 }
@@ -223,7 +236,45 @@ final class StatementPlanner
                 invocations += metrics.invocations();
             }
             complexScopedBlocks |= isComplexScopedBlockSequence(count, estimate, invocations);
-            return new BodyAnalysis(bodyEstimate, complexScopedBlocks, hasSynthetic, largestBranch);
+            return new BodyAnalysis(bodyEstimate, complexScopedBlocks, hasSynthetic, initializers, largestBranch);
+        }
+
+        // Some generators place a fresh temporary and its consumer side by side for each
+        // field, all in the method scope. Recognize runs of these pairs as scoped blocks.
+        // Without method labels there is no back edge that can extend a temporary's lifetime.
+        private static CodeBlock scopeTemporaries(CodeBlock body)
+        {
+            List<Statement> statements = body.statements();
+            Map<LocalValue, Integer> lastUses = ExpressionPlanner.lastUses(statements);
+            ArrayList<Statement> result = new ArrayList<>();
+            int start = 0;
+            for (int index = 0; index + 1 < statements.size(); index++) {
+                int end = index;
+                while (end + 1 < statements.size() &&
+                        statements.get(end) instanceof Statements.InitializedDeclaration declaration &&
+                        lastUses.getOrDefault(declaration.variable(), -1) == end + 1 &&
+                        (statements.get(end + 1) instanceof Statements.Expression || statements.get(end + 1) instanceof IfStatement) &&
+                        isExtractableStatement(declaration) && isExtractableStatement(statements.get(end + 1)) &&
+                        StructuredDepth.canWrap(declaration) && StructuredDepth.canWrap(statements.get(end + 1))) {
+                    end += 2;
+                }
+                // At least two pairs are needed to reuse a slot. Keep the body's scope
+                // token so the declarations retain their owner, while each nested block
+                // releases its slots independently.
+                if (end - index >= 4) {
+                    result.addAll(statements.subList(start, index));
+                    for (int pair = index; pair < end; pair += 2) {
+                        result.add(body.withStatements(List.of(statements.get(pair), statements.get(pair + 1))));
+                    }
+                    start = end;
+                    index = end - 1;
+                }
+            }
+            if (start == 0) {
+                return body;
+            }
+            result.addAll(statements.subList(start, statements.size()));
+            return body.withStatements(result);
         }
 
         private boolean isComplexScopedBlockSequence(int count, int estimate, int invocations)
@@ -630,12 +681,15 @@ final class StatementPlanner
 
             List<List<CodeBlock>> regions = partitionContinuationBlocks(blocks, regionBudget);
             if (regions.size() > MAX_CONTINUATION_DEPTH) {
-                if (regionBudget >= continuationHardEstimateBudget) {
-                    throw continuationDepthException(method, regions.size());
-                }
                 List<List<CodeBlock>> coarsestRegions = partitionContinuationBlocks(blocks, continuationHardEstimateBudget);
-                if (coarsestRegions.size() > MAX_CONTINUATION_DEPTH ||
+                if (regionBudget >= continuationHardEstimateBudget ||
+                        coarsestRegions.size() > MAX_CONTINUATION_DEPTH ||
                         coarsestRegions.stream().anyMatch(region -> estimate(region) > continuationHardEstimateBudget)) {
+                    // Inferred blocks share the method scope. Let the tail planner
+                    // handle them if grouping the pairs would make the chain too deep.
+                    if (blocks.stream().anyMatch(block -> same(block.scope(), method.body().scope()))) {
+                        return Optional.empty();
+                    }
                     throw continuationDepthException(method, regions.size());
                 }
 
@@ -1715,7 +1769,7 @@ final class StatementPlanner
 
         private record PlannedFrame(List<FrameStep> steps, int tailStart) {}
 
-        private record BodyAnalysis(int estimate, boolean complexScopedBlocks, boolean hasSynthetic, int largestBranch)
+        private record BodyAnalysis(int estimate, boolean complexScopedBlocks, boolean hasSynthetic, int initializers, int largestBranch)
         {
             private boolean needsPlanning(int triggerBudget)
             {

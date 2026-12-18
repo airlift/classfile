@@ -527,7 +527,7 @@ public final class ClassCompiler
             }
         }
         finally {
-            context.exitBlock();
+            context.exitBlock(block);
             if (nested) {
                 context.exitScope();
             }
@@ -954,7 +954,7 @@ public final class ClassCompiler
             emitTerminalValue(block.statements().getLast(), result, context);
         }
         finally {
-            context.exitBlock();
+            context.exitBlock(block);
             if (nested) {
                 context.exitScope();
             }
@@ -1847,11 +1847,11 @@ public final class ClassCompiler
         private final CodeBuilder code;
         private final BindingCollector bindingCollector;
         private final LinkageContext linkage;
-        private final Map<LocalValue, LocalBinding> bindings = new IdentityHashMap<>();
-        private final ArrayDeque<List<LocalValue>> scopes = new ArrayDeque<>();
-        private final ArrayDeque<Map<CodeLabel, LabelTarget>> labelScopes = new ArrayDeque<>();
-        private final ArrayDeque<Integer> freeOneSlotLocals = new ArrayDeque<>();
-        private final ArrayDeque<Integer> freeTwoSlotLocals = new ArrayDeque<>();
+        private final Map<LocalValue, LocalBinding> bindings;
+        private final ArrayDeque<List<LocalValue>> scopes = new ArrayDeque<>(1);
+        private final ArrayDeque<Map<CodeLabel, LabelTarget>> labelScopes = new ArrayDeque<>(1);
+        private final ArrayDeque<Integer> freeOneSlotLocals = new ArrayDeque<>(1);
+        private final ArrayDeque<Integer> freeTwoSlotLocals = new ArrayDeque<>(1);
         private final ArrayList<FinalizerFrame> finalizers = new ArrayList<>();
         // Alias and loop tracking is created on first use, as most methods have neither.
         private Set<LocalValue> predeclaredAliases;
@@ -1866,7 +1866,7 @@ public final class ClassCompiler
             this.code = code;
             this.bindingCollector = bindings;
             this.linkage = linkage;
-            scopes.push(new ArrayList<>());
+            this.bindings = new IdentityHashMap<>(method.parameters().size() + 1);
             if (!method.isStatic()) {
                 bind(method.thisVariable(), new LocalBinding(REFERENCE, code.receiverSlot()));
             }
@@ -1894,7 +1894,6 @@ public final class ClassCompiler
         private void enterBlock(CodeBlock block)
         {
             if (block.labels().isEmpty()) {
-                labelScopes.push(Map.of());
                 return;
             }
             Map<CodeLabel, LabelTarget> labels = new IdentityHashMap<>();
@@ -1902,9 +1901,11 @@ public final class ClassCompiler
             labelScopes.push(labels);
         }
 
-        private void exitBlock()
+        private void exitBlock(CodeBlock block)
         {
-            labelScopes.pop();
+            if (!block.labels().isEmpty()) {
+                labelScopes.pop();
+            }
         }
 
         private LabelTarget labelTarget(CodeLabel target)
@@ -1968,8 +1969,7 @@ public final class ClassCompiler
             if (kind(alias.type()) != targetBinding.kind()) {
                 throw new CompilationException("Alias type does not match target: " + alias.name());
             }
-            bindings.put(alias, targetBinding);
-            scopes.getFirst().add(alias);
+            bind(alias, targetBinding);
             if (predeclaredAliases == null) {
                 predeclaredAliases = Collections.newSetFromMap(new IdentityHashMap<>());
                 nonOwningBindings = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -1981,7 +1981,10 @@ public final class ClassCompiler
         private void bind(LocalValue variable, LocalBinding binding)
         {
             bindings.put(variable, binding);
-            scopes.getFirst().add(variable);
+            // Only nested scopes release their slots before the method ends.
+            if (!scopes.isEmpty()) {
+                scopes.getFirst().add(variable);
+            }
         }
 
         private void load(LocalValue variable)

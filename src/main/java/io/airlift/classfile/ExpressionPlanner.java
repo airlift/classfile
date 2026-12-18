@@ -22,6 +22,7 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -753,6 +754,17 @@ final class ExpressionPlanner
             }
         }
         return true;
+    }
+
+    static Map<LocalValue, Integer> lastUses(List<Statement> statements)
+    {
+        Map<LocalValue, Integer> lastUses = new IdentityHashMap<>(statements.size() / 2);
+        Set<SyntheticExpression> active = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (int index = 0; index < statements.size(); index++) {
+            int position = index;
+            collectLocals(statements.get(index), local -> lastUses.put(local, position), active);
+        }
+        return lastUses;
     }
 
     static void collectLocals(List<CodeBlock> blocks, Set<LocalValue> locals)
