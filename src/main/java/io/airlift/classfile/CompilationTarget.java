@@ -322,7 +322,7 @@ public final class CompilationTarget
             }
             Class<?> resolved;
             try {
-                resolved = Class.forName(binaryName(type), false, classLoader);
+                resolved = Class.forName(DescriptorUtils.binaryName(type), false, classLoader);
             }
             catch (ClassNotFoundException | LinkageError e) {
                 return Resolution.inaccessible("the target cannot resolve the class (" + e + ")");
@@ -339,12 +339,7 @@ public final class CompilationTarget
         @Override
         public Optional<Class<?>> resolveClass(ClassDesc type)
         {
-            try {
-                return Optional.of(Class.forName(binaryName(type), false, classLoader));
-            }
-            catch (ClassNotFoundException | LinkageError e) {
-                return Optional.empty();
-            }
+            return DescriptorUtils.resolveClass(type, classLoader);
         }
 
         @Override
@@ -738,7 +733,7 @@ public final class CompilationTarget
                 : lookup.findGetter(owner, name, fieldType);
     }
 
-    private static boolean isBootOrPlatformClass(Class<?> type)
+    static boolean isBootOrPlatformClass(Class<?> type)
     {
         ClassLoader loader = type.getClassLoader();
         return loader == null || same(loader, ClassLoader.getPlatformClassLoader());
@@ -787,13 +782,5 @@ public final class CompilationTarget
     private static boolean sameRuntimePackage(Class<?> type, ClassDesc generatedType, ClassLoader targetLoader)
     {
         return same(type.getClassLoader(), targetLoader) && type.getPackageName().equals(generatedType.packageName());
-    }
-
-    private static String binaryName(ClassDesc type)
-    {
-        if (type.isArray()) {
-            return type.descriptorString().replace('/', '.');
-        }
-        return type.packageName().isEmpty() ? type.displayName() : type.packageName() + "." + type.displayName();
     }
 }
