@@ -57,6 +57,7 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
+import static io.airlift.classfile.Identity.different;
 import static java.lang.classfile.TypeKind.DOUBLE;
 import static java.lang.classfile.TypeKind.FLOAT;
 import static java.lang.classfile.TypeKind.LONG;
@@ -169,22 +170,19 @@ public final class ClassCompiler
         LinkageContext planningLinkage = new LinkageContext(target, plannedDefinitions.stream().map(PlannedDefinition::model).toList());
 
         ArrayList<ClassModel> physicalDefinitions = new ArrayList<>(definitions.size());
+        boolean layoutChanged = false;
         for (PlannedDefinition definition : plannedDefinitions) {
             ClassSharder.Result sharded = ClassSharder.shard(definition.model(), definition.generatedMethods(), planningLinkage);
+            layoutChanged |= !sharded.auxiliaries().isEmpty() || different(sharded.primary(), definition.model());
             physicalDefinitions.addAll(sharded.auxiliaries());
             physicalDefinitions.add(sharded.primary());
         }
         definitions = physicalDefinitions;
 
-        LinkageContext linkage = new LinkageContext(target, definitions);
+        LinkageContext linkage = layoutChanged ? new LinkageContext(target, definitions) : planningLinkage;
         ClassFile classFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(linkage.hierarchyResolver()));
         ArrayList<CompiledUnit.Artifact> artifacts = new ArrayList<>(definitions.size());
-        LinkedHashMap<ClassDesc, Boolean> seen = new LinkedHashMap<>();
         for (ClassModel definition : definitions) {
-            requireNonNull(definition, "definition is null");
-            if (seen.putIfAbsent(definition.type(), true) != null) {
-                throw new IllegalArgumentException("Class is defined more than once: " + definition.type().displayName());
-            }
             BindingCollector bindings = new BindingCollector();
             EmittedClass emitted = emitClassfile(
                     definition,
@@ -252,10 +250,6 @@ public final class ClassCompiler
         LinkedHashSet<ClassDesc> classDataTypes = new LinkedHashSet<>();
         ArrayList<CompilationReport.ClassInfo> classInfos = new ArrayList<>(definitions.size());
         for (ClassModel definition : definitions) {
-            requireNonNull(definition, "definition is null");
-            if (classfiles.containsKey(definition.type())) {
-                throw new IllegalArgumentException("Class is defined more than once: " + definition.type().displayName());
-            }
             EmittedClass emitted = emitClassfile(
                     definition,
                     bindings,
@@ -455,24 +449,30 @@ public final class ClassCompiler
                     methodBuilder.with(RuntimeInvisibleAnnotationsAttribute.of(method.invisibleAnnotations()));
                 }
                 if (!method.parameterMetadata().isEmpty()) {
-                    methodBuilder.with(MethodParametersAttribute.of(method.parameterMetadata().stream()
-                            .map(parameter -> MethodParameterInfo.of(
-                                    Optional.of(parameter.parameter().name()),
-                                    parameter.access().toArray(AccessFlag[]::new)))
-                            .toList()));
-                    if (method.parameterMetadata().stream().anyMatch(parameter -> !parameter.visibleAnnotations().isEmpty())) {
+                    ArrayList<MethodParameterInfo> parameters = new ArrayList<>(method.parameterMetadata().size());
+                    boolean visible = false;
+                    boolean invisible = false;
+                    for (Parameter.Metadata parameter : method.parameterMetadata()) {
+                        parameters.add(MethodParameterInfo.of(
+                                Optional.of(parameter.parameter().name()),
+                                parameter.access().toArray(AccessFlag[]::new)));
+                        visible |= !parameter.visibleAnnotations().isEmpty();
+                        invisible |= !parameter.invisibleAnnotations().isEmpty();
+                    }
+                    methodBuilder.with(MethodParametersAttribute.of(parameters));
+                    if (visible) {
                         methodBuilder.with(RuntimeVisibleParameterAnnotationsAttribute.of(method.parameterMetadata().stream()
                                 .map(Parameter.Metadata::visibleAnnotations)
                                 .toList()));
                     }
-                    if (method.parameterMetadata().stream().anyMatch(parameter -> !parameter.invisibleAnnotations().isEmpty())) {
+                    if (invisible) {
                         methodBuilder.with(RuntimeInvisibleParameterAnnotationsAttribute.of(method.parameterMetadata().stream()
                                 .map(Parameter.Metadata::invisibleAnnotations)
                                 .toList()));
                     }
                 }
                 if (method.hasBody()) {
-                    int padding = lambdaBoundaryPadding.getOrDefault(new HiddenClassLinkage.MethodReference(method.name(), method.methodType()), 0);
+                    int padding = lambdaBoundaryPadding.isEmpty() ? 0 : lambdaBoundaryPadding.getOrDefault(new HiddenClassLinkage.MethodReference(method.name(), method.methodType()), 0);
                     methodBuilder.withCode(code -> emitMethod(definition, method, code, bindings, linkage, boundCallSiteEntries, padding));
                 }
             });

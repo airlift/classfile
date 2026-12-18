@@ -26,6 +26,7 @@ import java.lang.classfile.ClassFile;
 import java.lang.classfile.MethodModel;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
+import java.lang.invoke.MethodHandles;
 import java.lang.reflect.AccessFlag;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -88,6 +89,63 @@ class TestParameterMetadata
         assertThat(methodModel.findAttribute(Attributes.methodParameters())).isPresent();
         assertThat(methodModel.findAttribute(Attributes.runtimeVisibleParameterAnnotations())).isPresent();
         assertThat(methodModel.findAttribute(Attributes.runtimeInvisibleParameterAnnotations())).isPresent();
+    }
+
+    @Test
+    void testAnnotationsKeepParameterIndices()
+    {
+        Annotation visible = Annotation.of(DescriptorUtils.classDesc(VisibleMarker.class), AnnotationElement.ofString("value", "second"));
+        Annotation invisible = Annotation.of(DescriptorUtils.classDesc(InvisibleMarker.class));
+        Parameter first = arg("first", int.class).addInvisibleAnnotation(invisible);
+        Parameter second = arg("second", int.class).addAnnotation(visible);
+        ClassDefinition definition = ClassDefinition.define(generatedType("SeparateAnnotations"));
+        definition.method("sum", int.class, first, second).access(STATIC).body().ret(first.add(second));
+
+        CompiledClass compiled = ClassCompiler.forTarget(CompilationTarget.forLookup(MethodHandles.lookup())).compileClass(definition.build());
+        MethodModel method = ClassFile.of().parse(compiled.classfile()).methods().getFirst();
+        assertThat(method.findAttribute(Attributes.runtimeVisibleParameterAnnotations()).orElseThrow().parameterAnnotations())
+                .containsExactly(List.of(), List.of(visible));
+        assertThat(method.findAttribute(Attributes.runtimeInvisibleParameterAnnotations()).orElseThrow().parameterAnnotations())
+                .containsExactly(List.of(invisible), List.of());
+    }
+
+    @Test
+    void testInvalidParameterFlagsInImmutableModel()
+    {
+        ClassDesc owner = generatedType("InvalidFlags");
+        Parameter input = arg("input", int.class);
+        MethodDefinition.Model method = new MethodDefinition.Model(
+                owner,
+                Set.of(PUBLIC, STATIC),
+                "identity",
+                MethodTypeDesc.ofDescriptor("(I)I"),
+                List.of(input),
+                List.of(new Parameter.Metadata(input, Set.of(PUBLIC), List.of(), List.of())),
+                Optional.empty(),
+                Optional.of(CodeBlock.block(input.ret())),
+                List.of(),
+                Optional.empty(),
+                Optional.empty(),
+                List.of(),
+                List.of());
+        ClassModel definition = new ClassModel(
+                Set.of(PUBLIC),
+                owner,
+                ClassDesc.of("java.lang.Object"),
+                List.of(),
+                List.of(),
+                List.of(method),
+                ClassKind.CLASS,
+                List.of(),
+                Optional.empty(),
+                Optional.empty(),
+                List.of(),
+                List.of());
+
+        ClassCompiler compiler = ClassCompiler.forTarget(CompilationTarget.forLookup(MethodHandles.lookup()));
+        assertThatThrownBy(() -> compiler.compileClass(definition))
+                .isInstanceOf(CompilationException.class)
+                .hasRootCauseInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
