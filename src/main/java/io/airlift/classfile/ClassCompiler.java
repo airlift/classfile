@@ -31,6 +31,7 @@ import java.lang.classfile.attribute.RuntimeVisibleAnnotationsAttribute;
 import java.lang.classfile.attribute.RuntimeVisibleParameterAnnotationsAttribute;
 import java.lang.classfile.attribute.SignatureAttribute;
 import java.lang.classfile.attribute.SourceFileAttribute;
+import java.lang.classfile.constantpool.InvokeDynamicEntry;
 import java.lang.classfile.instruction.SwitchCase;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDesc;
@@ -438,6 +439,9 @@ public final class ClassCompiler
             });
         }
 
+        // The binding collector can span classes and padding passes. Constant pool
+        // entries can be reused across methods only within this builder.
+        Map<DynamicCallSiteDesc, InvokeDynamicEntry> boundCallSiteEntries = new IdentityHashMap<>();
         for (MethodDefinition.Model method : definition.methods()) {
             builder.withMethod(method.name(), method.methodType(), access(method.access()), methodBuilder -> {
                 method.signature().ifPresent(signature -> methodBuilder.with(SignatureAttribute.of(signature)));
@@ -469,7 +473,7 @@ public final class ClassCompiler
                 }
                 if (method.hasBody()) {
                     int padding = lambdaBoundaryPadding.getOrDefault(new HiddenClassLinkage.MethodReference(method.name(), method.methodType()), 0);
-                    methodBuilder.withCode(code -> emitMethod(definition, method, code, bindings, linkage, padding));
+                    methodBuilder.withCode(code -> emitMethod(definition, method, code, bindings, linkage, boundCallSiteEntries, padding));
                 }
             });
         }
@@ -488,7 +492,14 @@ public final class ClassCompiler
         return RecordComponentInfo.of(component.name(), component.type(), attributes);
     }
 
-    private static void emitMethod(ClassModel definition, MethodDefinition.Model method, CodeBuilder code, BindingCollector bindings, LinkageContext linkage, int jitBoundaryPadding)
+    private static void emitMethod(
+            ClassModel definition,
+            MethodDefinition.Model method,
+            CodeBuilder code,
+            BindingCollector bindings,
+            LinkageContext linkage,
+            Map<DynamicCallSiteDesc, InvokeDynamicEntry> boundCallSiteEntries,
+            int jitBoundaryPadding)
     {
         // There is no public VM annotation for retaining a hidden lambda implementation as an
         // ordinary compilation boundary. Add only the measured padding needed to cross the
@@ -497,7 +508,7 @@ public final class ClassCompiler
         for (int emittedBytes = 0; emittedBytes < jitBoundaryPadding; emittedBytes += 2) {
             code.loadConstant(0).pop();
         }
-        EmitContext context = new EmitContext(definition, method, code, bindings, linkage);
+        EmitContext context = new EmitContext(definition, method, code, bindings, linkage, boundCallSiteEntries);
         emitBlock(method.body(), context, false);
         if (method.isClassInitializer()) {
             code.return_();
@@ -895,7 +906,8 @@ public final class ClassCompiler
     {
         MethodHandle adapted = context.linkage().adapt(invocation, context.method());
         DynamicCallSiteDesc callSite = context.bindings().bindCallSite(invocation, adapted);
-        emitBindingCallSite(callSite, invocation.arguments(), context);
+        emitArguments(invocation.arguments(), callSite.invocationType(), context);
+        context.code().invokedynamic(context.boundCallSite(callSite));
     }
 
     private static void emitPlaceholderHandle(ExpressionNode.PlaceholderHandleInvocation invocation, EmitContext context)
@@ -908,7 +920,8 @@ public final class ClassCompiler
                 context.definition().type());
         int index = context.bindings().bind(invocation.placeholder(), Optional.of(adaptedType));
         DynamicCallSiteDesc callSite = bindingCallSite(index, invocation.methodType(), originalType, adaptedType);
-        emitBindingCallSite(callSite, invocation.arguments(), context);
+        emitArguments(invocation.arguments(), callSite.invocationType(), context);
+        context.code().invokedynamic(callSite);
     }
 
     private static void emitBindingConstant(int index, ClassDesc type, EmitContext context)
@@ -920,12 +933,6 @@ public final class ClassCompiler
     {
         MethodTypeDesc callSiteType = adaptedType.equals(originalType) ? descriptor : DescriptorUtils.methodType(adaptedType);
         return DynamicCallSiteDesc.of(BootstrapDescriptors.bindingCallSite(), "binding", callSiteType, index);
-    }
-
-    private static void emitBindingCallSite(DynamicCallSiteDesc callSite, List<BytecodeExpression> arguments, EmitContext context)
-    {
-        emitArguments(arguments, callSite.invocationType(), context);
-        context.code().invokedynamic(callSite);
     }
 
     private static void emitExpressionInto(BytecodeExpression expression, Variable target, EmitContext context)
@@ -1852,6 +1859,7 @@ public final class ClassCompiler
         private final MethodDefinition.Model method;
         private final CodeBuilder code;
         private final BindingCollector bindingCollector;
+        private final Map<DynamicCallSiteDesc, InvokeDynamicEntry> boundCallSiteEntries;
         private final LinkageContext linkage;
         private final Map<LocalValue, LocalBinding> bindings;
         private final ArrayDeque<List<LocalValue>> scopes = new ArrayDeque<>(1);
@@ -1865,12 +1873,19 @@ public final class ClassCompiler
         private Map<Object, LoopLabels> loops;
         private int finalizerDepth;
 
-        private EmitContext(ClassModel definition, MethodDefinition.Model method, CodeBuilder code, BindingCollector bindings, LinkageContext linkage)
+        private EmitContext(
+                ClassModel definition,
+                MethodDefinition.Model method,
+                CodeBuilder code,
+                BindingCollector bindingCollector,
+                LinkageContext linkage,
+                Map<DynamicCallSiteDesc, InvokeDynamicEntry> boundCallSiteEntries)
         {
             this.definition = requireNonNull(definition, "definition is null");
             this.method = requireNonNull(method, "method is null");
             this.code = code;
-            this.bindingCollector = bindings;
+            this.bindingCollector = bindingCollector;
+            this.boundCallSiteEntries = boundCallSiteEntries;
             this.linkage = linkage;
             this.bindings = new IdentityHashMap<>(method.parameters().size() + 1);
             if (!method.isStatic()) {
@@ -1933,6 +1948,11 @@ public final class ClassCompiler
         private LinkageContext linkage()
         {
             return linkage;
+        }
+
+        private InvokeDynamicEntry boundCallSite(DynamicCallSiteDesc descriptor)
+        {
+            return boundCallSiteEntries.computeIfAbsent(descriptor, code.constantPool()::invokeDynamicEntry);
         }
 
         private void enterScope()
