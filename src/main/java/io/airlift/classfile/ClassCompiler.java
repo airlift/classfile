@@ -301,7 +301,7 @@ public final class ClassCompiler
             boolean measureFinalClass = hasLowerHardMethodLimit();
             Optional<CompilationReport.ClassInfo> classInfo = Optional.empty();
             if (!lambdaImplementations.isEmpty() && policy.frequentInlineSize() < policy.targetMethodCodeLimit()) {
-                CompilationReport.ClassInfo unpadded = CompilationReport.measure(classFile, definition.type(), classfile);
+                CompilationReport.ClassInfo unpadded = CompilationReport.measure(classFile, definition, classfile);
                 Map<HiddenClassLinkage.MethodReference, Integer> padding = lambdaBoundaryPadding(unpadded, lambdaImplementations);
                 if (!padding.isEmpty()) {
                     classfile = buildClassfile(definition, bindings, classFile, linkage, padding);
@@ -311,7 +311,7 @@ public final class ClassCompiler
                 }
             }
             if (measureFinalClass && classInfo.isEmpty()) {
-                classInfo = Optional.of(CompilationReport.measure(classFile, definition.type(), classfile));
+                classInfo = Optional.of(CompilationReport.measure(classFile, definition, classfile));
             }
             return new EmittedClass(classfile, classDataTypes, bindings.lambdaFactoryRequired(), classInfo);
         }
