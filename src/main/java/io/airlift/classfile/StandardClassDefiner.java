@@ -258,10 +258,10 @@ public final class StandardClassDefiner
         }
 
         /// Configures a loader for non-generated dependencies that must retain identity from a
-        /// plugin or overlay environment. Pending classes owned by this definer are resolved
-        /// first, followed by this override loader and then normal parent delegation. The
-        /// dedicated generated loader continues to define and own generated classes and their
-        /// runtime data.
+        /// plugin or overlay environment. Lookup resolves pending classes owned by this definer
+        /// first, then this library's [RuntimeBootstraps], then this override loader if
+        /// configured, and finally normal parent delegation. The dedicated generated loader
+        /// continues to define and own generated classes and their runtime data.
         public Builder overrideLoader(ClassLoader overrideLoader)
         {
             if (overrideLoaderSet) {
@@ -404,6 +404,12 @@ public final class StandardClassDefiner
                     if (loaded == null && pending.containsKey(name)) {
                         loaded = findClass(name);
                     }
+                }
+                // Resolve this library's RuntimeBootstraps before both overrideLoader and parent
+                // delegation: even without an override loader, the parent may supply a different
+                // copy of RuntimeBootstraps (or omit it) that cannot read this loader's runtime data.
+                if (loaded == null && name.equals(RuntimeBootstraps.class.getName())) {
+                    loaded = RuntimeBootstraps.class;
                 }
                 if (loaded == null && overrideLoader != null) {
                     try {
