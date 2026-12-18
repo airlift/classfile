@@ -16,6 +16,7 @@ package io.airlift.classfile;
 import org.junit.jupiter.api.Test;
 
 import java.lang.classfile.ClassFile;
+import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.DirectMethodHandleDesc;
 import java.lang.constant.DynamicCallSiteDesc;
@@ -34,6 +35,7 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -886,6 +888,84 @@ class TestCompiledUnit
         assertThatThrownBy(() -> Placeholder.of(" ", Object.class))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("name is blank");
+        assertThatThrownBy(() -> Placeholder.of("voidValue", void.class))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("type is void");
+    }
+
+    @Test
+    void testPrimitivePlaceholdersBindWithoutUnboxing()
+            throws Exception
+    {
+        Placeholder<Boolean> booleanValue = Placeholder.of("booleanValue", boolean.class);
+        Placeholder<Byte> byteValue = Placeholder.of("byteValue", byte.class);
+        Placeholder<Character> charValue = Placeholder.of("charValue", char.class);
+        Placeholder<Short> shortValue = Placeholder.of("shortValue", short.class);
+        Placeholder<Integer> intValue = Placeholder.of("intValue", int.class);
+        Placeholder<Long> longValue = Placeholder.of("longValue", long.class);
+        Placeholder<Float> floatValue = Placeholder.of("floatValue", float.class);
+        Placeholder<Double> doubleValue = Placeholder.of("doubleValue", double.class);
+
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedPrimitivePlaceholders" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        definition.method("booleanValue", boolean.class).access(PUBLIC, STATIC).body().ret(placeholder(booleanValue));
+        definition.method("byteValue", byte.class).access(PUBLIC, STATIC).body().ret(placeholder(byteValue));
+        definition.method("charValue", char.class).access(PUBLIC, STATIC).body().ret(placeholder(charValue));
+        definition.method("shortValue", short.class).access(PUBLIC, STATIC).body().ret(placeholder(shortValue));
+        definition.method("intValue", int.class).access(PUBLIC, STATIC).body().ret(placeholder(intValue));
+        definition.method("longValue", long.class).access(PUBLIC, STATIC).body().ret(placeholder(longValue));
+        definition.method("floatValue", float.class).access(PUBLIC, STATIC).body().ret(placeholder(floatValue));
+        definition.method("doubleValue", double.class).access(PUBLIC, STATIC).body().ret(placeholder(doubleValue));
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(definition.build());
+
+        java.lang.classfile.ClassModel parsed = ClassFile.of().parse(unit.classfile(type));
+        assertThat(parsed.methods().stream()
+                .flatMap(method -> method.code().stream())
+                .flatMap(code -> code.elementList().stream())
+                .toList())
+                .noneMatch(InvokeInstruction.class::isInstance);
+
+        Map<Placeholder<?>, Object> firstValues = Map.of(
+                booleanValue, true,
+                byteValue, (byte) 7,
+                charValue, 'A',
+                shortValue, (short) 300,
+                intValue, 42,
+                longValue, 123_456_789_012L,
+                floatValue, 1.5f,
+                doubleValue, 2.25d);
+        assertPrimitivePlaceholderValues(definer.defineUnit(unit.bind(firstValues)).primaryClass(), firstValues);
+
+        Map<Placeholder<?>, Object> secondValues = Map.of(
+                booleanValue, false,
+                byteValue, (byte) -5,
+                charValue, 'Z',
+                shortValue, (short) -12,
+                intValue, -99,
+                longValue, -987_654_321_098L,
+                floatValue, -3.25f,
+                doubleValue, -4.5d);
+        assertPrimitivePlaceholderValues(definer.defineUnit(unit.bind(secondValues)).primaryClass(), secondValues);
+
+        Map<Placeholder<?>, Object> wrongWrapper = new HashMap<>(firstValues);
+        wrongWrapper.put(longValue, 42);
+        assertThatThrownBy(() -> unit.bind(wrongWrapper))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Value of type java.lang.Integer cannot fill placeholder(longValue: long); expected java.lang.Long");
+
+        StandardClassDefiner standardDefiner = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        CompiledUnit nominalUnit = ClassCompiler.forTarget(standardDefiner.compilationTarget()).compileUnit(definition.build());
+        assertPrimitivePlaceholderValues(standardDefiner.defineUnit(nominalUnit.bind(firstValues)).primaryClass(), firstValues);
+    }
+
+    private static void assertPrimitivePlaceholderValues(Class<?> generated, Map<Placeholder<?>, Object> expectedValues)
+            throws ReflectiveOperationException
+    {
+        for (Map.Entry<Placeholder<?>, Object> entry : expectedValues.entrySet()) {
+            assertThat(generated.getMethod(entry.getKey().name()).invoke(null)).isEqualTo(entry.getValue());
+        }
     }
 
     @Test

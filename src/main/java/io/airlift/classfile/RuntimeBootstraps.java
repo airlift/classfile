@@ -41,7 +41,8 @@ public final class RuntimeBootstraps
         requireNonNull(name, "name is null");
         requireNonNull(type, "type is null");
 
-        return type.cast(runtimeData(lookup).binding(index));
+        Class<?> valueType = type.isPrimitive() ? DescriptorUtils.boxedClass(type) : type;
+        return valueType.cast(runtimeData(lookup).binding(index));
     }
 
     public static CallSite bindingCallSite(MethodHandles.Lookup lookup, String name, MethodType callSiteType, int index)
