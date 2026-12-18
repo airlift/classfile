@@ -52,8 +52,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
-import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -636,17 +636,23 @@ public final class ClassCompiler
     private static void emitIf(IfStatement statement, EmitContext context)
     {
         Label falseLabel = context.code().newLabel();
-        Label end = context.code().newLabel();
         emitBranch(statement.condition(), false, falseLabel, context);
         emitBlock(statement.ifTrue(), context, true);
-        if (!statement.ifFalse().isEmpty()) {
-            context.code().goto_(end);
+        if (statement.ifFalse().isEmpty()) {
+            context.code().labelBinding(falseLabel);
         }
-        context.code().labelBinding(falseLabel);
-        if (!statement.ifFalse().isEmpty()) {
+        else if (!ModelValidator.canCompleteNormally(statement.ifTrue())) {
+            context.code().labelBinding(falseLabel);
+            emitBlock(statement.ifFalse(), context, true);
+        }
+        else {
+            Label end = context.code().newLabel();
+            context.code().goto_(end).labelBinding(falseLabel);
             emitBlock(statement.ifFalse(), context, true);
             context.code().labelBinding(end);
         }
+        // Even a jump in dead code must target an instruction. An empty else or
+        // the exit of a nested loop can otherwise point past the method.
         context.code().nop();
     }
 
@@ -826,7 +832,7 @@ public final class ClassCompiler
     {
         switch (expression) {
             case LocalValue local -> context.load(local);
-            case CoreExpression core -> emitNode(core.node(), context);
+            case CoreExpression core -> emitNode(core, context);
             case SyntheticExpression synthetic -> {
                 ExpressionPlan plan = synthetic.expansion(ExpansionContext.INSTANCE);
                 context.enterScope();
@@ -847,12 +853,18 @@ public final class ClassCompiler
     }
 
     // Keep this evaluation order in sync with MethodFlow.evaluateStep and ScopeValidator.pushChildren in ModelValidator.
-    private static void emitNode(ExpressionNode node, EmitContext context)
+    private static void emitNode(CoreExpression expression, EmitContext context)
     {
-        switch (node) {
+        switch (expression.node()) {
             case ExpressionNode.Constant constant -> emitConstant(constant, context);
-            case ExpressionNode.Binary binary -> emitBinary(binary, context);
-            case ExpressionNode.Unary unary -> emitUnary(unary, context);
+            case ExpressionNode.Binary binary when ModelValidator.isLogical(binary) || isComparison(binary.operator()) -> emitBooleanResult(expression, !binary.operator().equals("&&"), context);
+            case ExpressionNode.Binary binary -> {
+                emitExpression(binary.left(), context);
+                emitExpression(binary.right(), context);
+                emitBinaryInstruction(binary.operator(), kind(binary.left().type()), context.code());
+            }
+            case ExpressionNode.Unary unary when unary.prefix().equals("!") -> emitBooleanResult(expression, true, context);
+            case ExpressionNode.Unary unary -> emitNegate(unary, context);
             case ExpressionNode.Cast cast -> emitCast(cast, context);
             case ExpressionNode.InstanceOf instanceOf -> {
                 emitExpression(instanceOf.value(), context);
@@ -1177,20 +1189,6 @@ public final class ClassCompiler
         }
     }
 
-    private static void emitBinary(ExpressionNode.Binary binary, EmitContext context)
-    {
-        switch (binary.operator()) {
-            case "&&" -> emitLogicalAnd(binary, context);
-            case "||" -> emitLogicalOr(binary, context);
-            case "<", "<=", ">", ">=", "==", "!=" -> emitComparison(binary, context);
-            default -> {
-                emitExpression(binary.left(), context);
-                emitExpression(binary.right(), context);
-                emitBinaryInstruction(binary.operator(), kind(binary.left().type()), context.code());
-            }
-        }
-    }
-
     private static void emitBinaryInstruction(String operator, TypeKind kind, CodeBuilder code)
     {
         switch (operator) {
@@ -1209,15 +1207,8 @@ public final class ClassCompiler
         }
     }
 
-    private static void emitUnary(ExpressionNode.Unary unary, EmitContext context)
+    private static void emitNegate(ExpressionNode.Unary unary, EmitContext context)
     {
-        if (unary.prefix().equals("!")) {
-            emitBooleanResult(context, trueLabel -> {
-                emitExpression(unary.value(), context);
-                context.code().ifeq(trueLabel);
-            });
-            return;
-        }
         emitExpression(unary.value(), context);
         switch (kind(unary.type())) {
             case INT -> context.code().ineg();
@@ -1393,94 +1384,68 @@ public final class ClassCompiler
         }
     }
 
-    private static void emitLogicalAnd(ExpressionNode.Binary binary, EmitContext context)
+    // A chain of short circuits needs just one pair of boolean constants, at the point where
+    // the result becomes a value. Branch on the short-circuit outcome to share the same target.
+    private static void emitBooleanResult(BytecodeExpression condition, boolean branchOnTrue, EmitContext context)
     {
-        Label falseLabel = context.code().newLabel();
+        Label target = context.code().newLabel();
         Label end = context.code().newLabel();
-        emitExpression(binary.left(), context);
-        context.code().ifeq(falseLabel);
-        emitExpression(binary.right(), context);
-        context.code().ifeq(falseLabel).loadConstant(1).goto_(end).labelBinding(falseLabel).loadConstant(0).labelBinding(end);
+        emitBranch(condition, branchOnTrue, target, true, context);
+        context.code().loadConstant(branchOnTrue ? 0 : 1).goto_(end)
+                .labelBinding(target).loadConstant(branchOnTrue ? 1 : 0).labelBinding(end);
     }
 
-    private static void emitLogicalOr(ExpressionNode.Binary binary, EmitContext context)
-    {
-        Label trueLabel = context.code().newLabel();
-        Label end = context.code().newLabel();
-        emitExpression(binary.left(), context);
-        context.code().ifne(trueLabel);
-        emitExpression(binary.right(), context);
-        context.code().ifne(trueLabel).loadConstant(0).goto_(end).labelBinding(trueLabel).loadConstant(1).labelBinding(end);
-    }
-
-    private static void emitComparison(ExpressionNode.Binary binary, EmitContext context)
-    {
-        emitBooleanResult(context, trueLabel -> {
-            emitExpression(binary.left(), context);
-            emitExpression(binary.right(), context);
-            emitComparisonBranch(binary.operator(), binary.left().type(), trueLabel, context.code());
-        });
-    }
-
-    // Keep this branch folding in sync with MethodFlow.branchStep and ScopeValidator.pushChildren in ModelValidator.
     private static void emitBranch(BytecodeExpression condition, boolean branchOnTrue, Label target, EmitContext context)
+    {
+        emitBranch(condition, branchOnTrue, target, false, context);
+    }
+
+    // Keep this in sync with MethodFlow.branchStep and ScopeValidator.pushChildren.
+    // In a value context validation assumes both paths of a literal condition and
+    // both operands of a null comparison, even though we branch to produce the value.
+    private static void emitBranch(BytecodeExpression condition, boolean branchOnTrue, Label target, boolean valueContext, EmitContext context)
     {
         if (condition instanceof CoreExpression core) {
             switch (core.node()) {
-                case ExpressionNode.Constant constant when constant.value() instanceof Boolean value -> {
+                case ExpressionNode.Constant constant when !valueContext && constant.value() instanceof Boolean value -> {
                     if (value == branchOnTrue) {
                         context.code().goto_(target);
                     }
                     return;
                 }
                 case ExpressionNode.Unary unary when unary.prefix().equals("!") -> {
-                    emitBranch(unary.value(), !branchOnTrue, target, context);
+                    emitBranch(unary.value(), !branchOnTrue, target, valueContext, context);
                     return;
                 }
-                case ExpressionNode.Binary binary when binary.operator().equals("&&") -> {
-                    if (!branchOnTrue) {
-                        emitBranch(binary.left(), false, target, context);
-                        emitBranch(binary.right(), false, target, context);
+                case ExpressionNode.Binary binary when ModelValidator.isLogical(binary) -> {
+                    boolean stopsOnTrue = binary.operator().equals("||");
+                    if (stopsOnTrue == branchOnTrue) {
+                        emitBranch(binary.left(), branchOnTrue, target, valueContext, context);
+                        emitBranch(binary.right(), branchOnTrue, target, valueContext, context);
                     }
                     else {
-                        Label falseLabel = context.code().newLabel();
-                        emitBranch(binary.left(), false, falseLabel, context);
-                        emitBranch(binary.right(), true, target, context);
-                        context.code().labelBinding(falseLabel);
-                    }
-                    return;
-                }
-                case ExpressionNode.Binary binary when binary.operator().equals("||") -> {
-                    if (branchOnTrue) {
-                        emitBranch(binary.left(), true, target, context);
-                        emitBranch(binary.right(), true, target, context);
-                    }
-                    else {
-                        Label trueLabel = context.code().newLabel();
-                        emitBranch(binary.left(), true, trueLabel, context);
-                        emitBranch(binary.right(), false, target, context);
-                        context.code().labelBinding(trueLabel);
+                        Label skipRight = context.code().newLabel();
+                        emitBranch(binary.left(), stopsOnTrue, skipRight, valueContext, context);
+                        emitBranch(binary.right(), branchOnTrue, target, valueContext, context);
+                        context.code().labelBinding(skipRight);
                     }
                     return;
                 }
                 case ExpressionNode.Binary binary when isComparison(binary.operator()) -> {
-                    if (emitNullComparisonBranch(binary, branchOnTrue, target, context)) {
+                    if (!valueContext && emitNullComparisonBranch(binary, branchOnTrue, target, context)) {
                         return;
                     }
                     emitExpression(binary.left(), context);
+                    String operator = branchOnTrue ? binary.operator() : negateComparison(binary.operator());
+                    // A right-hand zero changes neither the paths nor the stack
+                    // beneath any other operand, even in a value context.
+                    OptionalInt right = intConstant(binary.right());
+                    if (right.isPresent() && right.orElseThrow() == 0) {
+                        branchZero(operator, target, context.code());
+                        return;
+                    }
                     emitExpression(binary.right(), context);
-                    emitComparisonConditionBranch(binary.operator(), binary.left().type(), branchOnTrue, target, context.code());
-                    return;
-                }
-                case ExpressionNode.InstanceOf instanceOf -> {
-                    emitExpression(instanceOf.value(), context);
-                    context.code().instanceOf(instanceOf.testType());
-                    if (branchOnTrue) {
-                        context.code().ifne(target);
-                    }
-                    else {
-                        context.code().ifeq(target);
-                    }
+                    emitComparisonBranch(binary, operator, target, context.code());
                     return;
                 }
                 default -> {}
@@ -1518,6 +1483,16 @@ public final class ClassCompiler
         return true;
     }
 
+    private static OptionalInt intConstant(BytecodeExpression expression)
+    {
+        if (expression instanceof CoreExpression core &&
+                core.node() instanceof ExpressionNode.Constant constant &&
+                constant.value() instanceof Integer value) {
+            return OptionalInt.of(value);
+        }
+        return OptionalInt.empty();
+    }
+
     static boolean isNullConstant(BytecodeExpression expression)
     {
         return expression instanceof CoreExpression core &&
@@ -1546,9 +1521,9 @@ public final class ClassCompiler
         };
     }
 
-    private static void emitComparisonBranch(String operator, ClassDesc type, Label target, CodeBuilder code)
+    private static void emitComparisonBranch(ExpressionNode.Binary binary, String operator, Label target, CodeBuilder code)
     {
-        TypeKind kind = kind(type);
+        TypeKind kind = kind(binary.left().type());
         if (kind == REFERENCE) {
             switch (operator) {
                 case "==" -> code.if_acmpeq(target);
@@ -1563,7 +1538,8 @@ public final class ClassCompiler
             return;
         }
         if (kind == FLOAT || kind == DOUBLE) {
-            boolean greaterForm = operator.equals(">") || operator.equals(">=");
+            // Select the NaN result from the authored comparison, even when branching on false.
+            boolean greaterForm = binary.operator().equals(">") || binary.operator().equals(">=");
             if (kind == FLOAT) {
                 if (greaterForm) {
                     code.fcmpl();
@@ -1592,35 +1568,6 @@ public final class ClassCompiler
         }
     }
 
-    private static void emitComparisonConditionBranch(String operator, ClassDesc type, boolean branchOnTrue, Label target, CodeBuilder code)
-    {
-        TypeKind kind = kind(type);
-        if (kind != FLOAT && kind != DOUBLE) {
-            emitComparisonBranch(branchOnTrue ? operator : negateComparison(operator), type, target, code);
-            return;
-        }
-
-        // Preserve the comparison form selected for the authored operator. In particular, NaN must
-        // branch to the false path for every ordered comparison; merely negating the operator would
-        // also reverse fcmpg/fcmpl (or dcmpg/dcmpl) and produce the wrong result for NaN.
-        boolean greaterForm = operator.equals(">") || operator.equals(">=");
-        if (kind == FLOAT) {
-            if (greaterForm) {
-                code.fcmpl();
-            }
-            else {
-                code.fcmpg();
-            }
-        }
-        else if (greaterForm) {
-            code.dcmpl();
-        }
-        else {
-            code.dcmpg();
-        }
-        branchZero(branchOnTrue ? operator : negateComparison(operator), target, code);
-    }
-
     private static void branchZero(String operator, Label target, CodeBuilder code)
     {
         switch (operator) {
@@ -1632,14 +1579,6 @@ public final class ClassCompiler
             case "!=" -> code.ifne(target);
             default -> throw new CompilationException("Unsupported comparison: " + operator);
         }
-    }
-
-    private static void emitBooleanResult(EmitContext context, Consumer<Label> branchToTrue)
-    {
-        Label trueLabel = context.code().newLabel();
-        Label end = context.code().newLabel();
-        branchToTrue.accept(trueLabel);
-        context.code().loadConstant(0).goto_(end).labelBinding(trueLabel).loadConstant(1).labelBinding(end);
     }
 
     private static void emitArguments(List<BytecodeExpression> arguments, MethodTypeDesc methodType, EmitContext context)

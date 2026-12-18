@@ -1569,10 +1569,9 @@ final class ModelValidator
             operandsBelow = enclosingOperandsBelow;
         }
 
-        // Follows the emitter's evaluation order: a child is stacked when the code the emitter places
-        // before it leaves a value on the operand stack. A child is a condition when the emitter
-        // branches on it instead of pushing its value, as it does through the negations and short
-        // circuits of a condition.
+        // A child is stacked when code emitted before it leaves a value beneath it.
+        // Both logical values and conditions use branches. Only a condition folds literal
+        // paths and skips loading null in comparisons, including through !, && and ||.
         private void pushChildren(CoreExpression core, boolean stacked, boolean condition)
         {
             boolean firstStacked = stacked;

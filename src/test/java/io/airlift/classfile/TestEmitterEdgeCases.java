@@ -17,11 +17,16 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.classfile.Attributes;
 import java.lang.classfile.ClassFile;
+import java.lang.classfile.Instruction;
+import java.lang.classfile.Opcode;
 import java.lang.classfile.attribute.CodeAttribute;
 import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Method;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static io.airlift.classfile.BytecodeExpressions.constantDouble;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
 import static io.airlift.classfile.BytecodeExpressions.constantString;
 import static io.airlift.classfile.BytecodeExpressions.constantTrue;
@@ -47,6 +52,97 @@ class TestEmitterEdgeCases
                 .ret(left.cast(double.class).add(right));
 
         assertThat(code(compile(definition), "sum").maxLocals()).isEqualTo(3);
+    }
+
+    @Test
+    void testTerminalIfWithDeadStatementsAfterReturn()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = generatedClass("TerminalIf");
+        Parameter flag = Parameter.arg("flag", boolean.class);
+        MethodDefinition method = definition.method("choose", int.class, flag).access(PUBLIC, STATIC);
+        Variable value = method.body().declare("value", constantInt(7));
+        method.body().append(IfStatement.builder()
+                .condition(flag)
+                .then(CodeBlock.block(value.ret(), value.set(constantInt(8))))
+                .otherwise(constantInt(9).ret())
+                .build());
+
+        Method choose = define(definition.build()).getMethod("choose", boolean.class);
+        assertThat(choose.invoke(null, true)).isEqualTo(7);
+        assertThat(choose.invoke(null, false)).isEqualTo(9);
+    }
+
+    @Test
+    void testTerminalIfWithDeadLoopInElse()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = generatedClass("TerminalIfLoop");
+        Parameter flag = Parameter.arg("flag", boolean.class);
+        MethodDefinition method = definition.method("choose", int.class, flag).access(PUBLIC, STATIC);
+        Variable value = method.body().declare("value", constantInt(7));
+        method.body().append(IfStatement.builder()
+                .condition(flag)
+                .then(value.ret())
+                .otherwise(CodeBlock.block(
+                        constantInt(9).ret(),
+                        WhileLoop.builder().condition(flag).body(value.set(constantInt(8))).build()))
+                .build());
+
+        Method choose = define(definition.build()).getMethod("choose", boolean.class);
+        assertThat(choose.invoke(null, true)).isEqualTo(7);
+        assertThat(choose.invoke(null, false)).isEqualTo(9);
+    }
+
+    @Test
+    void testTerminalIfWithEmptyNestedElse()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = generatedClass("TerminalIfEmpty");
+        Parameter flag = Parameter.arg("flag", boolean.class);
+        definition.method("choose", int.class, flag).access(PUBLIC, STATIC).body()
+                .append(IfStatement.builder()
+                        .condition(constantTrue().or(flag))
+                        .then(constantInt(7).ret())
+                        .otherwise(CodeBlock.block(CodeBlock.block()))
+                        .build());
+
+        Method choose = define(definition.build()).getMethod("choose", boolean.class);
+        assertThat(choose.invoke(null, false)).isEqualTo(7);
+    }
+
+    @Test
+    void testIntegerEqualityWithZeroUsesSingleOperandBranch()
+    {
+        ClassDefinition definition = generatedClass("CompareWithZero");
+        Parameter input = Parameter.arg("input", int.class);
+        definition.method("isZero", boolean.class, input).access(PUBLIC, STATIC).body()
+                .ret(input.equal(constantInt(0)));
+
+        assertThat(opcodes(code(compile(definition), "isZero")))
+                .contains(Opcode.IFEQ)
+                .doesNotContain(Opcode.IF_ICMPEQ);
+    }
+
+    @Test
+    void testBooleanValueSharesShortCircuitBranches()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = generatedClass("ShortCircuit");
+        Parameter divisor = Parameter.arg("divisor", int.class);
+        Parameter threshold = Parameter.arg("threshold", double.class);
+        definition.method("matches", boolean.class, divisor, threshold).access(PUBLIC, STATIC).body()
+                .ret(divisor.equal(constantInt(2))
+                        .or(constantInt(10).divide(divisor.subtract(constantInt(2))).greaterThan(constantInt(2))
+                                .and(threshold.lessThan(constantDouble(1)).not())));
+
+        CompiledClass compiled = compile(definition);
+        assertThat(opcodes(code(compiled, "matches"))).containsOnlyOnce(Opcode.ICONST_0, Opcode.ICONST_1);
+        Method matches = define(compiled).getMethod("matches", int.class, double.class);
+        assertThat(matches.invoke(null, 2, 0.0)).isEqualTo(true);
+        assertThat(matches.invoke(null, -1, 2.0)).isEqualTo(false);
+        assertThat(matches.invoke(null, 4, 0.5)).isEqualTo(false);
+        assertThat(matches.invoke(null, 4, Double.NaN)).isEqualTo(true);
     }
 
     @Test
@@ -178,11 +274,23 @@ class TestEmitterEdgeCases
                 .orElseThrow();
     }
 
+    private static List<Opcode> opcodes(CodeAttribute code)
+    {
+        return code.elementStream()
+                .filter(Instruction.class::isInstance)
+                .map(Instruction.class::cast)
+                .map(Instruction::opcode)
+                .toList();
+    }
+
     private static Class<?> define(ClassModel definition)
     {
-        MethodHandles.Lookup lookup = MethodHandles.lookup();
-        CompiledClass compiledClass = ClassCompiler.forTarget(CompilationTarget.forLookup(lookup)).compileClass(definition);
-        return defineHidden(lookup, compiledClass).lookupClass();
+        return define(ClassCompiler.forTarget(CompilationTarget.forLookup(MethodHandles.lookup())).compileClass(definition));
+    }
+
+    private static Class<?> define(CompiledClass compiled)
+    {
+        return defineHidden(MethodHandles.lookup(), compiled).lookupClass();
     }
 
     public static final class WidenedConstructor
