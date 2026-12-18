@@ -13,18 +13,20 @@
  */
 package io.airlift.classfile;
 
+import java.io.Serializable;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.DynamicCallSiteDesc;
 import java.lang.constant.DynamicConstantDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 
 import static io.airlift.classfile.DescriptorUtils.boxedType;
 import static io.airlift.classfile.DescriptorUtils.classDesc;
@@ -35,6 +37,7 @@ import static io.airlift.classfile.DescriptorUtils.isNumeric;
 import static io.airlift.classfile.DescriptorUtils.isReference;
 import static io.airlift.classfile.DescriptorUtils.methodType;
 import static io.airlift.classfile.DescriptorUtils.quote;
+import static io.airlift.classfile.Identity.different;
 import static java.lang.constant.ConstantDescs.CD_Class;
 import static java.lang.constant.ConstantDescs.CD_Object;
 import static java.lang.constant.ConstantDescs.CD_String;
@@ -506,20 +509,63 @@ public final class BytecodeExpressions
         return newInstance(classDesc(constructor.getDeclaringClass()), methodType(constructor), arguments);
     }
 
+    /// Invokes a public constructor of `type` selected from the argument expression types.
+    ///
+    /// An exact descriptor match wins. Otherwise, candidate constructors are checked against the
+    /// argument types (resolving reference arguments through `type`'s class loader, then the
+    /// parameter type's class loader if different, and finally this library's loader for boot and
+    /// platform JDK owners). Constructors that apply without primitive narrowing are considered
+    /// before those that require narrowing; within each phase, if any candidate's compatibility
+    /// cannot be determined because an argument type cannot be loaded, or if no single compatible
+    /// constructor is more specific than all others (by parameter assignability, without boxing or
+    /// varargs), this method throws [IllegalArgumentException]. Use
+    /// [#newInstance(Constructor,BytecodeExpression...)] or
+    /// [#newInstance(ClassDesc,MethodTypeDesc,BytecodeExpression...)] to select a constructor
+    /// explicitly.
     public static BytecodeExpression newInstance(Class<?> type, BytecodeExpression... arguments)
     {
         requireNonNull(type, "type is null");
-        List<Constructor<?>> matches = Arrays.stream(type.getConstructors())
-                .filter(constructor -> constructor.getParameterCount() == arguments.length)
-                .filter(constructor -> parametersAccept(constructor.getParameterTypes(), arguments))
-                .toList();
-        if (matches.size() == 1) {
-            return newInstance(matches.getFirst(), arguments);
+        List<Constructor<?>> exactMatches = new ArrayList<>();
+        List<Constructor<?>> compatibleMatches = new ArrayList<>();
+        List<Constructor<?>> narrowingMatches = new ArrayList<>();
+        boolean hasUnknown = false;
+        boolean hasNarrowingUnknown = false;
+        for (Constructor<?> constructor : type.getConstructors()) {
+            if (constructor.getParameterCount() != arguments.length) {
+                continue;
+            }
+            switch (matchParameters(type, constructor.getParameterTypes(), arguments)) {
+                case EXACT -> exactMatches.add(constructor);
+                case COMPATIBLE -> compatibleMatches.add(constructor);
+                case NARROWING -> narrowingMatches.add(constructor);
+                case UNKNOWN -> hasUnknown = true;
+                case UNKNOWN_NARROWING -> hasNarrowingUnknown = true;
+                case INCOMPATIBLE -> {}
+            }
         }
-        if (matches.isEmpty()) {
+        if (exactMatches.size() == 1) {
+            return newInstance(exactMatches.getFirst(), arguments);
+        }
+        if (exactMatches.size() > 1) {
+            throw new IllegalArgumentException("Constructor is ambiguous for " + type.getName() + "; provide an exact MethodTypeDesc");
+        }
+        if (hasUnknown) {
+            throw new IllegalArgumentException("Cannot determine compatible public constructor for " + type.getName() + "; provide an exact MethodTypeDesc");
+        }
+        if (!compatibleMatches.isEmpty()) {
+            Constructor<?> selected = selectMostSpecific(compatibleMatches)
+                    .orElseThrow(() -> new IllegalArgumentException("Constructor is ambiguous for " + type.getName() + "; provide an exact MethodTypeDesc"));
+            return newInstance(selected, arguments);
+        }
+        if (hasNarrowingUnknown) {
+            throw new IllegalArgumentException("Cannot determine compatible public constructor for " + type.getName() + "; provide an exact MethodTypeDesc");
+        }
+        if (narrowingMatches.isEmpty()) {
             throw new IllegalArgumentException("No compatible public constructor found for " + type.getName() + "; provide an exact MethodTypeDesc");
         }
-        throw new IllegalArgumentException("Constructor is ambiguous for " + type.getName() + "; provide an exact MethodTypeDesc");
+        Constructor<?> selected = selectMostSpecific(narrowingMatches)
+                .orElseThrow(() -> new IllegalArgumentException("Constructor is ambiguous for " + type.getName() + "; provide an exact MethodTypeDesc"));
+        return newInstance(selected, arguments);
     }
 
     public static BytecodeExpression newInstance(ClassDesc type, MethodTypeDesc constructorType, BytecodeExpression... arguments)
@@ -835,32 +881,187 @@ public final class BytecodeExpressions
         }
     }
 
-    private static boolean parametersAccept(Class<?>[] parameterTypes, BytecodeExpression[] arguments)
+    private enum ParameterMatch
     {
+        EXACT,
+        COMPATIBLE,
+        NARROWING,
+        UNKNOWN,
+        INCOMPATIBLE,
+    }
+
+    private enum ConstructorMatch
+    {
+        EXACT,
+        COMPATIBLE,
+        NARROWING,
+        UNKNOWN,
+        UNKNOWN_NARROWING,
+        INCOMPATIBLE,
+    }
+
+    private static ConstructorMatch matchParameters(Class<?> owner, Class<?>[] parameterTypes, BytecodeExpression[] arguments)
+    {
+        boolean exact = true;
+        boolean narrowing = false;
+        boolean unknown = false;
         for (int index = 0; index < parameterTypes.length; index++) {
-            Class<?> parameterType = parameterTypes[index];
-            ClassDesc argumentType = arguments[index].type();
-            if (parameterType.isPrimitive()) {
-                if (!classDesc(parameterType).equals(argumentType) && !(isNarrowInteger(classDesc(parameterType)) && isNarrowInteger(argumentType))) {
-                    return false;
+            switch (matchParameter(owner, parameterTypes[index], arguments[index].type())) {
+                case EXACT -> {}
+                case COMPATIBLE -> exact = false;
+                case NARROWING -> {
+                    exact = false;
+                    narrowing = true;
                 }
-                continue;
-            }
-            if (argumentType.isPrimitive()) {
-                return false;
-            }
-            try {
-                if (!parameterType.isAssignableFrom(argumentType.resolveConstantDesc(MethodHandles.publicLookup()))) {
-                    return false;
+                case UNKNOWN -> {
+                    exact = false;
+                    unknown = true;
                 }
-            }
-            catch (ReflectiveOperationException ignored) {
-                if (!classDesc(parameterType).equals(argumentType)) {
-                    return false;
+                case INCOMPATIBLE -> {
+                    return ConstructorMatch.INCOMPATIBLE;
                 }
             }
         }
+        if (unknown) {
+            return narrowing ? ConstructorMatch.UNKNOWN_NARROWING : ConstructorMatch.UNKNOWN;
+        }
+        if (narrowing) {
+            return ConstructorMatch.NARROWING;
+        }
+        return exact ? ConstructorMatch.EXACT : ConstructorMatch.COMPATIBLE;
+    }
+
+    private static ParameterMatch matchParameter(Class<?> owner, Class<?> parameterType, ClassDesc argumentType)
+    {
+        if (classDesc(parameterType).equals(argumentType)) {
+            return ParameterMatch.EXACT;
+        }
+        if (parameterType.isPrimitive()) {
+            if (!isNarrowInteger(classDesc(parameterType)) || !isNarrowInteger(argumentType)) {
+                return ParameterMatch.INCOMPATIBLE;
+            }
+            return isWideningNarrowInteger(parameterType, argumentType)
+                    ? ParameterMatch.COMPATIBLE
+                    : ParameterMatch.NARROWING;
+        }
+        if (argumentType.isPrimitive()) {
+            return ParameterMatch.INCOMPATIBLE;
+        }
+        // Strip matching array dimensions so array supertype rules and finality checks apply
+        // uniformly at every rank.
+        Class<?> param = parameterType;
+        ClassDesc arg = argumentType;
+        while (param.isArray() && arg.isArray()) {
+            param = param.componentType();
+            arg = arg.componentType();
+        }
+        if (param.isPrimitive() || arg.isPrimitive() || param.isArray()) {
+            return ParameterMatch.INCOMPATIBLE;
+        }
+        if (param == Object.class) {
+            return ParameterMatch.COMPATIBLE;
+        }
+        if (arg.isArray()) {
+            return isArraySupertype(param)
+                    ? ParameterMatch.COMPATIBLE
+                    : ParameterMatch.INCOMPATIBLE;
+        }
+        if (Modifier.isFinal(param.getModifiers())) {
+            return ParameterMatch.INCOMPATIBLE;
+        }
+        Optional<Class<?>> resolvedArgument = resolveArgumentType(owner, param, arg);
+        if (resolvedArgument.isEmpty()) {
+            return ParameterMatch.UNKNOWN;
+        }
+        return param.isAssignableFrom(resolvedArgument.orElseThrow())
+                ? ParameterMatch.COMPATIBLE
+                : ParameterMatch.INCOMPATIBLE;
+    }
+
+    private static boolean isWideningNarrowInteger(Class<?> parameterType, ClassDesc argumentType)
+    {
+        if (parameterType == int.class) {
+            return argumentType.equals(CD_byte) || argumentType.equals(CD_short) || argumentType.equals(CD_char);
+        }
+        if (parameterType == short.class) {
+            return argumentType.equals(CD_byte);
+        }
+        return false;
+    }
+
+    private static boolean isArraySupertype(Class<?> parameterType)
+    {
+        return parameterType == Cloneable.class || parameterType == Serializable.class;
+    }
+
+    private static Optional<Constructor<?>> selectMostSpecific(List<Constructor<?>> candidates)
+    {
+        if (candidates.size() == 1) {
+            return Optional.of(candidates.getFirst());
+        }
+        Constructor<?> best = null;
+        for (Constructor<?> candidate : candidates) {
+            if (isMoreSpecificThanAll(candidate, candidates)) {
+                if (best != null) {
+                    return Optional.empty();
+                }
+                best = candidate;
+            }
+        }
+        return Optional.ofNullable(best);
+    }
+
+    private static boolean isMoreSpecificThanAll(Constructor<?> candidate, List<Constructor<?>> candidates)
+    {
+        Class<?>[] candidateTypes = candidate.getParameterTypes();
+        for (Constructor<?> other : candidates) {
+            if (other.equals(candidate)) {
+                continue;
+            }
+            if (!isAtLeastAsSpecific(candidateTypes, other.getParameterTypes())) {
+                return false;
+            }
+        }
         return true;
+    }
+
+    private static boolean isAtLeastAsSpecific(Class<?>[] candidateTypes, Class<?>[] otherTypes)
+    {
+        // Use Class.isAssignableFrom directly (without JLS primitive widening) so narrow integer
+        // overloads like (byte) and (int) remain ambiguous for a short argument.
+        for (int index = 0; index < candidateTypes.length; index++) {
+            if (!otherTypes[index].isAssignableFrom(candidateTypes[index])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Optional<Class<?>> resolveArgumentType(Class<?> owner, Class<?> parameterType, ClassDesc argumentType)
+    {
+        // Try the constructor owner's loader first, which sees the owner's own types and its
+        // parent-visible dependencies.
+        ClassLoader ownerLoader = owner.getClassLoader();
+        Optional<Class<?>> resolved = DescriptorUtils.resolveClass(argumentType, ownerLoader);
+        if (resolved.isPresent()) {
+            return resolved;
+        }
+        // Fall back to the parameter type's loader for filtering/plugin loaders that hide a
+        // subtype from the owner; skip the bootstrap loader when a non-null owner loader missed.
+        ClassLoader parameterLoader = parameterType.getClassLoader();
+        if (parameterLoader != null && different(parameterLoader, ownerLoader)) {
+            resolved = DescriptorUtils.resolveClass(argumentType, parameterLoader);
+            if (resolved.isPresent()) {
+                return resolved;
+            }
+        }
+        // Boot and platform JDK owners (e.g. RuntimeException, SQLException) cannot see
+        // application subclasses through their own loaders, so fall back to this library's loader.
+        ClassLoader libraryLoader = BytecodeExpressions.class.getClassLoader();
+        if (CompilationTarget.isBootOrPlatformClass(owner) && different(libraryLoader, ownerLoader) && different(libraryLoader, parameterLoader)) {
+            return DescriptorUtils.resolveClass(argumentType, libraryLoader);
+        }
+        return Optional.empty();
     }
 
     static Field publicField(Class<?> owner, String name)
