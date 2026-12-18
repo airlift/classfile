@@ -745,10 +745,10 @@ owns these classes. Holding the resulting classes also keeps that loader alive.
 
 When dependencies must retain class identity from a plugin or overlay environment,
 configure `StandardClassDefiner.Builder.overrideLoader(...)`. The generated loader
-first resolves its own pending generated classes, then asks the override loader for
-non-generated dependencies, and finally uses normal parent delegation. The override
-loader supplies dependency identity; it does not define or own generated classes or
-their runtime data.
+resolves its own pending generated classes first, then this library's
+`RuntimeBootstraps`, then the override loader if configured, and finally normal
+parent delegation. The override loader supplies dependency identity; it does not
+define or own generated classes or their runtime data.
 
 ### Hidden Classes
 

@@ -51,6 +51,7 @@ import java.util.function.Supplier;
 import static io.airlift.classfile.BytecodeExpressions.boundConstant;
 import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
 import static io.airlift.classfile.BytecodeExpressions.classData;
+import static io.airlift.classfile.BytecodeExpressions.constantClass;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
 import static io.airlift.classfile.BytecodeExpressions.constantNull;
 import static io.airlift.classfile.BytecodeExpressions.constantString;
@@ -1698,6 +1699,29 @@ class TestRuntimeDefiners
         assertThat(generated.getName()).isEqualTo(PublicValue.class.getName());
         assertThat(generated).isNotSameAs(PublicValue.class).isNotSameAs(duplicate);
         assertThat(generated.getClassLoader()).isNotSameAs(duplicateClassLoader);
+    }
+
+    @Test
+    void testRuntimeBootstrapsResolveBeforeOverrideLoader()
+            throws Exception
+    {
+        // An override loader that bundles its own copy of this library
+        DuplicateClassLoader overrideLoader = new DuplicateClassLoader();
+        overrideLoader.define(classBytes(RuntimeBootstraps.class));
+        overrideLoader.define(classBytes(RuntimeDataProvider.class));
+        Class<?> duplicateRuntimeData = overrideLoader.define(classBytes(RuntimeData.class));
+
+        String boundValue = new String("bound-value");
+        ClassDefinition definition = ClassDefinition.define(generatedClass("OverrideBootstraps")).access(PUBLIC, FINAL);
+        definition.method("bound", String.class).access(PUBLIC, STATIC).body().ret(boundConstant(boundValue, String.class));
+        definition.method("pluginType", Class.class).access(PUBLIC, STATIC).body().ret(constantClass(RuntimeData.class));
+        Class<?> generated = StandardClassDefiner.builder(ClassLoader.getPlatformClassLoader())
+                .overrideLoader(overrideLoader)
+                .build()
+                .defineClass(definition.build());
+
+        assertThat(generated.getMethod("bound").invoke(null)).isSameAs(boundValue);
+        assertThat(generated.getMethod("pluginType").invoke(null)).isSameAs(duplicateRuntimeData);
     }
 
     @SuppressWarnings("UnusedMethod") // Referenced by a method handle in generated code.
