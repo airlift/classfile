@@ -1021,9 +1021,12 @@ use the variable as the operand.
 
 Linkage validation rejects a value of an unrelated reference type stored, passed, or
 returned where the verifier would reject it, and a catch type that is not a
-`Throwable`, naming the model path instead of a bytecode offset. It checks a value only
-when the value's type is known exactly, such as a constant, cast, field read, or call
-result. The model is built for well-typed code, so it does not support two patterns the
+`Throwable`, naming the model path instead of a bytecode offset. It checks a value's
+declared model type when that type is known exactly, such as a constant, cast, field
+read, or call result, which can be stricter than the JVM verifier (for example, a
+reference cast that `ClassCompiler` elides is validated at its declared model type even
+when no `checkcast` is emitted).
+The model is built for well-typed code, so it does not support two patterns the
 verifier allows. A local holds only values assignable to its declared type, even a
 value that is never used as that type. Reference types must be assignable even in code
 the compiler folds away, such as a branch on a literal condition.

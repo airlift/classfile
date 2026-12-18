@@ -471,6 +471,10 @@ final class LinkageValidator
         /// Returns whether the verifier's type for the value is its model type. A local's verifier
         /// type is the type of the value last stored, which can differ from its declared type, so
         /// a local is never exact.
+        ///
+        /// A reference cast that `ClassCompiler` elides emits no `checkcast`, so the verifier
+        /// sees the operand's type while this validator checks the cast's declared model type,
+        /// which can be stricter than the verifier. See also `ClassCompiler.hasAssignableVerifierType`.
         private boolean isExact(BytecodeExpression expression, int depth)
         {
             if (depth > MAX_EXACT_DEPTH) {
