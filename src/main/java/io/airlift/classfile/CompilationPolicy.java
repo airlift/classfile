@@ -19,6 +19,8 @@ import javax.management.openmbean.CompositeData;
 
 import java.lang.management.ManagementFactory;
 import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.function.Function;
 
 import static java.util.Objects.requireNonNull;
 
@@ -30,7 +32,7 @@ import static java.util.Objects.requireNonNull;
 /// @param frequentInlineSize hot-call-site HotSpot inlining-size guidance, also used to identify
 ///         invocation-dense scoped statement sequences whose complexity can exhaust the optimizer
 /// @param jitThresholdFallback whether the target limit uses a fallback because the JVM threshold
-///         is not observable
+///         is not observable or could not be parsed
 public record CompilationPolicy(
         int hardMethodCodeLimit,
         int targetMethodCodeLimit,
@@ -39,6 +41,11 @@ public record CompilationPolicy(
         boolean jitThresholdFallback)
 {
     static final int JVM_METHOD_CODE_LIMIT = 65_535;
+    // Pre-clamp HugeMethodLimit before multiplying by 9 so long arithmetic cannot overflow.
+    private static final long MAX_UNSCALED_HUGE_METHOD_LIMIT = JVM_METHOD_CODE_LIMIT * 2L;
+    private static final int DEFAULT_HUGE_METHOD_LIMIT = 8_000;
+    private static final int DEFAULT_MAX_INLINE_SIZE = 35;
+    private static final int DEFAULT_FREQUENT_INLINE_SIZE = 325;
 
     public CompilationPolicy
     {
@@ -48,8 +55,8 @@ public record CompilationPolicy(
         requireRange(frequentInlineSize, maxInlineSize, hardMethodCodeLimit, "frequentInlineSize");
     }
 
-    /// Derives a policy from observable HotSpot options, using conservative fallbacks when an
-    /// option is unavailable.
+    /// Derives a policy from observable HotSpot options, clamping values into the valid policy
+    /// range and using conservative fallbacks when an option is unavailable or unparseable.
     public static CompilationPolicy defaults()
     {
         return DefaultsHolder.DEFAULTS;
@@ -57,16 +64,30 @@ public record CompilationPolicy(
 
     private static CompilationPolicy loadDefaults()
     {
-        Optional<String> dontCompileHugeMethods = vmOption("DontCompileHugeMethods");
-        Optional<String> hugeMethodLimit = vmOption("HugeMethodLimit");
-        boolean hugeMethodsDisabled = dontCompileHugeMethods.map(Boolean::parseBoolean).orElse(true);
-        int hugeLimit = hugeMethodLimit.map(Integer::parseInt).orElse(8_000);
-        int target = hugeMethodsDisabled ? Math.max(1, hugeLimit * 9 / 10) : JVM_METHOD_CODE_LIMIT;
+        return loadDefaults(CompilationPolicy::vmOption);
+    }
+
+    static CompilationPolicy loadDefaults(Function<String, Optional<String>> vmOption)
+    {
+        boolean hugeMethodsDisabled = parseOptionBoolean(vmOption.apply("DontCompileHugeMethods")).orElse(true);
+        OptionalLong hugeMethodLimit = parseOptionLong(vmOption.apply("HugeMethodLimit"));
+        long hugeLimit = Math.clamp(hugeMethodLimit.orElse(DEFAULT_HUGE_METHOD_LIMIT), 0L, MAX_UNSCALED_HUGE_METHOD_LIMIT);
+        int target = hugeMethodsDisabled
+                ? Math.clamp(hugeLimit * 9 / 10, 1, JVM_METHOD_CODE_LIMIT)
+                : JVM_METHOD_CODE_LIMIT;
+        int frequentInlineSize = Math.clamp(
+                parseOptionLong(vmOption.apply("FreqInlineSize")).orElse(DEFAULT_FREQUENT_INLINE_SIZE),
+                1,
+                JVM_METHOD_CODE_LIMIT);
+        int maxInlineSize = Math.clamp(
+                parseOptionLong(vmOption.apply("MaxInlineSize")).orElse(DEFAULT_MAX_INLINE_SIZE),
+                1,
+                frequentInlineSize);
         return new CompilationPolicy(
                 JVM_METHOD_CODE_LIMIT,
                 target,
-                vmOption("MaxInlineSize").map(Integer::parseInt).orElse(35),
-                vmOption("FreqInlineSize").map(Integer::parseInt).orElse(325),
+                maxInlineSize,
+                frequentInlineSize,
                 hugeMethodsDisabled && hugeMethodLimit.isEmpty());
     }
 
@@ -91,11 +112,39 @@ public record CompilationPolicy(
                     "getVMOption",
                     new Object[] {name},
                     new String[] {String.class.getName()});
-            return Optional.of((String) option.get("value"));
+            return Optional.ofNullable((String) option.get("value"));
         }
         catch (JMException | RuntimeException | LinkageError e) {
             return Optional.empty();
         }
+    }
+
+    private static OptionalLong parseOptionLong(Optional<String> value)
+    {
+        if (value.isEmpty()) {
+            return OptionalLong.empty();
+        }
+        try {
+            return OptionalLong.of(Long.parseLong(value.orElseThrow()));
+        }
+        catch (NumberFormatException _) {
+            return OptionalLong.empty();
+        }
+    }
+
+    private static Optional<Boolean> parseOptionBoolean(Optional<String> value)
+    {
+        if (value.isEmpty()) {
+            return Optional.empty();
+        }
+        String raw = value.orElseThrow();
+        if (raw.equalsIgnoreCase("true")) {
+            return Optional.of(true);
+        }
+        if (raw.equalsIgnoreCase("false")) {
+            return Optional.of(false);
+        }
+        return Optional.empty();
     }
 
     private static void requireRange(int value, int minimum, int maximum, String name)
