@@ -510,6 +510,20 @@ class TestStructuredControlFlow
             Variable x = body.declare("x", synthetic(blockBuilder().jump(done).build(), constantInt(42)));
             body.mark(done).ret(x);
         });
+        // A for-loop initializer stores a copy even when the source is a local.
+        assertUninitializedRead((body, condition) -> {
+            CodeBlock.Builder initializer = blockBuilder();
+            CodeLabel skip = initializer.label("skip");
+            initializer.append(IfStatement.builder().condition(condition).then(blockBuilder().jump(skip).build()).build());
+            Variable x = initializer.declare("x", condition);
+            initializer.mark(skip);
+            body.append(ForLoop.builder()
+                            .initialize(initializer.build())
+                            .condition(x)
+                            .body(constantInt(1).ret())
+                            .build())
+                    .ret(constantInt(0));
+        });
         // A setup the emitter places as a value block stores a copy of a local instead of aliasing it.
         assertUninitializedRead((body, condition) -> {
             CodeBlock.Builder setup = blockBuilder();

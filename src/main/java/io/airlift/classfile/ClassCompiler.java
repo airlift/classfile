@@ -506,12 +506,16 @@ public final class ClassCompiler
 
     private static void emitBlock(CodeBlock block, EmitContext context, boolean nested)
     {
+        emitBlock(block, context, nested, aliasCopyDeclarations(block.statements()));
+    }
+
+    private static void emitBlock(CodeBlock block, EmitContext context, boolean nested, boolean[] aliasCopyDeclarations)
+    {
         if (nested) {
             context.enterScope();
         }
         context.enterBlock(block);
         try {
-            boolean[] aliasCopyDeclarations = aliasCopyDeclarations(block.statements());
             for (int index = 0; index < block.statements().size(); index++) {
                 Statement statement = block.statements().get(index);
                 if (statement instanceof Statements.InitializedDeclaration declaration &&
@@ -639,7 +643,9 @@ public final class ClassCompiler
     {
         context.enterScope();
         try {
-            emitBlock(loop.initializer(), context, false);
+            // Initializer locals outlive the block. The condition, body or update can
+            // write either side of a copy after the block-local alias scan ends.
+            emitBlock(loop.initializer(), context, false, NO_ALIAS_COPY_DECLARATIONS);
             Label condition = context.code().newBoundLabel();
             Label update = context.code().newLabel();
             Label end = context.code().newLabel();

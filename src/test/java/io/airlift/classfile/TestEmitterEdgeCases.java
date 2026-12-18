@@ -81,6 +81,41 @@ class TestEmitterEdgeCases
     }
 
     @Test
+    void testForInitializerCopiesRemainIndependent()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = generatedClass("ForCopies");
+        Parameter input = Parameter.arg("input", int.class);
+        MethodDefinition updateCopy = definition.method("updateCopy", int.class, input).access(PUBLIC, STATIC);
+        CodeBlock.Builder initializer = CodeBlock.blockBuilder();
+        Variable counter = initializer.declare("counter", input);
+        updateCopy.body()
+                .append(ForLoop.builder()
+                        .initialize(initializer.build())
+                        .condition(counter.lessThan(constantInt(2)))
+                        .update(counter.set(counter.add(constantInt(1))))
+                        .body(CodeBlock.block())
+                        .build())
+                .ret(input);
+
+        MethodDefinition updateSource = definition.method("updateSource", int.class).access(PUBLIC, STATIC);
+        Variable source = updateSource.body().declare("source", constantInt(0));
+        CodeBlock.Builder copyInitializer = CodeBlock.blockBuilder();
+        Variable copy = copyInitializer.declare("copy", source);
+        updateSource.body()
+                .append(ForLoop.builder()
+                        .initialize(copyInitializer.build())
+                        .condition(source.lessThan(constantInt(2)))
+                        .body(CodeBlock.block(source.increment(), copy.ret()))
+                        .build())
+                .ret(constantInt(-1));
+
+        Class<?> generated = define(definition.build());
+        assertThat(generated.getMethod("updateCopy", int.class).invoke(null, 0)).isEqualTo(0);
+        assertThat(generated.getMethod("updateSource").invoke(null)).isEqualTo(0);
+    }
+
+    @Test
     void testLocalCopiesRemainIndependentWhenEitherVariableIsWrittenLater()
             throws Exception
     {
