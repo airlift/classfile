@@ -151,9 +151,13 @@ final class MethodFlow
         }
     }
 
-    // Analyzes a block the way the emitter places it: as an ordinary block or, for a synthetic
-    // setup the emitter places as a value block, as a value block, which does not alias locals.
     private void analyzeBlock(CodeBlock block, boolean valueBlock)
+    {
+        analyzeBlock(block, valueBlock, !valueBlock);
+    }
+
+    // Value blocks and for-loop initializers both store copies in independent slots.
+    private void analyzeBlock(CodeBlock block, boolean valueBlock, boolean allowAliases)
     {
         List<CodeLabel> blockLabels = block.labels();
         if (!blockLabels.isEmpty()) {
@@ -164,7 +168,7 @@ final class MethodFlow
         for (int index = 0; index < end; index++) {
             Statement statement = statements.get(index);
             if (tracksSkippable && statement instanceof Statements.InitializedDeclaration declaration && isSkippable(declaration.variable())) {
-                initializeSkippable(declaration, !valueBlock && isAlias(block, index, declaration));
+                initializeSkippable(declaration, allowAliases && isAlias(block, index, declaration));
             }
             else {
                 analyzeStatement(statement);
@@ -240,7 +244,7 @@ final class MethodFlow
                 popLoop(index);
             }
             case ForLoop loop -> {
-                analyzeBlock(loop.initializer(), false);
+                analyzeBlock(loop.initializer(), false, false);
                 branch(loop.condition());
                 int index = pushLoop(loop.target());
                 analyzeBlock(loop.body(), false);
