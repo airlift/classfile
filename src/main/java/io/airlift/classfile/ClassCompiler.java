@@ -1115,7 +1115,7 @@ public final class ClassCompiler
             case CoreExpression core -> switch (core.node()) {
                 case ExpressionNode.SetVariable setVariable -> visitor.test(setVariable.variable()) || visitVariableWrites(setVariable.value(), visitor);
                 case ExpressionNode.Increment increment -> visitor.test(increment.variable());
-                default -> visitVariableWrites(core.node().children(), visitor);
+                default -> visitVariableWrites(core.children(), visitor);
             };
         };
     }

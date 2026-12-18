@@ -211,7 +211,7 @@ public final class CompactConstructorDefinition
             case LocalValue _ -> false;
             case CoreExpression core -> (core.node() instanceof ExpressionNode.Adapter adapter && adapter.keyword().equals("return")) ||
                     (core.node() instanceof ExpressionNode.Constant constant && constant.type().equals(CD_void) && constant.rendering().equals("return")) ||
-                    core.node().children().stream().anyMatch(child -> containsReturn(child, activeExpressions));
+                    core.children().stream().anyMatch(child -> containsReturn(child, activeExpressions));
             case SyntheticExpression synthetic -> {
                 if (!activeExpressions.add(synthetic)) {
                     throw new IllegalArgumentException("Recursive synthetic expression: " + synthetic);

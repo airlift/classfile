@@ -280,7 +280,7 @@ final class LinkageValidator
                     case LocalValue local -> type(local.type(), " local ", local.name());
                     case CoreExpression core -> {
                         node(core.node());
-                        List<BytecodeExpression> children = core.node().children();
+                        List<BytecodeExpression> children = core.children();
                         for (int index = children.size() - 1; index >= 0; index--) {
                             push(children.get(index), location.length(), index);
                         }

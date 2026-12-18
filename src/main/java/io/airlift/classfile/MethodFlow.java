@@ -512,13 +512,7 @@ final class MethodFlow
                         pushTask(EVALUATE, adapter.value());
                     }
                     case ExpressionNode.Constant constant when ModelValidator.isReturn(constant) -> pushTask(RETURN);
-                    case ExpressionNode.Invoke invoke -> {
-                        pushEvaluations(invoke.arguments());
-                        if (invoke.kind() != ExpressionNode.InvocationKind.STATIC) {
-                            pushTask(EVALUATE, invoke.target());
-                        }
-                    }
-                    case ExpressionNode node -> pushEvaluations(node.children());
+                    case ExpressionNode _ -> pushEvaluations(core.children());
                 }
             }
         }

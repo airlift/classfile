@@ -1891,7 +1891,7 @@ final class StatementPlanner
                 yield isExtractableBlock(plan.setup()) && isExtractableExpression(plan.value());
             }
             case CoreExpression core -> isSimpleCore(core) &&
-                    core.node().children().stream().allMatch(StatementPlanner::isExtractableExpression);
+                    core.children().stream().allMatch(StatementPlanner::isExtractableExpression);
         };
     }
 
@@ -1933,7 +1933,7 @@ final class StatementPlanner
                 collectDeclarations(plan.setup(), declarations);
                 collectDeclarations(plan.value(), declarations);
             }
-            case CoreExpression core -> core.node().children().forEach(child -> collectDeclarations(child, declarations));
+            case CoreExpression core -> core.children().forEach(child -> collectDeclarations(child, declarations));
         }
     }
 
@@ -2101,7 +2101,7 @@ final class StatementPlanner
                          ExpressionNode.InvokeDynamic _,
                          ExpressionNode.Adapter _ -> {}
                 }
-                core.node().children().forEach(child -> writtenVariables(child, writes));
+                core.children().forEach(child -> writtenVariables(child, writes));
             }
         }
     }
@@ -2402,7 +2402,7 @@ final class StatementPlanner
                              ExpressionNode.InvokeDynamic _,
                              ExpressionNode.Adapter _ -> {}
                     }
-                    visitExpressions(node.children());
+                    visitExpressions(core.children());
                 }
             }
         }
@@ -2837,7 +2837,7 @@ final class StatementPlanner
                 yield contains(plan.setup(), statementTest, nodeTest) || contains(plan.value(), statementTest, nodeTest);
             }
             case CoreExpression core -> nodeTest.test(core.node()) ||
-                    core.node().children().stream().anyMatch(child -> contains(child, statementTest, nodeTest));
+                    core.children().stream().anyMatch(child -> contains(child, statementTest, nodeTest));
         };
     }
 
@@ -2923,7 +2923,7 @@ final class StatementPlanner
                             firstAccess(value.ifTrue(), variable),
                             firstAccess(value.ifFalse(), variable));
                 }
-                default -> firstAccessExpressions(core.node().children(), variable);
+                default -> firstAccessExpressions(core.children(), variable);
             };
         };
     }
