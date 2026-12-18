@@ -26,8 +26,12 @@ Format Java sources with:
 
 ## Benchmarks
 
-Generation benchmarks separate compiler construction, classfile compilation, wrapper
-definition, raw JVM hidden-class definition, and the complete compile-and-define path.
+Generation benchmarks separate compiler construction, single-class compilation,
+unit compilation with a lazy size report, wrapper definition, raw JVM hidden-class
+definition, and the complete compile-and-define path. `buildAndCompileClass` builds
+and validates the model on every invocation. `compileClass` reuses a model built
+during trial setup.
+
 Compile them once and then rerun selected shapes without rebuilding:
 
 ```shell
@@ -48,7 +52,8 @@ Classfile.
 Generated-execution benchmarks compile and define each workload once during trial
 setup, then measure only the hot generated code. They retain controls for the hidden
 lambda JIT boundary and invocation-density splitting, including common 32, 50, and
-64-field hash shapes:
+64-field hash shapes. The `wideScope` benchmark sums nonzero array entries using
+256 or 512 short-lived locals.
 
 ```shell
 java -cp "target/test-classes:target/classes:$(cat target/benchmark-classpath.txt)" \

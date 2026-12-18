@@ -68,6 +68,12 @@ public class BenchmarkClassfileGeneration
     }
 
     @Benchmark
+    public CompiledClass buildAndCompileClass(BenchmarkData data)
+    {
+        return ClassCompiler.forTarget(data.target).compileClass(data.shape.buildModel());
+    }
+
+    @Benchmark
     public CompiledClass compileClassReusingCompiler(BenchmarkData data)
     {
         return data.compiler.compileClass(data.model);
@@ -171,13 +177,7 @@ public class BenchmarkClassfileGeneration
             definer = HiddenClassDefiner.builder(lookup).build();
             target = definer.compilationTarget();
             compiler = ClassCompiler.forTarget(target);
-            model = switch (shape) {
-                case STATE_1, STATE_5, STATE_64, STATE_512 -> stateModel(shape.size());
-                case WIDE_NESTED_50 -> wideNestedModel(50);
-                case WIDE_SCOPE_512 -> wideScopeModel(512);
-                case DEEP_EXPRESSION_512 -> deepExpressionModel(512);
-                case TAIL_SPLIT_250, TAIL_SPLIT_500, TAIL_SPLIT_1000 -> tailSplitModel(shape.size());
-            };
+            model = shape.buildModel();
             compiledClass = compiler.compileClass(model);
             classfile = compiledClass.classfile();
         }
@@ -189,9 +189,9 @@ public class BenchmarkClassfileGeneration
         STATE_5(5),
         STATE_64(64),
         STATE_512(512),
-        WIDE_NESTED_50(0),
-        WIDE_SCOPE_512(0),
-        DEEP_EXPRESSION_512(0),
+        WIDE_NESTED_50(50),
+        WIDE_SCOPE_512(512),
+        DEEP_EXPRESSION_512(512),
         TAIL_SPLIT_250(250),
         TAIL_SPLIT_500(500),
         TAIL_SPLIT_1000(1_000);
@@ -203,9 +203,15 @@ public class BenchmarkClassfileGeneration
             this.size = size;
         }
 
-        public int size()
+        private ClassModel buildModel()
         {
-            return size;
+            return switch (this) {
+                case STATE_1, STATE_5, STATE_64, STATE_512 -> stateModel(size);
+                case WIDE_NESTED_50 -> wideNestedModel(size);
+                case WIDE_SCOPE_512 -> wideScopeModel(size);
+                case DEEP_EXPRESSION_512 -> deepExpressionModel(size);
+                case TAIL_SPLIT_250, TAIL_SPLIT_500, TAIL_SPLIT_1000 -> tailSplitModel(size);
+            };
         }
     }
 
@@ -271,7 +277,7 @@ public class BenchmarkClassfileGeneration
         return definition.build();
     }
 
-    private static ClassModel wideScopeModel(int localCount)
+    static ClassModel wideScopeModel(int localCount)
     {
         ClassDefinition definition = ClassDefinition.define(ClassDesc.of(BenchmarkClassfileGeneration.class.getPackageName() + ".GeneratedBenchmarkWideScope"))
                 .access(PUBLIC, FINAL);

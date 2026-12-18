@@ -85,6 +85,48 @@ public class BenchmarkGeneratedExecution
     }
 
     @Benchmark
+    @SuppressWarnings("PrimitiveArrayPassedToVarargsMethod") // MethodHandle.invokeExact is signature-polymorphic.
+    public long wideScope(WideScopeData data)
+            throws Throwable
+    {
+        data.values[0]++;
+        return (long) data.sumNonZero.invokeExact(data.values);
+    }
+
+    @State(Scope.Thread)
+    public static class WideScopeData
+    {
+        @Param({"256", "512"})
+        int localCount;
+
+        MethodHandle sumNonZero;
+        long[] values;
+
+        @Setup(Level.Trial)
+        @SuppressWarnings("PrimitiveArrayPassedToVarargsMethod") // MethodHandle.invokeExact is signature-polymorphic.
+        public void setup()
+                throws Throwable
+        {
+            HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+            CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget())
+                    .policy(DEFAULT_POLICY)
+                    .compileUnit(BenchmarkClassfileGeneration.wideScopeModel(localCount));
+            MethodHandles.Lookup lookup = definer.defineUnit(unit).primaryLookup().orElseThrow();
+            sumNonZero = lookup.findStatic(lookup.lookupClass(), "sumNonZero", MethodType.methodType(long.class, long[].class));
+            values = new long[localCount];
+            long expected = 0;
+            for (int index = 0; index < localCount; index++) {
+                values[index] = index % 7;
+                expected += values[index];
+            }
+            long actual = (long) sumNonZero.invokeExact(values);
+            if (actual != expected) {
+                throw new IllegalStateException("Generated sum returned %s instead of %s".formatted(actual, expected));
+            }
+        }
+    }
+
+    @Benchmark
     public boolean flatHashLike(FlatHashData data)
     {
         int index = data.nextIndex++;

@@ -15,10 +15,34 @@ package io.airlift.classfile;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 class TestGeneratedExecutionBenchmark
 {
+    @Test
+    void testWideScopeBenchmarkShapes()
+            throws Throwable
+    {
+        BenchmarkGeneratedExecution benchmark = new BenchmarkGeneratedExecution();
+        for (int localCount : new int[] {256, 512}) {
+            BenchmarkGeneratedExecution.WideScopeData data = new BenchmarkGeneratedExecution.WideScopeData();
+            data.localCount = localCount;
+            data.setup();
+            long expected = Arrays.stream(data.values).sum();
+            assertThat(benchmark.wideScope(data)).isEqualTo(expected + 1);
+            Arrays.fill(data.values, 0);
+            data.values[localCount - 1] = Long.MAX_VALUE;
+            assertThat(benchmark.wideScope(data)).isEqualTo(Long.MIN_VALUE);
+            Arrays.fill(data.values, 0);
+            data.values[1] = Long.MAX_VALUE;
+            data.values[2] = Long.MIN_VALUE;
+            assertThat(benchmark.wideScope(data)).isZero();
+            assertThat(benchmark.wideScope(data)).isEqualTo(1);
+        }
+    }
+
     @Test
     void testLambdaBenchmarkShapes()
             throws ReflectiveOperationException
