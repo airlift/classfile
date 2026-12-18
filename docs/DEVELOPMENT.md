@@ -55,7 +55,7 @@ lambda JIT boundary and invocation-density splitting, including common 32, 50, a
 64-field hash shapes. The `wideScope` benchmark sums nonzero array entries using
 256 or 512 short-lived locals. With the benchmark's 7,200-byte target, only the
 512-local method crosses the statement-planning budget and exercises slot reuse
-and splitting.
+and splitting. Both sizes exercise removal of redundant guards on integer sums.
 
 ```shell
 java -cp "target/test-classes:target/classes:$(cat target/benchmark-classpath.txt)" \

@@ -27,8 +27,9 @@ import static io.airlift.classfile.Identity.different;
 /// throwing. The tracked variables are those declared without an initializer and those declared
 /// with one that a forward jump can skip.
 ///
-/// The analysis follows the control flow `ClassCompiler` emits: the same branch folding, the same
-/// joins, the same inlined finally copies, and the same local aliasing. Like the emitter, each
+/// The analysis follows the emitter's branch folding, inlined finally copies and local aliasing.
+/// It retains both paths of guarded integer updates. The emitter can remove the join only when
+/// the skipped operation leaves an already assigned local unchanged. Like the emitter, each
 /// placement of a block, such as each finally copy or each use of a synthetic expression, binds
 /// fresh labels. A state is a row of words with a bit for each definitely assigned variable; the
 /// sign bit of the last word is never a variable, so a state is reachable exactly when that word

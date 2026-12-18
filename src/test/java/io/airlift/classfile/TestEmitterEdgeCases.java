@@ -24,10 +24,12 @@ import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Method;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static io.airlift.classfile.BytecodeExpressions.constantDouble;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.constantLong;
 import static io.airlift.classfile.BytecodeExpressions.constantString;
 import static io.airlift.classfile.BytecodeExpressions.constantTrue;
 import static io.airlift.classfile.ClassfileTestUtils.defineHidden;
@@ -41,6 +43,105 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TestEmitterEdgeCases
 {
     private static final AtomicLong NEXT_CLASS_ID = new AtomicLong();
+
+    @Test
+    void testRedundantIntegerGuards()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = generatedClass("IdentityUpdates");
+        Parameter input = Parameter.arg("input", int.class);
+        MethodDefinition method = definition.method("update", int.class, input).access(PUBLIC, STATIC);
+        Variable result = method.body().declare("result", constantInt(37));
+        method.body()
+                .append(IfStatement.builder().condition(input.notEqual(constantInt(0))).then(result.set(result.add(input))).build())
+                .append(IfStatement.builder().condition(constantInt(1).notEqual(input)).then(result.set(input.multiply(result))).build())
+                .append(IfStatement.builder().condition(input.notEqual(constantInt(-1))).then(result.set(result.bitwiseAnd(input))).build())
+                .append(IfStatement.builder().condition(input.notEqual(constantInt(0))).then(result.set(result.shiftLeft(input))).build())
+                .ret(result);
+
+        CompiledClass compiled = compile(definition);
+        CodeAttribute code = code(compiled, "update");
+        assertThat(opcodes(code)).noneMatch(opcode -> opcode.kind() == Opcode.Kind.BRANCH);
+        Method update = define(compiled).getMethod("update", int.class);
+        for (int value : new int[] {0, 1, -1, 3, 32, Integer.MIN_VALUE, Integer.MAX_VALUE}) {
+            assertThat(update.invoke(null, value)).isEqualTo((((37 + value) * value) & value) << value);
+        }
+    }
+
+    @Test
+    void testGuardedLongAddition()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = generatedClass("LongAddition");
+        Parameter input = Parameter.arg("input", long.class);
+        MethodDefinition method = definition.method("add", long.class, input).access(PUBLIC, STATIC);
+        Variable result = method.body().declare("result", constantLong(1));
+        method.body()
+                .append(IfStatement.builder().condition(input.notEqual(constantLong(0))).then(result.set(result.add(input))).build())
+                .ret(result);
+
+        CompiledClass compiled = compile(definition);
+        assertThat(opcodes(code(compiled, "add"))).noneMatch(opcode -> opcode.kind() == Opcode.Kind.BRANCH);
+        Method add = define(compiled).getMethod("add", long.class);
+        assertThat(add.invoke(null, 0L)).isEqualTo(1L);
+        assertThat(add.invoke(null, Long.MAX_VALUE)).isEqualTo(Long.MIN_VALUE);
+    }
+
+    @Test
+    void testGuardedCallPreservesEvaluationCount()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = generatedClass("GuardedCall");
+        Parameter counter = Parameter.arg("counter", AtomicInteger.class);
+        MethodDefinition method = definition.method("add", int.class, counter).access(PUBLIC, STATIC);
+        Variable result = method.body().declare("result", constantInt(37));
+        BytecodeExpression next = counter.invoke("getAndIncrement", int.class);
+        method.body()
+                .append(IfStatement.builder().condition(next.notEqual(constantInt(0))).then(result.set(result.add(next))).build())
+                .ret(result);
+
+        Method add = define(definition.build()).getMethod("add", AtomicInteger.class);
+        AtomicInteger calls = new AtomicInteger();
+        assertThat(add.invoke(null, calls)).isEqualTo(37);
+        assertThat(calls.get()).isEqualTo(1);
+        assertThat(add.invoke(null, calls)).isEqualTo(39);
+        assertThat(calls.get()).isEqualTo(3);
+    }
+
+    @Test
+    void testGuardsPreserveOperandOrderSideEffectsAndSignedZero()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = generatedClass("GuardedUpdates");
+        Parameter input = Parameter.arg("input", int.class);
+        Parameter other = Parameter.arg("other", int.class);
+        MethodDefinition method = definition.method("update", int.class, input, other).access(PUBLIC, STATIC);
+        Variable result = method.body().declare("result", constantInt(37));
+        BytecodeExpression nonzero = input.notEqual(constantInt(0));
+        method.body()
+                .append(IfStatement.builder().condition(nonzero).then(result.set(input.subtract(result))).build())
+                .append(IfStatement.builder().condition(nonzero).then(result.set(result.add(other))).build())
+                .append(IfStatement.builder().condition(nonzero).then(CodeBlock.block(result.set(result.add(input)), result.increment())).build())
+                .append(IfStatement.builder().condition(input.notEqual(constantInt(1))).then(result.set(result.add(input))).build())
+                .append(IfStatement.builder().condition(nonzero).then(result.set(result.add(input))).otherwise(result.set(result.add(constantInt(1)))).build())
+                .ret(result);
+
+        Parameter delta = Parameter.arg("delta", double.class);
+        MethodDefinition floating = definition.method("floating", double.class, delta).access(PUBLIC, STATIC);
+        Variable sum = floating.body().declare("sum", constantDouble(-0.0));
+        floating.body()
+                .append(IfStatement.builder().condition(delta.notEqual(constantDouble(0))).then(sum.set(sum.add(delta))).build())
+                .ret(sum);
+
+        Class<?> generated = define(definition.build());
+        Method update = generated.getMethod("update", int.class, int.class);
+        assertThat(update.invoke(null, 0, 5)).isEqualTo(38);
+        assertThat(update.invoke(null, 1, 5)).isEqualTo(-28);
+        assertThat(update.invoke(null, 2, 5)).isEqualTo(-23);
+        Method floatingPoint = generated.getMethod("floating", double.class);
+        assertThat(floatingPoint.invoke(null, 0.0)).isEqualTo(-0.0);
+        assertThat(floatingPoint.invoke(null, 2.0)).isEqualTo(2.0);
+    }
 
     @Test
     void testIntegerUpdatesUseIncrementWithinSignedShortRange()
