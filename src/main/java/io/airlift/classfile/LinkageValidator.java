@@ -256,8 +256,21 @@ final class LinkageValidator
             }
         }
 
+        private static boolean needsLinkageCheck(BytecodeExpression expression)
+        {
+            return switch (expression) {
+                case CoreExpression core -> core.needsLinkageCheck();
+                case LocalValue local -> !local.type().isPrimitive();
+                case SyntheticExpression _ -> true;
+            };
+        }
+
         private void expression(BytecodeExpression expression, String segment)
         {
+            if (!needsLinkageCheck(expression)) {
+                return;
+            }
+
             record SyntheticExit(SyntheticExpression expression) {}
 
             int mark = enter(segment);
@@ -282,7 +295,10 @@ final class LinkageValidator
                         node(core.node());
                         List<BytecodeExpression> children = core.children();
                         for (int index = children.size() - 1; index >= 0; index--) {
-                            push(children.get(index), location.length(), index);
+                            BytecodeExpression child = children.get(index);
+                            if (needsLinkageCheck(child)) {
+                                push(child, location.length(), index);
+                            }
                         }
                     }
                     case SyntheticExpression synthetic -> {

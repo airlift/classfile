@@ -203,8 +203,11 @@ the functional interface nominally and use the hidden class only for its impleme
 
 ## Expression Splitting
 
-Expression planning walks every method body except class initializers. It recursively
-rewrites expressions from their children upward. The expression budget is:
+Expression planning considers every method body except class initializers. Each
+`CoreExpression` records its estimated size and invocation count as it is built.
+The planner can skip a subtree that fits the budget unless it contains a synthetic
+expression to expand or a hidden-class call site to inspect. When a rewrite is
+needed, the planner works from the children upward. It uses this expression budget.
 
 ```text
 max(32, targetMethodCodeLimit / 2)
@@ -248,7 +251,7 @@ The planner can extract value-producing forms including:
 
 Constants, dynamic constants, bound constants, placeholder reads, assignments,
 increments, return/throw adapters, and other void adapters are not extracted as roots.
-Their child expressions are still visited and may be extracted.
+The planner may extract eligible children of these expressions.
 
 ### Evaluation Order And Short-Circuiting
 

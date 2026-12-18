@@ -150,57 +150,53 @@ final class StatementPlanner
                 return method;
             }
             BodyAnalysis analysis = analyze(method.body());
-            boolean ordinaryPlanning = analysis.estimate() > triggerBudget;
-            boolean complexBlocks = analysis.complexScopedBlocks();
-            if (!ordinaryPlanning && !complexBlocks) {
+            if (!analysis.needsPlanning(triggerBudget)) {
                 return method;
             }
-            CodeBlock plannedBody = planSyntheticSetups(method, method.body());
-            MethodDefinition.Model plannedMethod = same(plannedBody, method.body()) ? method : copy(method, plannedBody);
-            if (different(plannedBody, method.body())) {
-                analysis = analyze(plannedBody);
-            }
-            ordinaryPlanning = analysis.estimate() > triggerBudget;
-            complexBlocks = analysis.complexScopedBlocks();
-            if (!ordinaryPlanning && !complexBlocks) {
-                return plannedMethod;
-            }
-            CodeBlock branchBody = ordinaryPlanning ? extractBranches(plannedMethod, plannedBody, triggerBudget) : plannedBody;
-            if (different(branchBody, plannedBody)) {
-                plannedMethod = copy(plannedMethod, branchBody);
-                analysis = analyze(branchBody);
-                ordinaryPlanning = analysis.estimate() > triggerBudget;
-                complexBlocks = analysis.complexScopedBlocks();
-                if (!ordinaryPlanning && !complexBlocks) {
-                    return plannedMethod;
-                }
-            }
-            if (ordinaryPlanning) {
-                CodeBlock switchBody = extractSwitchRanges(plannedMethod, plannedMethod.body());
-                if (different(switchBody, plannedMethod.body())) {
-                    plannedMethod = copy(plannedMethod, switchBody);
-                    analysis = analyze(switchBody);
-                    ordinaryPlanning = analysis.estimate() > triggerBudget;
-                    complexBlocks = analysis.complexScopedBlocks();
-                    if (!ordinaryPlanning && !complexBlocks) {
-                        return plannedMethod;
+            if (analysis.hasSynthetic()) {
+                CodeBlock planned = planSyntheticSetups(method, method.body());
+                if (different(planned, method.body())) {
+                    method = copy(method, planned);
+                    analysis = analyze(planned);
+                    if (!analysis.needsPlanning(triggerBudget)) {
+                        return method;
                     }
                 }
             }
-            CodeBlock body = extract(plannedMethod, List.of(), !ordinaryPlanning);
+            if (analysis.largestBranch() > triggerBudget) {
+                CodeBlock branches = extractBranches(method, method.body(), triggerBudget);
+                if (different(branches, method.body())) {
+                    method = copy(method, branches);
+                    analysis = analyze(branches);
+                    if (!analysis.needsPlanning(triggerBudget)) {
+                        return method;
+                    }
+                }
+            }
+            if (analysis.estimate() > triggerBudget) {
+                CodeBlock switchBody = extractSwitchRanges(method, method.body());
+                if (different(switchBody, method.body())) {
+                    method = copy(method, switchBody);
+                    analysis = analyze(switchBody);
+                    if (!analysis.needsPlanning(triggerBudget)) {
+                        return method;
+                    }
+                }
+            }
+            boolean ordinaryPlanning = analysis.estimate() > triggerBudget;
+            CodeBlock body = extract(method, List.of(), !ordinaryPlanning);
             // An unchanged body is already known to exceed the trigger budget.
-            if (ordinaryPlanning && (same(body, plannedMethod.body()) || ExpressionPlanner.estimate(body) > triggerBudget)) {
-                body = extractTailContinuations(plannedMethod, body);
+            if (ordinaryPlanning && (same(body, method.body()) || ExpressionPlanner.estimate(body) > triggerBudget)) {
+                body = extractTailContinuations(method, body);
             }
-            if (same(body, plannedMethod.body())) {
-                return plannedMethod;
-            }
-            return copy(plannedMethod, body);
+            return same(body, method.body()) ? method : copy(method, body);
         }
 
         private BodyAnalysis analyze(CodeBlock body)
         {
             int bodyEstimate = 0;
+            int largestBranch = 0;
+            boolean hasSynthetic = false;
             int count = 0;
             int estimate = 0;
             int invocations = 0;
@@ -208,6 +204,10 @@ final class StatementPlanner
             for (Statement statement : body.statements()) {
                 ExpressionPlanner.Metrics metrics = ExpressionPlanner.metrics(statement);
                 bodyEstimate += metrics.estimate();
+                hasSynthetic |= metrics.hasSynthetic();
+                if (statement instanceof CodeBlock || statement instanceof IfStatement) {
+                    largestBranch = Math.max(largestBranch, metrics.estimate());
+                }
                 if (statement instanceof Statements.Comment) {
                     continue;
                 }
@@ -223,7 +223,7 @@ final class StatementPlanner
                 invocations += metrics.invocations();
             }
             complexScopedBlocks |= isComplexScopedBlockSequence(count, estimate, invocations);
-            return new BodyAnalysis(bodyEstimate, complexScopedBlocks);
+            return new BodyAnalysis(bodyEstimate, complexScopedBlocks, hasSynthetic, largestBranch);
         }
 
         private boolean isComplexScopedBlockSequence(int count, int estimate, int invocations)
@@ -615,7 +615,7 @@ final class StatementPlanner
             }
 
             LinkedHashSet<LocalValue> locals = new LinkedHashSet<>();
-            blocks.forEach(block -> locals.addAll(ExpressionPlanner.locals(block)));
+            ExpressionPlanner.collectLocals(blocks, locals);
             locals.addAll(ExpressionPlanner.locals(returnValue.orElseThrow()));
             locals.removeAll(declarations);
             locals.removeAll(scratch);
@@ -1549,7 +1549,7 @@ final class StatementPlanner
             }
 
             LinkedHashSet<LocalValue> locals = new LinkedHashSet<>();
-            region.forEach(block -> locals.addAll(ExpressionPlanner.locals(block)));
+            ExpressionPlanner.collectLocals(region, locals);
             locals.removeAll(declarations);
             locals.removeAll(scratch);
             Optional<Variable> receiver = hiddenReceiver(method, locals);
@@ -1715,7 +1715,13 @@ final class StatementPlanner
 
         private record PlannedFrame(List<FrameStep> steps, int tailStart) {}
 
-        private record BodyAnalysis(int estimate, boolean complexScopedBlocks) {}
+        private record BodyAnalysis(int estimate, boolean complexScopedBlocks, boolean hasSynthetic, int largestBranch)
+        {
+            private boolean needsPlanning(int triggerBudget)
+            {
+                return estimate > triggerBudget || complexScopedBlocks;
+            }
+        }
 
         private record ScopedBlock(CodeBlock block, ExpressionPlanner.Metrics metrics, int sourceEnd) {}
 
@@ -1811,7 +1817,12 @@ final class StatementPlanner
 
     private static boolean isExtractableBlock(CodeBlock block)
     {
-        return block.statements().stream().allMatch(StatementPlanner::isExtractableStatement);
+        for (Statement statement : block.statements()) {
+            if (!isExtractableStatement(statement)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isExtractableBranchBlock(CodeBlock block)
@@ -1883,8 +1894,18 @@ final class StatementPlanner
                 ExpressionPlan plan = requireNonNull(synthetic.expansion(ExpansionContext.INSTANCE), "synthetic expansion is null");
                 yield isExtractableBlock(plan.setup()) && isExtractableExpression(plan.value());
             }
-            case CoreExpression core -> isSimpleCore(core) &&
-                    core.children().stream().allMatch(StatementPlanner::isExtractableExpression);
+            case CoreExpression core -> {
+                if (!isSimpleCore(core)) {
+                    yield false;
+                }
+                List<BytecodeExpression> children = core.children();
+                for (int index = 0; index < children.size(); index++) {
+                    if (!isExtractableExpression(children.get(index))) {
+                        yield false;
+                    }
+                }
+                yield true;
+            }
         };
     }
 
