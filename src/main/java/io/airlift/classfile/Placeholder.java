@@ -40,16 +40,16 @@ public final class Placeholder<T>
         if (requireNonNull(name, "name is null").isBlank()) {
             throw new IllegalArgumentException("name is blank");
         }
-        this.name = name;
-        this.type = requireNonNull(type, "type is null");
-        this.methodType = requireNonNull(methodType, "methodType is null");
-        if (type.isPrimitive()) {
-            throw new IllegalArgumentException("type is not a reference type: " + type.getName());
+        if (requireNonNull(type, "type is null") == void.class) {
+            throw new IllegalArgumentException("type is void");
         }
+        this.name = name;
+        this.type = type;
+        this.methodType = requireNonNull(methodType, "methodType is null");
     }
 
-    /// Creates a placeholder for an object of the declared type. The type must be visible from
-    /// the compilation target.
+    /// Creates a placeholder for a value of the declared reference or primitive type (other than
+    /// `void`). Reference types must be visible from the compilation target.
     public static <T> Placeholder<T> of(String name, Class<T> type)
     {
         return new Placeholder<>(name, type, Optional.empty());

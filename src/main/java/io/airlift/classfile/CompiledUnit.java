@@ -112,9 +112,12 @@ public final class CompiledUnit
     ///
     /// Every placeholder the compiled code reads must have a value of its declared type, and a
     /// method handle must have exactly its declared method type; anything else is rejected here
-    /// rather than when the generated code first runs. A placeholder is filled from the same map
-    /// entry in every physical class that reads it; a method handle is adapted to each call
-    /// site's type. Entries for placeholders the compiled code does not read are ignored.
+    /// rather than when the generated code first runs. A primitive placeholder takes its exact
+    /// boxed wrapper (for example, `Integer` for `int.class` and `Long` for `long.class`; an
+    /// `Integer` is rejected for a `long.class` placeholder without widening). A placeholder is
+    /// filled from the same map entry in every physical class that reads it; a method handle is
+    /// adapted to each call site's type. Entries for placeholders the compiled code does not read
+    /// are ignored.
     ///
     /// This unit is unchanged and may be bound again, so one compilation serves many definitions
     /// that differ only in these values. Binding a unit that is already bound replaces every
@@ -138,9 +141,13 @@ public final class CompiledUnit
         if (value == null) {
             throw new IllegalArgumentException("No value for " + placeholder);
         }
-        // The compiler rejects a type the target resolves differently, so the target check is a backstop.
-        if (!placeholder.type().isInstance(value) || !target.isInstance(value, classDesc(placeholder.type()))) {
-            throw new IllegalArgumentException("Value of type %s cannot fill %s".formatted(value.getClass().getName(), placeholder));
+        Class<?> declaredType = placeholder.type();
+        boolean primitive = declaredType.isPrimitive();
+        Class<?> valueType = primitive ? DescriptorUtils.boxedClass(declaredType) : declaredType;
+        // The compiler rejects a reference type the target resolves differently, so the target check is a backstop.
+        if (!valueType.isInstance(value) || (!primitive && !target.isInstance(value, classDesc(declaredType)))) {
+            String detail = primitive ? "; expected " + valueType.getName() : "";
+            throw new IllegalArgumentException("Value of type %s cannot fill %s%s".formatted(value.getClass().getName(), placeholder, detail));
         }
         Optional<MethodType> methodType = placeholder.methodType();
         if (methodType.isEmpty()) {

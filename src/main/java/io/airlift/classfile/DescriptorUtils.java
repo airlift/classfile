@@ -138,6 +138,35 @@ public final class DescriptorUtils
         return primitiveType(type).isPresent();
     }
 
+    static Class<?> boxedClass(Class<?> primitiveType)
+    {
+        if (primitiveType == boolean.class) {
+            return Boolean.class;
+        }
+        if (primitiveType == byte.class) {
+            return Byte.class;
+        }
+        if (primitiveType == char.class) {
+            return Character.class;
+        }
+        if (primitiveType == short.class) {
+            return Short.class;
+        }
+        if (primitiveType == int.class) {
+            return Integer.class;
+        }
+        if (primitiveType == long.class) {
+            return Long.class;
+        }
+        if (primitiveType == float.class) {
+            return Float.class;
+        }
+        if (primitiveType == double.class) {
+            return Double.class;
+        }
+        throw new IllegalArgumentException("Not a primitive value type: " + primitiveType.getName());
+    }
+
     static ClassDesc boxedType(ClassDesc primitiveType)
     {
         if (primitiveType.equals(CD_boolean)) {

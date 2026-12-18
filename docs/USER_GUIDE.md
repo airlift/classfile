@@ -546,8 +546,11 @@ DefinedUnit defined = definer.defineUnit(
 `CompiledUnit.bind(...)` rejects a missing value, a value of the wrong type, and a
 method handle whose type differs from the declared one. It adapts each handle to the
 signature its call sites were compiled with, and fills every physical class that reads
-a placeholder from the same map entry. Binding a bound unit again replaces every
-value. A definer rejects a unit that still has unbound placeholders.
+a placeholder from the same map entry. A primitive placeholder (any primitive type other
+than `void.class`) takes its exact boxed wrapper in the map—for example, `Long` for
+`long.class`, rejecting `Integer` without primitive widening—and resolves directly to
+the primitive via `ConstantDynamic` with no runtime unboxing. Binding a bound unit again
+replaces every value. A definer rejects a unit that still has unbound placeholders.
 
 The name tells placeholders apart in messages; two placeholders with the same name
 are still distinct. Placeholders require `compileUnit(...)`. Compile for a
