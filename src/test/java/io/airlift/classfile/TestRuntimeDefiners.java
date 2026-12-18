@@ -257,6 +257,60 @@ class TestRuntimeDefiners
     }
 
     @Test
+    void testHiddenLambdaPaddingRespectsHardMethodCodeLimit()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(generatedClass("LambdaPaddingHardLimit")).access(PUBLIC, FINAL);
+        Parameter value = arg("value", int.class);
+        MethodDefinition target = definition.method("lambda", int.class, value).access(PRIVATE, STATIC);
+        // Produces an even-sized method (242 bytes) in the upper half of (1, 400].
+        for (int index = 0; index < 60; index++) {
+            target.body().append(constantInt(1000).pop());
+        }
+        target.body().ret(value);
+
+        DynamicCallSiteDesc callSite = lambdaCallSite(
+                false,
+                "applyAsInt",
+                MethodTypeDesc.of(classDesc(IntUnaryOperator.class)),
+                MethodTypeDesc.of(CD_int, CD_int),
+                MethodHandleDesc.ofMethod(DirectMethodHandleDesc.Kind.STATIC, definition.type(), target.name(), target.methodType()),
+                MethodTypeDesc.of(CD_int, CD_int),
+                0);
+        definition.method("factory", IntUnaryOperator.class).access(PUBLIC, STATIC)
+                .body()
+                .ret(invokeDynamic(callSite));
+
+        ClassModel model = definition.build();
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+
+        // With hard=401 and frequentInline=400, padding 242 bytes by 159 rounds up to 160 bytes (402 > 401)
+        // and must be skipped rather than failing compilation.
+        CompiledUnit skippedUnit = ClassCompiler.forTarget(definer.compilationTarget())
+                .policy(new CompilationPolicy(401, 401, 1, 400, false))
+                .compileUnit(model);
+        assertThat(skippedUnit.report().classes().getFirst().methods())
+                .filteredOn(method -> method.name().equals("lambda"))
+                .singleElement()
+                .satisfies(method -> assertThat(method.codeBytes()).isEqualTo(242));
+        Class<?> skippedClass = definer.defineUnit(skippedUnit).primaryClass();
+        IntUnaryOperator skippedOperator = (IntUnaryOperator) skippedClass.getMethod("factory").invoke(null);
+        assertThat(skippedOperator.applyAsInt(42)).isEqualTo(42);
+
+        // With hard=402, the rounded padding fits exactly (242 + 160 == 402) and is applied.
+        CompiledUnit paddedUnit = ClassCompiler.forTarget(definer.compilationTarget())
+                .policy(new CompilationPolicy(402, 402, 1, 400, false))
+                .compileUnit(model);
+        assertThat(paddedUnit.report().classes().getFirst().methods())
+                .filteredOn(method -> method.name().equals("lambda"))
+                .singleElement()
+                .satisfies(method -> assertThat(method.codeBytes()).isEqualTo(402));
+        Class<?> paddedClass = definer.defineUnit(paddedUnit).primaryClass();
+        IntUnaryOperator paddedOperator = (IntUnaryOperator) paddedClass.getMethod("factory").invoke(null);
+        assertThat(paddedOperator.applyAsInt(42)).isEqualTo(42);
+    }
+
+    @Test
     void testHiddenGeneratedLambdaInterfaceIsRejected()
             throws Exception
     {

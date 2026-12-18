@@ -53,7 +53,7 @@ public record CompilationReport(CompilationPolicy policy, List<ClassInfo> classe
             warnings.add(new CompilationWarning(
                     CompilationWarning.Category.JIT_THRESHOLD_FALLBACK,
                     primaryType.displayName(),
-                    "HugeMethodLimit is not observable on this JVM; using the 8,000-byte HotSpot fallback with a 10% safety margin"));
+                    "HugeMethodLimit is not observable or could not be parsed on this JVM; using the 8,000-byte HotSpot fallback with a 10% safety margin"));
         }
         for (ClassInfo classInfo : classes) {
             for (MethodInfo method : classInfo.methods()) {

@@ -164,9 +164,9 @@ statement planners. Exceeding it is not a correctness failure.
 
 The default policy reads HotSpot's `DontCompileHugeMethods` and `HugeMethodLimit`
 options through the diagnostic MBean. When HotSpot declines to optimize huge methods,
-the target is 90 percent of `HugeMethodLimit`. If the option cannot be read, the
-policy uses an 8,000-byte fallback and records that fact. When huge-method compilation
-is enabled, the target is the JVM hard method limit.
+the target is 90 percent of `HugeMethodLimit`, clamped into `[1, 65,535]`. If the option
+cannot be read or parsed, the policy uses an 8,000-byte fallback and records that fact.
+When huge-method compilation is enabled, the target is the JVM hard method limit.
 
 A method that remains above the target but below the hard limit is emitted and
 reported with a `HUGE_METHOD` warning. Runnable code is preferred over failing because
@@ -174,12 +174,15 @@ an optimization could not be applied safely.
 
 ### Inline Sizes
 
-The policy also records HotSpot's `MaxInlineSize` and `FreqInlineSize`, with defaults
-of 35 and 325 bytes. These values are included in the effective policy for inspection
-and experimentation. The statement planner uses `FreqInlineSize` as one signal for
-invocation-dense scoped sequences that can exhaust HotSpot's graph and inlining budget.
-It does not otherwise split methods merely to meet an inline limit; doing so would
-generally increase call overhead without guaranteeing that HotSpot will inline them.
+The policy also reads HotSpot's `MaxInlineSize` and `FreqInlineSize`, with defaults
+of 35 and 325 bytes, clamping `FreqInlineSize` into `[1, 65,535]` and `MaxInlineSize`
+into `[1, FreqInlineSize]` so valid JVM flags outside the policy's ordering or range do
+not fail default policy initialization. These values are included in the effective policy
+for inspection and experimentation. The statement planner uses `FreqInlineSize` as one
+signal for invocation-dense scoped sequences that can exhaust HotSpot's graph and
+inlining budget. It does not otherwise split methods merely to meet an inline limit;
+doing so would generally increase call overhead without guaranteeing that HotSpot will
+inline them.
 
 ### Hidden Lambda JIT Boundaries
 
@@ -191,11 +194,12 @@ target to inline through the adapter can inflate the consumer's C2 graph.
 The compiler therefore emits and parses the class once to measure exact implementation
 method sizes. A non-constructor target in the upper half of the range between
 `MaxInlineSize` and `FreqInlineSize` receives harmless load/pop padding that moves it
-one or two bytes beyond `FreqInlineSize`; the class is then emitted again, and measured
-when a lower hard limit is configured or when `CompilationReport` is requested. Smaller
-targets and targets already above `FreqInlineSize` are not re-emitted. This is a
-JIT-boundary adjustment, not statement splitting, and the final emitted classfile is
-the one recorded in `CompilationReport`.
+one or two bytes beyond `FreqInlineSize`, unless the padded method would exceed
+`hardMethodCodeLimit`; the class is then emitted again, and measured when a lower hard
+limit is configured or when `CompilationReport` is requested. Smaller targets and
+targets already above `FreqInlineSize` are not re-emitted. This is a JIT-boundary
+adjustment, not statement splitting, and the final emitted classfile is the one
+recorded in `CompilationReport`.
 
 The generated hidden type itself cannot be the functional interface returned by a
 same-owner LambdaMetafactory site. Such a site is rejected during compilation; define

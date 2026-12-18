@@ -598,7 +598,7 @@ class TestCompiledUnit
         assertThat(report.warnings()).containsExactly(new CompilationWarning(
                 CompilationWarning.Category.JIT_THRESHOLD_FALLBACK,
                 type.displayName(),
-                "HugeMethodLimit is not observable on this JVM; using the 8,000-byte HotSpot fallback with a 10% safety margin"));
+                "HugeMethodLimit is not observable or could not be parsed on this JVM; using the 8,000-byte HotSpot fallback with a 10% safety margin"));
     }
 
     @Test

@@ -77,6 +77,7 @@ import static java.util.Objects.requireNonNull;
 public final class ClassCompiler
 {
     private static final boolean[] NO_ALIAS_COPY_DECLARATIONS = {};
+    private static final int LAMBDA_BOUNDARY_PADDING_PAIR_BYTES = 2;
 
     private final CompilationTarget target;
     private final Optional<Object> classData;
@@ -304,7 +305,30 @@ public final class ClassCompiler
                 CompilationReport.ClassInfo unpadded = CompilationReport.measure(classFile, definition, classfile);
                 Map<HiddenClassLinkage.MethodReference, Integer> padding = lambdaBoundaryPadding(unpadded, lambdaImplementations);
                 if (!padding.isEmpty()) {
-                    classfile = buildClassfile(definition, bindings, classFile, linkage, padding);
+                    byte[] paddedClassfile = buildClassfile(definition, bindings, classFile, linkage, padding);
+                    if (measureFinalClass) {
+                        CompilationReport.ClassInfo paddedInfo = CompilationReport.measure(classFile, definition, paddedClassfile);
+                        LinkedHashMap<HiddenClassLinkage.MethodReference, Integer> fittingPadding = new LinkedHashMap<>(padding);
+                        for (CompilationReport.MethodInfo method : paddedInfo.methods()) {
+                            HiddenClassLinkage.MethodReference reference = new HiddenClassLinkage.MethodReference(method.name(), method.type());
+                            if (fittingPadding.containsKey(reference) && method.codeBytes() > policy.hardMethodCodeLimit()) {
+                                fittingPadding.remove(reference);
+                            }
+                        }
+                        if (fittingPadding.size() == padding.size()) {
+                            classfile = paddedClassfile;
+                            classInfo = Optional.of(paddedInfo);
+                        }
+                        else if (fittingPadding.isEmpty()) {
+                            classInfo = Optional.of(unpadded);
+                        }
+                        else {
+                            classfile = buildClassfile(definition, bindings, classFile, linkage, fittingPadding);
+                        }
+                    }
+                    else {
+                        classfile = paddedClassfile;
+                    }
                 }
                 else {
                     classInfo = Optional.of(unpadded);
@@ -354,7 +378,13 @@ public final class ClassCompiler
             if (lambdaImplementations.contains(reference) &&
                     method.codeBytes() > boundaryTrigger &&
                     method.codeBytes() <= policy.frequentInlineSize()) {
-                padding.put(reference, policy.frequentInlineSize() - method.codeBytes() + 1);
+                int requiredPadding = policy.frequentInlineSize() - method.codeBytes() + 1;
+                // Padding is emitted in 2-byte pairs (iconst_0 + pop), so skip when rounding up would breach hardMethodCodeLimit.
+                int actualPadding = ((requiredPadding + LAMBDA_BOUNDARY_PADDING_PAIR_BYTES - 1) / LAMBDA_BOUNDARY_PADDING_PAIR_BYTES)
+                        * LAMBDA_BOUNDARY_PADDING_PAIR_BYTES;
+                if (method.codeBytes() + actualPadding <= policy.hardMethodCodeLimit()) {
+                    padding.put(reference, actualPadding);
+                }
             }
         }
         return Map.copyOf(padding);
@@ -506,7 +536,7 @@ public final class ClassCompiler
         // ordinary compilation boundary. Add only the measured padding needed to cross the
         // observed hot-call inline threshold; the separately compiled implementation optimizes
         // these harmless stack operations away.
-        for (int emittedBytes = 0; emittedBytes < jitBoundaryPadding; emittedBytes += 2) {
+        for (int emittedBytes = 0; emittedBytes < jitBoundaryPadding; emittedBytes += LAMBDA_BOUNDARY_PADDING_PAIR_BYTES) {
             code.loadConstant(0).pop();
         }
         EmitContext context = new EmitContext(definition, method, code, bindings, linkage, boundCallSiteEntries);
