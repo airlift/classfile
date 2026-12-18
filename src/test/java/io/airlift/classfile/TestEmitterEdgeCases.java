@@ -39,6 +39,7 @@ import static java.lang.reflect.AccessFlag.FINAL;
 import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.lang.reflect.AccessFlag.STATIC;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TestEmitterEdgeCases
 {
@@ -269,6 +270,60 @@ class TestEmitterEdgeCases
         assertThat(matches.invoke(null, -1, 2.0)).isEqualTo(false);
         assertThat(matches.invoke(null, 4, 0.5)).isEqualTo(false);
         assertThat(matches.invoke(null, 4, Double.NaN)).isEqualTo(true);
+    }
+
+    @Test
+    void testSwitchTerminalArmsAndDefaultTargets()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = generatedClass("SwitchTargets");
+        Parameter denseKey = Parameter.arg("key", int.class);
+        definition.method("dense", int.class, denseKey).access(PUBLIC, STATIC).body()
+                .append(SwitchStatement.builder()
+                        .expression(denseKey)
+                        .caseValue(2, constantInt(12).ret())
+                        .caseValue(-1, constantInt(9).ret())
+                        .caseValue(0, constantInt(10).ret())
+                        .defaultCase(constantInt(42).ret())
+                        .build());
+        Parameter sparseKey = Parameter.arg("key", int.class);
+        MethodDefinition sparseMethod = definition.method("sparse", int.class, sparseKey).access(PUBLIC, STATIC);
+        Variable result = sparseMethod.body().declare("result", constantInt(0));
+        sparseMethod.body().append(SwitchStatement.builder()
+                        .expression(sparseKey)
+                        .caseValue(Integer.MIN_VALUE, result.set(constantInt(1)))
+                        .caseValue(Integer.MAX_VALUE, result.set(constantInt(2)))
+                        .defaultCase(result.set(constantInt(3)))
+                        .build())
+                .ret(result);
+
+        CompiledClass compiled = compile(definition);
+        assertThat(opcodes(code(compiled, "dense")))
+                .contains(Opcode.LOOKUPSWITCH)
+                .doesNotContain(Opcode.GOTO, Opcode.NOP)
+                .containsOnlyOnce(Opcode.ATHROW);
+        assertThat(opcodes(code(compiled, "sparse"))).contains(Opcode.LOOKUPSWITCH, Opcode.GOTO);
+        Class<?> generated = define(compiled);
+        Method dense = generated.getMethod("dense", int.class);
+        assertThat(dense.invoke(null, -2)).isEqualTo(42);
+        assertThat(dense.invoke(null, -1)).isEqualTo(9);
+        assertThat(dense.invoke(null, 0)).isEqualTo(10);
+        assertThat(dense.invoke(null, 1)).isEqualTo(42);
+        assertThat(dense.invoke(null, 2)).isEqualTo(12);
+        assertThat(dense.invoke(null, 3)).isEqualTo(42);
+        Method sparse = generated.getMethod("sparse", int.class);
+        assertThat(sparse.invoke(null, Integer.MIN_VALUE)).isEqualTo(1);
+        assertThat(sparse.invoke(null, Integer.MAX_VALUE)).isEqualTo(2);
+        assertThat(sparse.invoke(null, 0)).isEqualTo(3);
+    }
+
+    @Test
+    void testDuplicateSwitchKey()
+    {
+        SwitchStatement.Builder builder = SwitchStatement.builder().caseValue(7, constantInt(1).ret());
+        assertThatThrownBy(() -> builder.caseValue(7, constantInt(2).ret()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("case already exists: 7");
     }
 
     @Test

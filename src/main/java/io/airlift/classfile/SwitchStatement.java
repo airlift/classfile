@@ -14,9 +14,9 @@
 package io.airlift.classfile;
 
 import java.lang.classfile.TypeKind;
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
+import java.util.NavigableMap;
+import java.util.TreeMap;
 
 import static io.airlift.classfile.CodeBlock.block;
 import static io.airlift.classfile.Identity.same;
@@ -105,7 +105,7 @@ public final class SwitchStatement
     public static final class Builder
     {
         private BytecodeExpression expression;
-        private final List<Case> cases = new ArrayList<>();
+        private final NavigableMap<Integer, Case> cases = new TreeMap<>();
         private CodeBlock defaultCase;
         private String description;
 
@@ -131,12 +131,11 @@ public final class SwitchStatement
 
         public Builder caseValue(int key, Statement body)
         {
-            if (cases.stream().anyMatch(existing -> existing.key() == key)) {
+            if (cases.containsKey(key)) {
                 throw new IllegalArgumentException("case already exists: " + key);
             }
             requireNonNull(body, "body is null");
-            cases.add(new Case(key, body instanceof CodeBlock codeBlock ? codeBlock : block(body)));
-            cases.sort(Comparator.comparingInt(Case::key));
+            cases.put(key, new Case(key, body instanceof CodeBlock codeBlock ? codeBlock : block(body)));
             return this;
         }
 
@@ -155,7 +154,7 @@ public final class SwitchStatement
             if (expression == null) {
                 throw new IllegalStateException("expression is not set");
             }
-            return new SwitchStatement(expression, cases, defaultCase == null ? block() : defaultCase, description);
+            return new SwitchStatement(expression, List.copyOf(cases.values()), defaultCase == null ? block() : defaultCase, description);
         }
     }
 }

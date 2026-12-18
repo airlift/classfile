@@ -267,7 +267,7 @@ final class MethodFlow
                 meetPopState();
             }
             case SwitchStatement switchStatement -> {
-                // Every case ends with a jump past the switch, so cases never fall through.
+                // Cases never fall through. An arm that can complete normally jumps past the switch.
                 evaluate(switchStatement.expression());
                 int selected = stateCount;
                 pushState();
