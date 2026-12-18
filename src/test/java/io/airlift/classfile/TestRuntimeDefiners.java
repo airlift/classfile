@@ -1532,6 +1532,22 @@ class TestRuntimeDefiners
     }
 
     @Test
+    void testPrimitiveExpressionChecksFieldOwner()
+    {
+        ClassDefinition definition = ClassDefinition.define(generatedClass("InaccessibleField")).access(PUBLIC, FINAL);
+        definition.method("value", int.class).access(PUBLIC, STATIC).body()
+                .ret(constantInt(1).add(BytecodeExpressions.getStatic(classDesc(HiddenField.class), "VALUE", CD_int)));
+
+        assertThatThrownBy(() -> StandardClassDefiner.builder(getClass().getClassLoader())
+                .build()
+                .defineClass(definition.build()))
+                .isInstanceOf(CompilationException.class)
+                .hasMessageContaining("Linkage validation failed")
+                .hasMessageContaining("HiddenField")
+                .hasMessageContaining("is not accessible from class loader");
+    }
+
+    @Test
     void testOrdinaryInaccessibleTypeFailsWithModelPath()
     {
         ClassDefinition classDefinition = ClassDefinition.define(generatedClass("InaccessibleType")).access(PUBLIC, FINAL);
@@ -1710,6 +1726,13 @@ class TestRuntimeDefiners
     private static HiddenValue firstHiddenValue(HiddenValue first, HiddenValue second)
     {
         return first != null ? first : second;
+    }
+
+    static final class HiddenField
+    {
+        public static final int VALUE = 42;
+
+        private HiddenField() {}
     }
 
     private record HiddenValue(int value) {}

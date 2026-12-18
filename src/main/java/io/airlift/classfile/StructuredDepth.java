@@ -49,6 +49,7 @@ final class StructuredDepth
 
             switch (value) {
                 case LocalValue _ -> {}
+                case CoreExpression core when !core.hasSynthetic() -> {}
                 case CoreExpression core -> {
                     List<BytecodeExpression> children = core.children();
                     if (queued) {

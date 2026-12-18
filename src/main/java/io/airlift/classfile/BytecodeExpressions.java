@@ -56,30 +56,48 @@ import static java.util.Objects.requireNonNull;
 /// [BytecodeExpression].
 public final class BytecodeExpressions
 {
+    // These expressions are immutable and carry no local, loader or runtime binding.
+    private static final BytecodeExpression TRUE = core(new ExpressionNode.Constant(CD_boolean, true, "true"));
+    private static final BytecodeExpression FALSE = core(new ExpressionNode.Constant(CD_boolean, false, "false"));
+    private static final BytecodeExpression INT_ZERO = core(new ExpressionNode.Constant(CD_int, 0, "0"));
+    private static final BytecodeExpression INT_ONE = core(new ExpressionNode.Constant(CD_int, 1, "1"));
+    private static final BytecodeExpression LONG_ZERO = core(new ExpressionNode.Constant(CD_long, 0L, "0L"));
+    private static final BytecodeExpression LONG_ONE = core(new ExpressionNode.Constant(CD_long, 1L, "1L"));
+
     private BytecodeExpressions() {}
 
     public static BytecodeExpression constantTrue()
     {
-        return constantBoolean(true);
+        return TRUE;
     }
 
     public static BytecodeExpression constantFalse()
     {
-        return constantBoolean(false);
+        return FALSE;
     }
 
     public static BytecodeExpression constantBoolean(boolean value)
     {
-        return core(new ExpressionNode.Constant(CD_boolean, value, Boolean.toString(value)));
+        return value ? TRUE : FALSE;
     }
 
     public static BytecodeExpression constantInt(int value)
     {
-        return core(new ExpressionNode.Constant(CD_int, value, Integer.toString(value)));
+        return switch (value) {
+            case 0 -> INT_ZERO;
+            case 1 -> INT_ONE;
+            default -> core(new ExpressionNode.Constant(CD_int, value, Integer.toString(value)));
+        };
     }
 
     public static BytecodeExpression constantLong(long value)
     {
+        if (value == 0) {
+            return LONG_ZERO;
+        }
+        if (value == 1) {
+            return LONG_ONE;
+        }
         return core(new ExpressionNode.Constant(CD_long, value, value + "L"));
     }
 

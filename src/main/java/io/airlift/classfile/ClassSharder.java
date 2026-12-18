@@ -72,7 +72,7 @@ final class ClassSharder
             if (!method.hasBody()) {
                 continue;
             }
-            int methodConstants = constantReferences(method);
+            int methodConstants = constantReferences(method.body());
             totalConstantReferences += methodConstants;
             if (generatedMethods.contains(method.name())) {
                 generatedCount++;
@@ -798,14 +798,13 @@ final class ClassSharder
                 source.invisibleAnnotations());
     }
 
-    private static int constantReferences(MethodDefinition.Model method)
+    private static int constantReferences(List<? extends Statement> statements)
     {
-        return constantReferences(method.body());
-    }
-
-    private static int constantReferences(CodeBlock block)
-    {
-        return block.statements().stream().mapToInt(ClassSharder::constantReferences).sum();
+        int count = 0;
+        for (int index = 0; index < statements.size(); index++) {
+            count += constantReferences(statements.get(index));
+        }
+        return count;
     }
 
     private static int constantReferences(Statement statement)
@@ -814,8 +813,8 @@ final class ClassSharder
             case BytecodeExpression expression -> constantReferences(expression);
             case Statements.Expression value -> constantReferences(value.expression());
             case Statements.InitializedDeclaration value -> constantReferences(value.initializer());
-            case Statements.ConstructorInvocation value -> value.arguments().stream().mapToInt(ClassSharder::constantReferences).sum();
-            case CodeBlock value -> constantReferences(value);
+            case Statements.ConstructorInvocation value -> constantReferences(value.arguments());
+            case CodeBlock value -> constantReferences(value.statements());
             case IfStatement value -> constantReferences(value.condition()) + constantReferences(value.ifTrue()) + constantReferences(value.ifFalse());
             case ForLoop value -> constantReferences(value.initializer()) + constantReferences(value.condition()) + constantReferences(value.update()) + constantReferences(value.body());
             case WhileLoop value -> constantReferences(value.condition()) + constantReferences(value.body());
@@ -863,7 +862,7 @@ final class ClassSharder
                      ExpressionNode.SetVariable _,
                      ExpressionNode.Increment _,
                      ExpressionNode.Adapter _ -> 0;
-            }) + core.children().stream().mapToInt(ClassSharder::constantReferences).sum();
+            }) + constantReferences(core.children());
         };
     }
 

@@ -24,8 +24,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
+import static io.airlift.classfile.CoreExpression.LOCAL_ESTIMATE;
+import static io.airlift.classfile.CoreExpression.NODE_ESTIMATE;
 import static io.airlift.classfile.HelperNames.sanitize;
 import static io.airlift.classfile.Identity.different;
 import static io.airlift.classfile.Identity.same;
@@ -84,7 +87,6 @@ final class ExpressionPlanner
         private final ArrayList<String> names = new ArrayList<>();
         private final Set<HiddenClassLinkage.MethodReference> lambdaImplementations = new LinkedHashSet<>();
         private final HelperNames helperNames;
-        private final ArrayDeque<BytecodeExpression> budgetPending = new ArrayDeque<>();
         private String logicalMethod;
         private Optional<Variable> logicalReceiver = Optional.empty();
         private int remainingBudget;
@@ -126,14 +128,14 @@ final class ExpressionPlanner
 
         // Planning leaves a statement unchanged when it has no synthetic expression to snapshot
         // and its whole estimate is within the budget, because then no expression in it can be
-        // extracted. Keep these costs in sync with the estimate methods. The scan records lambda
-        // implementations in planning order because fitting statements skip planning.
+        // extracted. Hidden invokedynamic sites still need a visit to record lambda implementations.
         private boolean fitsBudget(Statement statement)
         {
             remainingBudget = expressionBudget;
             return fits(statement);
         }
 
+        // Keep statement costs in sync with estimate(Statement) and collectMetrics(Statement, MetricsCounter).
         private boolean fits(Statement statement)
         {
             return switch (statement) {
@@ -188,29 +190,16 @@ final class ExpressionPlanner
 
         private boolean fits(BytecodeExpression expression)
         {
-            budgetPending.push(expression);
-            boolean fits = true;
-            while (fits && !budgetPending.isEmpty()) {
-                switch (budgetPending.pop()) {
-                    case LocalValue _ -> fits = consume(4);
-                    case SyntheticExpression _ -> fits = false;
-                    case CoreExpression core -> {
-                        ExpressionNode node = core.node();
-                        if (hiddenClass && node instanceof ExpressionNode.InvokeDynamic invokeDynamic) {
-                            HiddenClassLinkage.implementationMethod(invokeDynamic.callSite(), owner).ifPresent(lambdaImplementations::add);
-                        }
-                        fits = consume(8);
-                        if (fits) {
-                            List<BytecodeExpression> children = core.children();
-                            for (int index = children.size() - 1; index >= 0; index--) {
-                                budgetPending.push(children.get(index));
-                            }
-                        }
-                    }
-                }
-            }
-            budgetPending.clear();
-            return fits;
+            return switch (expression) {
+                case LocalValue _ -> consume(LOCAL_ESTIMATE);
+                case SyntheticExpression _ -> false;
+                case CoreExpression core -> !requiresVisit(core) && consume(core.estimate());
+            };
+        }
+
+        private boolean requiresVisit(CoreExpression expression)
+        {
+            return expression.hasSynthetic() || (hiddenClass && expression.hasInvokeDynamic());
         }
 
         private boolean consume(int estimate)
@@ -307,13 +296,13 @@ final class ExpressionPlanner
             while (!pending.isEmpty()) {
                 ExpressionFrame frame = pending.peek();
                 if (completed != null) {
-                    frame.rewrittenChildren.add(completed);
+                    frame.acceptChild(completed);
                     completed = null;
                 }
 
                 if (frame.expression instanceof LocalValue) {
                     pending.pop();
-                    completed = new PlannedExpression(frame.expression, 4, false);
+                    completed = new PlannedExpression(frame.expression, LOCAL_ESTIMATE, false);
                     continue;
                 }
                 if (frame.expression instanceof SyntheticExpression synthetic) {
@@ -334,37 +323,36 @@ final class ExpressionPlanner
 
                 CoreExpression core = (CoreExpression) frame.expression;
                 ExpressionNode node = core.node();
-                if (hiddenClass && node instanceof ExpressionNode.InvokeDynamic invokeDynamic) {
+                if (frame.nextChild == 0 && hiddenClass && node instanceof ExpressionNode.InvokeDynamic invokeDynamic) {
                     HiddenClassLinkage.implementationMethod(invokeDynamic.callSite(), owner).ifPresent(lambdaImplementations::add);
                 }
-                List<BytecodeExpression> children = frame.children;
-                if (frame.rewrittenChildren.size() < children.size()) {
-                    BytecodeExpression child = children.get(frame.rewrittenChildren.size());
-                    pending.push(new ExpressionFrame(child, conditionalChild(node, child)));
+                if (frame.nextChild < core.children().size()) {
+                    BytecodeExpression child = core.children().get(frame.nextChild);
+                    if (child instanceof LocalValue) {
+                        frame.acceptUnchangedChild(LOCAL_ESTIMATE);
+                    }
+                    else if (child instanceof CoreExpression subtree && subtree.estimate() <= expressionBudget && !requiresVisit(subtree)) {
+                        frame.acceptUnchangedChild(subtree.estimate());
+                    }
+                    else {
+                        pending.push(new ExpressionFrame(child, conditionalChild(node, child)));
+                    }
                     continue;
                 }
 
-                boolean childrenChanged = false;
-                int rewrittenEstimate = 8;
-                boolean setupConstrained = false;
-                for (int index = 0; index < children.size(); index++) {
-                    PlannedExpression child = frame.rewrittenChildren.get(index);
-                    childrenChanged |= different(children.get(index), child.expression());
-                    rewrittenEstimate += child.estimate();
-                    setupConstrained |= child.setupConstrained();
+                BytecodeExpression rewritten = core;
+                if (frame.rewrittenChildren != null) {
+                    Iterator<BytecodeExpression> children = frame.rewrittenChildren.iterator();
+                    node = rewriteChildren(node, _ -> children.next());
+                    rewritten = new CoreExpression(node);
                 }
-                ExpressionNode rewrittenNode = node;
-                if (childrenChanged) {
-                    Iterator<PlannedExpression> rewrittenChildren = frame.rewrittenChildren.iterator();
-                    rewrittenNode = rewriteChildren(node, _ -> rewrittenChildren.next().expression());
-                }
-                BytecodeExpression rewritten = childrenChanged ? new CoreExpression(rewrittenNode) : frame.expression;
-                if (!setupConstrained && isExtractionCandidate(rewrittenNode) && rewrittenEstimate > expressionBudget) {
+                int estimate = frame.estimate;
+                if (estimate > expressionBudget && !frame.setupConstrained && isExtractionCandidate(node)) {
                     rewritten = extract(rewritten, frame.conditional);
-                    rewrittenEstimate = estimate(rewritten);
+                    estimate = estimate(rewritten);
                 }
                 pending.pop();
-                completed = new PlannedExpression(rewritten, rewrittenEstimate, setupConstrained);
+                completed = new PlannedExpression(rewritten, estimate, frame.setupConstrained);
             }
             return requireNonNull(completed, "expression plan is null");
         }
@@ -373,15 +361,37 @@ final class ExpressionPlanner
         {
             private final BytecodeExpression expression;
             private final boolean conditional;
-            private final List<BytecodeExpression> children;
-            private final ArrayList<PlannedExpression> rewrittenChildren;
+            private int nextChild;
+            private int estimate = NODE_ESTIMATE;
+            private boolean setupConstrained;
+            private List<BytecodeExpression> rewrittenChildren;
 
             private ExpressionFrame(BytecodeExpression expression, boolean conditional)
             {
                 this.expression = expression;
                 this.conditional = conditional;
-                this.children = expression instanceof CoreExpression core ? core.children() : List.of();
-                this.rewrittenChildren = new ArrayList<>(children.size());
+            }
+
+            private void acceptUnchangedChild(int childEstimate)
+            {
+                nextChild++;
+                estimate += childEstimate;
+            }
+
+            private void acceptChild(PlannedExpression child)
+            {
+                // A large expression usually splits at only a few nodes. Keep the original
+                // children until a rewrite actually changes one of them.
+                List<BytecodeExpression> children = ((CoreExpression) expression).children();
+                if (different(children.get(nextChild), child.expression())) {
+                    if (rewrittenChildren == null) {
+                        rewrittenChildren = new ArrayList<>(children);
+                    }
+                    rewrittenChildren.set(nextChild, child.expression());
+                }
+                nextChild++;
+                estimate += child.estimate();
+                setupConstrained |= child.setupConstrained();
             }
         }
 
@@ -390,7 +400,7 @@ final class ExpressionPlanner
         private BytecodeExpression extract(BytecodeExpression expression, boolean conditional)
         {
             LinkedHashSet<LocalValue> locals = new LinkedHashSet<>();
-            collectLocals(expression, locals, Collections.newSetFromMap(new IdentityHashMap<>()));
+            collectLocals(expression, locals::add, Collections.newSetFromMap(new IdentityHashMap<>()));
             Optional<Variable> helperReceiver = hiddenClass
                     ? logicalReceiver.filter(receiver -> locals.stream().anyMatch(local -> same(local, receiver)))
                     : Optional.empty();
@@ -546,19 +556,26 @@ final class ExpressionPlanner
 
     static int estimate(BytecodeExpression expression)
     {
+        if (expression instanceof LocalValue) {
+            return LOCAL_ESTIMATE;
+        }
+        if (expression instanceof CoreExpression core && !core.hasSynthetic()) {
+            return core.estimate();
+        }
         int estimate = 0;
         ArrayDeque<BytecodeExpression> pending = new ArrayDeque<>();
         pending.push(expression);
         while (!pending.isEmpty()) {
             switch (pending.pop()) {
-                case LocalValue _ -> estimate += 4;
+                case LocalValue _ -> estimate += LOCAL_ESTIMATE;
                 case SyntheticExpression synthetic -> {
                     ExpressionPlan expansion = synthetic.expansion(ExpansionContext.INSTANCE);
                     estimate += estimate(expansion.setup());
                     pending.push(expansion.value());
                 }
+                case CoreExpression core when !core.hasSynthetic() -> estimate += core.estimate();
                 case CoreExpression core -> {
-                    estimate += 8;
+                    estimate += NODE_ESTIMATE;
                     for (BytecodeExpression child : core.children()) {
                         pending.push(child);
                     }
@@ -603,7 +620,7 @@ final class ExpressionPlanner
     {
         MetricsCounter counter = new MetricsCounter();
         collectMetrics(statement, counter);
-        return new Metrics(counter.estimate, counter.invocations);
+        return new Metrics(counter.estimate, counter.invocations, counter.hasSynthetic);
     }
 
     private static void collectMetrics(Statement statement, MetricsCounter counter)
@@ -667,75 +684,65 @@ final class ExpressionPlanner
     private static void collectMetrics(BytecodeExpression expression, MetricsCounter counter)
     {
         switch (expression) {
-            case LocalValue _ -> counter.estimate += 4;
+            case LocalValue _ -> counter.estimate += LOCAL_ESTIMATE;
             case SyntheticExpression synthetic -> {
                 ExpressionPlan expansion = synthetic.expansion(ExpansionContext.INSTANCE);
+                counter.hasSynthetic = true;
                 collectMetrics(expansion.setup(), counter);
                 collectMetrics(expansion.value(), counter);
             }
+            case CoreExpression core when !core.hasSynthetic() -> {
+                counter.estimate += core.estimate();
+                counter.invocations += core.invocations();
+            }
             case CoreExpression core -> {
-                counter.estimate += 8;
-                counter.invocations += switch (core.node()) {
-                    case ExpressionNode.Invoke _,
-                         ExpressionNode.NewInstance _,
-                         ExpressionNode.BoundMethodHandleInvocation _,
-                         ExpressionNode.PlaceholderHandleInvocation _,
-                         ExpressionNode.LinkedMethodInvocation _,
-                         ExpressionNode.InvokeDynamic _ -> 1;
-                    case ExpressionNode.Constant _,
-                         ExpressionNode.Binary _,
-                         ExpressionNode.Unary _,
-                         ExpressionNode.Cast _,
-                         ExpressionNode.InstanceOf _,
-                         ExpressionNode.InlineIf _,
-                         ExpressionNode.ArrayLength _,
-                         ExpressionNode.ArrayGet _,
-                         ExpressionNode.ArraySet _,
-                         ExpressionNode.NewArray _,
-                         ExpressionNode.FieldGet _,
-                         ExpressionNode.FieldSet _,
-                         ExpressionNode.DynamicConstant _,
-                         ExpressionNode.BoundConstant _,
-                         ExpressionNode.PlaceholderConstant _,
-                         ExpressionNode.SetVariable _,
-                         ExpressionNode.Increment _,
-                         ExpressionNode.Adapter _ -> 0;
-                };
+                counter.estimate += NODE_ESTIMATE;
+                if (core.isInvocation()) {
+                    counter.invocations++;
+                }
                 core.children().forEach(child -> collectMetrics(child, counter));
             }
         }
     }
 
-    record Metrics(int estimate, int invocations) {}
+    record Metrics(int estimate, int invocations, boolean hasSynthetic) {}
 
     private static final class MetricsCounter
     {
         private int estimate;
         private int invocations;
+        private boolean hasSynthetic;
     }
 
     static List<LocalValue> locals(BytecodeExpression expression)
     {
         LinkedHashSet<LocalValue> locals = new LinkedHashSet<>();
-        collectLocals(expression, locals, Collections.newSetFromMap(new IdentityHashMap<>()));
+        collectLocals(expression, locals::add, Collections.newSetFromMap(new IdentityHashMap<>()));
         return List.copyOf(locals);
     }
 
     static List<LocalValue> locals(Statement statement)
     {
         LinkedHashSet<LocalValue> locals = new LinkedHashSet<>();
-        collectLocals(statement, locals, Collections.newSetFromMap(new IdentityHashMap<>()));
+        collectLocals(statement, locals::add, Collections.newSetFromMap(new IdentityHashMap<>()));
         return List.copyOf(locals);
     }
 
     static boolean canRewriteValue(BytecodeExpression expression)
     {
+        if (expression instanceof LocalValue || (expression instanceof CoreExpression core && !core.hasSynthetic())) {
+            return true;
+        }
         ArrayDeque<BytecodeExpression> pending = new ArrayDeque<>();
         pending.push(requireNonNull(expression, "expression is null"));
         while (!pending.isEmpty()) {
             switch (pending.pop()) {
                 case LocalValue _ -> {}
-                case CoreExpression core -> core.children().forEach(pending::push);
+                case CoreExpression core -> {
+                    if (core.hasSynthetic()) {
+                        core.children().forEach(pending::push);
+                    }
+                }
                 case SyntheticExpression synthetic -> {
                     ExpressionPlan plan = requireNonNull(synthetic.expansion(ExpansionContext.INSTANCE), "synthetic expansion is null");
                     if (!plan.setup().isEmpty()) {
@@ -748,11 +755,23 @@ final class ExpressionPlanner
         return true;
     }
 
-    private static void collectLocals(BytecodeExpression expression, Set<LocalValue> locals, Set<SyntheticExpression> active)
+    static void collectLocals(List<CodeBlock> blocks, Set<LocalValue> locals)
+    {
+        Set<SyntheticExpression> active = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (CodeBlock block : blocks) {
+            collectLocals(block, locals::add, active);
+        }
+    }
+
+    private static void collectLocals(BytecodeExpression expression, Consumer<LocalValue> locals, Set<SyntheticExpression> active)
     {
         switch (expression) {
-            case LocalValue local -> locals.add(local);
-            case CoreExpression core -> core.children().forEach(child -> collectLocals(child, locals, active));
+            case LocalValue local -> locals.accept(local);
+            case CoreExpression core -> {
+                if (core.mayReferenceLocals()) {
+                    core.children().forEach(child -> collectLocals(child, locals, active));
+                }
+            }
             case SyntheticExpression synthetic -> {
                 if (!active.add(synthetic)) {
                     throw new CompilationException("Recursive synthetic expression: " + synthetic);
@@ -769,7 +788,7 @@ final class ExpressionPlanner
         }
     }
 
-    private static void collectLocals(Statement statement, Set<LocalValue> locals, Set<SyntheticExpression> active)
+    private static void collectLocals(Statement statement, Consumer<LocalValue> locals, Set<SyntheticExpression> active)
     {
         switch (statement) {
             case BytecodeExpression expression -> collectLocals(expression, locals, active);
@@ -817,7 +836,7 @@ final class ExpressionPlanner
     static BytecodeExpression rewrite(BytecodeExpression expression, Function<LocalValue, BytecodeExpression> replacements)
     {
         return switch (expression) {
-            case LocalValue local -> requireNonNull(replacements.apply(local), "No helper parameter for " + local.name());
+            case LocalValue local -> requireNonNull(replacements.apply(local), () -> "No helper parameter for " + local.name());
             case SyntheticExpression synthetic -> {
                 ExpressionPlan plan = synthetic.expansion(ExpansionContext.INSTANCE);
                 if (!plan.setup().isEmpty()) {
@@ -825,15 +844,20 @@ final class ExpressionPlanner
                 }
                 yield rewrite(plan.value(), replacements);
             }
-            case CoreExpression core -> new CoreExpression(rewriteChildren(core.node(), child -> rewrite(child, replacements)));
+            case CoreExpression core -> !core.mayReferenceLocals() ? core : new CoreExpression(rewriteChildren(core.node(), child -> rewrite(child, replacements)));
         };
     }
 
     static CodeBlock rewrite(CodeBlock block, Function<LocalValue, BytecodeExpression> replacements)
     {
-        return block.withStatements(block.statements().stream()
-                .map(statement -> rewrite(statement, replacements))
-                .toList());
+        if (block.isEmpty()) {
+            return block;
+        }
+        ArrayList<Statement> statements = new ArrayList<>(block.statements().size());
+        for (Statement statement : block.statements()) {
+            statements.add(rewrite(statement, replacements));
+        }
+        return block.withStatements(statements);
     }
 
     private static Statement rewrite(Statement statement, Function<LocalValue, BytecodeExpression> replacements)
@@ -889,7 +913,7 @@ final class ExpressionPlanner
     private static BytecodeExpression rewriteBlockExpression(BytecodeExpression expression, Function<LocalValue, BytecodeExpression> replacements)
     {
         return switch (expression) {
-            case LocalValue local -> requireNonNull(replacements.apply(local), "No helper parameter for " + local.name());
+            case LocalValue local -> requireNonNull(replacements.apply(local), () -> "No helper parameter for " + local.name());
             case SyntheticExpression synthetic -> {
                 ExpressionPlan plan = requireNonNull(synthetic.expansion(ExpansionContext.INSTANCE), "synthetic expansion is null");
                 yield new SnapshotExpression(
@@ -898,7 +922,7 @@ final class ExpressionPlanner
                         rewriteBlockExpression(plan.value(), replacements),
                         synthetic.toString());
             }
-            case CoreExpression core -> new CoreExpression(rewriteChildren(core.node(), child -> rewriteBlockExpression(child, replacements)));
+            case CoreExpression core -> !core.mayReferenceLocals() ? core : new CoreExpression(rewriteChildren(core.node(), child -> rewriteBlockExpression(child, replacements)));
         };
     }
 
@@ -927,14 +951,14 @@ final class ExpressionPlanner
             case ExpressionNode.LinkedMethodInvocation value -> new ExpressionNode.LinkedMethodInvocation(value.type(), value.method(), value.arguments().stream().map(rewrite).toList());
             case ExpressionNode.InvokeDynamic value -> new ExpressionNode.InvokeDynamic(value.type(), value.callSite(), value.arguments().stream().map(rewrite).toList());
             case ExpressionNode.SetVariable value -> {
-                BytecodeExpression target = requireNonNull(rewrite.apply(value.variable()), "No helper local for " + value.variable().name());
+                BytecodeExpression target = requireNonNull(rewrite.apply(value.variable()), () -> "No helper local for " + value.variable().name());
                 if (!(target instanceof Variable variable)) {
                     throw new IllegalArgumentException("Assignment target was not mapped to a helper variable: " + value.variable().name());
                 }
                 yield new ExpressionNode.SetVariable(value.type(), variable, rewrite.apply(value.value()));
             }
             case ExpressionNode.Increment value -> {
-                BytecodeExpression target = requireNonNull(rewrite.apply(value.variable()), "No helper local for " + value.variable().name());
+                BytecodeExpression target = requireNonNull(rewrite.apply(value.variable()), () -> "No helper local for " + value.variable().name());
                 if (!(target instanceof Variable variable)) {
                     throw new IllegalArgumentException("Increment target was not mapped to a helper variable: " + value.variable().name());
                 }
