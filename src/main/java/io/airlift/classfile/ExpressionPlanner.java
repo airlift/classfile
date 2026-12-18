@@ -25,8 +25,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
-import java.util.stream.Collectors;
 
+import static io.airlift.classfile.HelperNames.sanitize;
 import static io.airlift.classfile.Identity.different;
 import static io.airlift.classfile.Identity.same;
 import static java.lang.constant.ConstantDescs.CD_void;
@@ -43,11 +43,7 @@ final class ExpressionPlanner
     {
         requireNonNull(definition, "definition is null");
         requireNonNull(policy, "policy is null");
-        Planner planner = new Planner(
-                definition.type(),
-                Math.max(32, policy.targetMethodCodeLimit() / 2),
-                hiddenClass,
-                definition.methods().stream().map(MethodDefinition.Model::name).collect(Collectors.toSet()));
+        Planner planner = new Planner(definition, Math.max(32, policy.targetMethodCodeLimit() / 2), hiddenClass);
         ArrayList<MethodDefinition.Model> methods = new ArrayList<>(definition.methods().size());
         boolean changed = false;
         for (MethodDefinition.Model method : definition.methods()) {
@@ -87,19 +83,18 @@ final class ExpressionPlanner
         private final ArrayList<MethodDefinition.Model> helpers = new ArrayList<>();
         private final ArrayList<String> names = new ArrayList<>();
         private final Set<HiddenClassLinkage.MethodReference> lambdaImplementations = new LinkedHashSet<>();
-        private final Set<String> usedMethodNames;
+        private final HelperNames helperNames;
         private final ArrayDeque<BytecodeExpression> budgetPending = new ArrayDeque<>();
         private String logicalMethod;
         private Optional<Variable> logicalReceiver = Optional.empty();
-        private int nextHelper;
         private int remainingBudget;
 
-        private Planner(ClassDesc owner, int expressionBudget, boolean hiddenClass, Set<String> usedMethodNames)
+        private Planner(ClassModel definition, int expressionBudget, boolean hiddenClass)
         {
-            this.owner = owner;
+            this.owner = definition.type();
             this.expressionBudget = expressionBudget;
             this.hiddenClass = hiddenClass;
-            this.usedMethodNames = new LinkedHashSet<>(usedMethodNames);
+            helperNames = new HelperNames(definition);
         }
 
         private MethodDefinition.Model method(MethodDefinition.Model method)
@@ -407,11 +402,7 @@ final class ExpressionPlanner
                 return expression;
             }
 
-            String name;
-            do {
-                name = logicalMethod + "$expression$" + ++nextHelper;
-            }
-            while (!usedMethodNames.add(name));
+            String name = helperNames.next(logicalMethod, "expression");
             ArrayList<Parameter> parameters = new ArrayList<>(locals.size());
             IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
             HashSet<String> usedNames = new HashSet<>();
@@ -956,15 +947,5 @@ final class ExpressionPlanner
     static int slotSize(ClassDesc type)
     {
         return type.descriptorString().equals("J") || type.descriptorString().equals("D") ? 2 : 1;
-    }
-
-    private static String sanitize(String name)
-    {
-        StringBuilder result = new StringBuilder();
-        for (int index = 0; index < name.length(); index++) {
-            char character = name.charAt(index);
-            result.append(Character.isJavaIdentifierPart(character) ? character : '_');
-        }
-        return result.isEmpty() ? "generated" : result.toString();
     }
 }
