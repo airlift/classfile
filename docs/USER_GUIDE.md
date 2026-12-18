@@ -715,7 +715,10 @@ The preferred lifecycle is:
 
 1. Build an immutable `ClassModel`.
 2. Create the definer for the intended runtime environment.
-3. Compile with the definer's exact `compilationTarget()`.
+3. Compile with the definer's exact `compilationTarget()`. Definers cache their
+   `CompilationTarget` (and targets cache positive type-accessibility and hierarchy
+   lookups), so reusing a definer, `CompilationTarget`, or `ClassCompiler` across
+   compilations avoids repeated class-loader lookups.
 4. Inspect the resulting `CompilationReport` if desired.
 5. Define the complete `CompiledUnit`.
 6. Retrieve the primary class through its expected Java supertype or interface.

@@ -31,6 +31,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static io.airlift.classfile.Identity.same;
 import static java.lang.invoke.MethodHandles.Lookup.ClassOption.NESTMATE;
@@ -41,6 +42,10 @@ import static java.util.Objects.requireNonNull;
 /// The target controls type visibility checks, stack-map hierarchy resolution, bound-handle
 /// adaptation, and whether generated symbolic types may be referenced by name. A compiled artifact
 /// must be defined in the environment represented by its target.
+///
+/// A target is thread-safe and caches positive type-accessibility and hierarchy lookups across
+/// compilations, so reusing a definer, `CompilationTarget`, or [ClassCompiler] avoids repeated
+/// class-loader lookups.
 public final class CompilationTarget
 {
     private final TypeResolver typeResolver;
@@ -64,7 +69,7 @@ public final class CompilationTarget
         requireNonNull(classLoader, "classLoader is null");
         return new CompilationTarget(
                 new ClassLoaderResolver(classLoader),
-                ClassHierarchyResolver.ofClassLoading(classLoader),
+                cachingHierarchyResolver(ClassHierarchyResolver.ofClassLoading(classLoader)),
                 classLoader,
                 "class loader " + identity(classLoader),
                 false);
@@ -88,10 +93,29 @@ public final class CompilationTarget
         boolean nestmate = Arrays.asList(options).contains(NESTMATE);
         return new CompilationTarget(
                 new LookupResolver(lookup, nestmate),
-                ClassHierarchyResolver.ofClassLoading(lookup),
+                cachingHierarchyResolver(ClassHierarchyResolver.ofClassLoading(lookup)),
                 new LookupIdentity(lookup.lookupClass(), lookup.previousLookupClass(), lookup.lookupModes(), nestmate),
                 "lookup " + lookup.lookupClass().getName() + (nestmate ? " with nestmate access" : ""),
                 true);
+    }
+
+    // Cache only positive ClassHierarchyInfo entries (which hold only ClassDesc metadata, not
+    // Class<?> instances). Unlike ClassHierarchyResolver.cached(), misses are never cached so
+    // classes defined later in the same loader remain visible.
+    private static ClassHierarchyResolver cachingHierarchyResolver(ClassHierarchyResolver delegate)
+    {
+        ConcurrentHashMap<ClassDesc, ClassHierarchyResolver.ClassHierarchyInfo> cache = new ConcurrentHashMap<>();
+        return classDesc -> {
+            ClassHierarchyResolver.ClassHierarchyInfo cached = cache.get(classDesc);
+            if (cached != null) {
+                return cached;
+            }
+            ClassHierarchyResolver.ClassHierarchyInfo resolved = delegate.getClassInfo(classDesc);
+            if (resolved != null) {
+                cache.putIfAbsent(classDesc, resolved);
+            }
+            return resolved;
+        };
     }
 
     /// Verifies that this target and the supplied target describe the same definition environment.
@@ -120,7 +144,7 @@ public final class CompilationTarget
         if (!hiddenClass) {
             return;
         }
-        MethodHandles.Lookup lookup = ((LookupResolver) typeResolver).lookup();
+        MethodHandles.Lookup lookup = ((LookupResolver) typeResolver).lookup;
         String lookupPackage = lookup.lookupClass().getPackageName();
         if (!type.packageName().equals(lookupPackage)) {
             throw new CompilationException("Hidden class %s must be in lookup package %s"
@@ -277,12 +301,25 @@ public final class CompilationTarget
         }
     }
 
-    private record ClassLoaderResolver(ClassLoader classLoader)
+    private static final class ClassLoaderResolver
             implements TypeResolver
     {
+        private final ClassLoader classLoader;
+        // Caches only public, exported types because package-private accessibility depends on the
+        // generated type's package; holds ClassDesc only so no Class<?> instances are retained.
+        private final Set<ClassDesc> publicAndExportedTypes = ConcurrentHashMap.newKeySet();
+
+        private ClassLoaderResolver(ClassLoader classLoader)
+        {
+            this.classLoader = classLoader;
+        }
+
         @Override
         public Resolution resolve(ClassDesc type, ClassDesc generatedType)
         {
+            if (publicAndExportedTypes.contains(type)) {
+                return Resolution.ACCESSIBLE;
+            }
             Class<?> resolved;
             try {
                 resolved = Class.forName(binaryName(type), false, classLoader);
@@ -290,9 +327,13 @@ public final class CompilationTarget
             catch (ClassNotFoundException | LinkageError e) {
                 return Resolution.inaccessible("the target cannot resolve the class (" + e + ")");
             }
-            return isAccessible(resolved, generatedType)
-                    ? Resolution.ACCESSIBLE
-                    : Resolution.inaccessible("resolved to " + identity(resolved.getClassLoader()) + " but the class is not accessible from the generated runtime package");
+            if (!isAccessible(resolved, generatedType)) {
+                return Resolution.inaccessible("resolved to " + identity(resolved.getClassLoader()) + " but the class is not accessible from the generated runtime package");
+            }
+            if (isPublicAndExported(resolved)) {
+                publicAndExportedTypes.add(type);
+            }
+            return Resolution.ACCESSIBLE;
         }
 
         @Override
@@ -322,9 +363,11 @@ public final class CompilationTarget
             if (resolved != type) {
                 return false;
             }
-            if (sameRuntimePackage(type, generatedType, classLoader)) {
-                return true;
-            }
+            return sameRuntimePackage(type, generatedType, classLoader) || isPublicAndExported(type);
+        }
+
+        private boolean isPublicAndExported(Class<?> type)
+        {
             if (!Modifier.isPublic(type.getModifiers())) {
                 return false;
             }
@@ -430,15 +473,31 @@ public final class CompilationTarget
         }
     }
 
-    private record LookupResolver(MethodHandles.Lookup lookup, boolean nestmate)
+    private static final class LookupResolver
             implements TypeResolver
     {
+        private final MethodHandles.Lookup lookup;
+        private final boolean nestmate;
+        // Hidden classes are always defined in the host lookup's package, so accessibility depends
+        // only on the type; misses are never cached and only ClassDesc keys are retained.
+        private final Set<ClassDesc> accessibleTypes = ConcurrentHashMap.newKeySet();
+
+        private LookupResolver(MethodHandles.Lookup lookup, boolean nestmate)
+        {
+            this.lookup = lookup;
+            this.nestmate = nestmate;
+        }
+
         @Override
         public Resolution resolve(ClassDesc type, ClassDesc generatedType)
         {
+            if (accessibleTypes.contains(type)) {
+                return Resolution.ACCESSIBLE;
+            }
             try {
                 Class<?> resolved = type.resolveConstantDesc(lookup);
                 lookup.accessClass(resolved);
+                accessibleTypes.add(type);
                 return Resolution.ACCESSIBLE;
             }
             catch (ReflectiveOperationException | IllegalArgumentException | LinkageError e) {

@@ -52,6 +52,7 @@ public final class StandardClassDefiner
     private static final MethodTypeDesc LOOKUP_METHOD_TYPE = MethodTypeDesc.of(CD_MethodHandles_Lookup);
 
     private final GeneratedClassLoader classLoader;
+    private final CompilationTarget compilationTarget;
     private final boolean initialize;
     private final ConcurrentMap<String, MethodHandles.Lookup> hiddenClassHosts = new ConcurrentHashMap<>();
     private final Object hiddenClassHostsLock = new Object();
@@ -59,6 +60,7 @@ public final class StandardClassDefiner
     private StandardClassDefiner(ClassLoader parent, ClassLoader overrideLoader, RuntimeData runtimeData, boolean initialize)
     {
         classLoader = new GeneratedClassLoader(parent, overrideLoader, runtimeData);
+        compilationTarget = CompilationTarget.forClassLoader(classLoader);
         this.initialize = initialize;
     }
 
@@ -71,7 +73,7 @@ public final class StandardClassDefiner
     /// [CompiledUnit] for this target before passing it to [StandardClassDefiner#defineUnit(CompiledUnit)].
     public CompilationTarget compilationTarget()
     {
-        return CompilationTarget.forClassLoader(classLoader);
+        return compilationTarget;
     }
 
     /// Returns a builder for a [HiddenClassDefiner] hosted in this definer's generated class
