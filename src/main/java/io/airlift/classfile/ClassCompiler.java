@@ -636,6 +636,10 @@ public final class ClassCompiler
 
     private static void emitIf(IfStatement statement, EmitContext context)
     {
+        if (hasRedundantGuard(statement)) {
+            emitStatement(statement.ifTrue().statements().getFirst(), context);
+            return;
+        }
         Label falseLabel = context.code().newLabel();
         emitBranch(statement.condition(), false, falseLabel, context);
         emitBlock(statement.ifTrue(), context, true);
@@ -655,6 +659,53 @@ public final class ClassCompiler
         // Even a jump in dead code must target an instruction. An empty else or
         // the exit of a nested loop can otherwise point past the method.
         context.code().nop();
+    }
+
+    // In "if (delta != 0) sum += delta", executing the skipped update adds zero,
+    // leaving sum unchanged. Only local operands can be read again without side
+    // effects. Floating-point arithmetic can change signed zero and NaN.
+    private static boolean hasRedundantGuard(IfStatement statement)
+    {
+        if (!statement.ifFalse().isEmpty() ||
+                !(statement.condition() instanceof CoreExpression condition) ||
+                !(condition.node() instanceof ExpressionNode.Binary comparison) ||
+                !comparison.operator().equals("!=")) {
+            return false;
+        }
+        List<Statement> body = statement.ifTrue().statements();
+        if (body.size() != 1 ||
+                !(body.getFirst() instanceof Statements.Expression(CoreExpression action)) ||
+                !(action.node() instanceof ExpressionNode.SetVariable assignment) ||
+                !(assignment.value() instanceof CoreExpression value) ||
+                !(value.node() instanceof ExpressionNode.Binary update)) {
+            return false;
+        }
+
+        return isIdentityUpdate(update, assignment.variable(), comparison.left(), comparison.right()) ||
+                isIdentityUpdate(update, assignment.variable(), comparison.right(), comparison.left());
+    }
+
+    private static boolean isIdentityUpdate(ExpressionNode.Binary update, Variable target, BytecodeExpression operand, BytecodeExpression guardConstant)
+    {
+        if (!(operand instanceof LocalValue) ||
+                !(guardConstant instanceof CoreExpression core) ||
+                !(core.node() instanceof ExpressionNode.Constant literal) ||
+                !(literal.value() instanceof Integer || literal.value() instanceof Long)) {
+            return false;
+        }
+        boolean targetOnLeft = same(update.left(), target) && same(update.right(), operand);
+        if (!targetOnLeft && !(same(update.left(), operand) && same(update.right(), target))) {
+            return false;
+        }
+
+        long skippedValue = ((Number) literal.value()).longValue();
+        return switch (update.operator()) {
+            case "+", "|", "^" -> skippedValue == 0;
+            case "-", "<<", ">>", ">>>" -> targetOnLeft && skippedValue == 0;
+            case "*" -> skippedValue == 1;
+            case "&" -> skippedValue == -1;
+            default -> false;
+        };
     }
 
     private static void emitFor(ForLoop loop, EmitContext context)

@@ -600,10 +600,12 @@ Finalizing or compiling a method validates the complete placement graph:
 - break and continue target appropriate enclosing structures;
 - labels have valid and unambiguous binding points;
 - return values match the method return type;
-- every local is definitely assigned before each read, judged over the control flow
-  the compiler emits: literal conditions fold and short circuits branch as the emitter
-  does, a catch handler starts from the state on entry to its try block, and each
-  inlined finally copy sees the state at the exit it runs for;
+- every local is definitely assigned before each read. Validation follows the
+  emitter's literal folding and short-circuit branches. It retains both paths of
+  a guarded integer update even when the emitter omits a guard that can only
+  skip an identity operation on an assigned local. Each catch handler starts
+  from the state on entry to its try block, and each inlined finally copy sees
+  the state at the exit it runs for;
 - every reachable path through a method other than a class initializer ends in a
   return or throw;
 - constructors invoke exactly one valid `super(...)` or `this(...)` on every

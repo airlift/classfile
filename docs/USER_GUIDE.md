@@ -969,13 +969,17 @@ Model validation rejects control-flow errors the verifier would otherwise report
 the emitted bytes. A local read on a path that never assigned it fails with `Variable
 x might not have been initialized`, and a method other than a class initializer whose
 body can complete without a return or throw fails with `Method can complete without
-returning`. The check follows the control flow the compiler emits, so a literal
-`true` loop condition or a short-circuit condition counts the way Java's
-definite-assignment rules do. The model is built for structured code, as it is for
-structured use of the operand stack, so it does not support two patterns the verifier
-allows. A value left in a reused slot by an earlier scope does not count as an
-assignment, even when its type matches. Copying an unassigned local, as in `y = x`, is
-itself a read of an unassigned local.
+returning`. Validation follows literal conditions and short circuits as Java's
+definite-assignment rules do. It checks both paths of a guarded update such as
+`if (delta != 0) sum += delta`. For integer locals the compiler can emit the
+addition unconditionally because adding zero preserves the assigned value of
+`sum`.
+
+The model requires structured control flow and structured use of the operand
+stack, so it excludes two patterns the verifier allows. A value left in a reused
+slot by an earlier scope does not count as an assignment, even when its type
+matches. Copying an unassigned local, as in `y = x`, is itself a read of an
+unassigned local.
 
 A synthetic expression's setup runs where the expression is evaluated, so when an
 earlier operand of the same statement is already on the operand stack, such as the
