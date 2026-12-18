@@ -807,6 +807,9 @@ public final class ClassCompiler
     private static void emitFinalizers(EmitContext context, int targetDepth)
     {
         int originalDepth = context.finalizerDepth();
+        if (originalDepth == targetDepth) {
+            return;
+        }
         List<ProtectedRegion> suspendedRegions = new ArrayList<>();
         for (int index = originalDepth - 1; index >= targetDepth; index--) {
             FinalizerFrame frame = context.finalizer(index);
@@ -1368,13 +1371,18 @@ public final class ClassCompiler
                 }
             }
             case "return" -> {
-                emitExpressionAs(adapter.value(), context.method().methodType().returnType(), context);
-                TypeKind kind = kind(adapter.value().type());
+                ClassDesc returnType = context.method().methodType().returnType();
+                emitExpressionAs(adapter.value(), returnType, context);
+                TypeKind kind = kind(returnType);
+                if (context.finalizerDepth() == 0) {
+                    context.code().return_(kind);
+                    return;
+                }
+                // A finally block can clear the operand stack, so preserve the result across it.
                 int returnSlot = context.allocateTemporary(kind);
                 context.code().storeLocal(kind, returnSlot);
                 emitFinalizers(context, 0);
-                context.code().loadLocal(kind, returnSlot);
-                context.code().return_(kind(context.method().methodType().returnType()));
+                context.code().loadLocal(kind, returnSlot).return_(kind);
                 context.releaseTemporary(kind, returnSlot);
             }
             case "throw" -> {

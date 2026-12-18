@@ -15,6 +15,9 @@ package io.airlift.classfile;
 
 import org.junit.jupiter.api.Test;
 
+import java.lang.classfile.Attributes;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.attribute.CodeAttribute;
 import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandles;
 import java.util.concurrent.atomic.AtomicLong;
@@ -33,6 +36,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TestEmitterEdgeCases
 {
     private static final AtomicLong NEXT_CLASS_ID = new AtomicLong();
+
+    @Test
+    void testReturnOutsideFinallyNeedsNoTemporary()
+    {
+        ClassDefinition definition = generatedClass("DirectReturn");
+        Parameter left = Parameter.arg("left", int.class);
+        Parameter right = Parameter.arg("right", double.class);
+        definition.method("sum", double.class, left, right).access(PUBLIC, STATIC).body()
+                .ret(left.cast(double.class).add(right));
+
+        assertThat(code(compile(definition), "sum").maxLocals()).isEqualTo(3);
+    }
 
     @Test
     void testNarrowPrimitiveArrayStores()
@@ -146,6 +161,21 @@ class TestEmitterEdgeCases
     {
         ClassDesc type = ClassDesc.of(getClass().getPackageName() + ".Generated" + suffix + NEXT_CLASS_ID.incrementAndGet());
         return ClassDefinition.define(type).access(PUBLIC, FINAL);
+    }
+
+    private static CompiledClass compile(ClassDefinition definition)
+    {
+        return ClassCompiler.forTarget(CompilationTarget.forLookup(MethodHandles.lookup())).compileClass(definition.build());
+    }
+
+    private static CodeAttribute code(CompiledClass compiled, String name)
+    {
+        return ClassFile.of().parse(compiled.classfile()).methods().stream()
+                .filter(method -> method.methodName().equalsString(name))
+                .findFirst()
+                .orElseThrow()
+                .findAttribute(Attributes.code())
+                .orElseThrow();
     }
 
     private static Class<?> define(ClassModel definition)
