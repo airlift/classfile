@@ -394,6 +394,16 @@ Consecutive top-level `CodeBlock` values may be extracted together when every bl
 completes normally. An eligible block may contain expressions, declarations,
 comments, nested blocks, and `if/else` statements composed from the same forms.
 
+When a method exceeds the statement-planning budget and has no method-level
+labels, the planner looks for runs of at least two declaration and use pairs.
+Each pair consists of an initialized local declaration followed by an expression
+or `if` that consumes the local for the last time. Giving each pair its own
+scope lets the emitter reuse local slots and lets the planner extract helpers
+even when the generator declares all its temporaries in the method body.
+A later read or write, including one in a nested block, keeps the local in its
+original scope. The planner reserves one nesting level for the inferred scope
+and another in case a tail or segment helper wraps the pair in a block.
+
 Locals declared by the moved blocks remain ordinary scoped locals in the helper.
 References to parameters and outer locals become helper parameters. A region may
 assign several initialized outer locals when at most one incoming value is read after
@@ -440,11 +450,13 @@ unsupported control flow, an owner-typed hidden-class local, or a descriptor abo
 255 slots remains in the logical method for this pass. The general tail continuations
 described below may still move such code.
 
-The compiler bounds the continuation chain to 256 helpers. If an unusually small
-target would create a deeper chain, adjacent regions are coarsened while retaining a
-conservative estimate below the hard method limit. Compilation fails with a planning
-diagnostic when no bounded allocation-free plan fits. This bounds compiler-added
-frames; it does not guarantee safety for every caller depth or Java stack size.
+The compiler limits the continuation chain to 256 helpers. If an unusually small
+target would create a deeper chain, the planner combines adjacent regions while
+keeping their estimated sizes below the hard method limit. If no grouping fits,
+the outcome depends on the blocks in the chain. A chain containing any inferred
+scope falls back to general tail planning. A chain made entirely of authored
+blocks fails with a planning diagnostic. The bound limits compiler-added frames
+but cannot guarantee safety for every caller depth or Java stack size.
 
 ### General Tail Continuations
 

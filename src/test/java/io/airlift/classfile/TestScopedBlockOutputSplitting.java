@@ -47,6 +47,151 @@ class TestScopedBlockOutputSplitting
     private static final int BLOCK_SUM = BLOCKS * (BLOCKS - 1) / 2;
 
     @Test
+    void testWideScope512FitsJitTargetAfterSplitting()
+    {
+        CompilationPolicy policy = CompilationPolicy.builder().targetMethodCodeLimit(7_200).build();
+        CompiledUnit unit = ClassCompiler.forTarget(CompilationTarget.forLookup(MethodHandles.lookup()))
+                .policy(policy)
+                .compileUnit(BenchmarkClassfileGeneration.wideScopeModel(512));
+
+        assertThat(unit.report().classes().stream().flatMap(info -> info.methods().stream()))
+                .anyMatch(method -> method.name().contains("$blocks$"))
+                .allSatisfy(method -> {
+                    assertThat(method.codeBytes()).isLessThanOrEqualTo(policy.targetMethodCodeLimit());
+                    // One array reference and up to three two-slot long values.
+                    assertThat(method.maxLocals()).isLessThanOrEqualTo(7);
+                });
+    }
+
+    @Test
+    void testFlatTemporariesReuseSlotsAndKeepLaterReferencesLive()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(TestScopedBlockOutputSplitting.class).access(PUBLIC, FINAL);
+        Parameter input = arg("input", int.class);
+        MethodDefinition sum = definition.method("sum", int.class, input).access(PUBLIC, STATIC);
+        Variable result = sum.body().declare("result", constantInt(0));
+        Variable shared = sum.body().declare("shared", input.add(constantInt(1)));
+        sum.body().append(result.set(result.add(shared)));
+        for (int index = 0; index < 60; index++) {
+            Variable delta = sum.body().declare("delta" + index, input.add(constantInt(index)));
+            sum.body().append(result.set(result.add(delta)));
+        }
+        sum.body().append(block(result.set(result.add(shared)))).ret(result);
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget()).policy(SPLITTING_POLICY).compileUnit(definition.build());
+        assertThat(unit.report().classes().stream().flatMap(info -> info.methods().stream()))
+                .anyMatch(method -> method.name().contains("$blocks$"))
+                // At most three parameters, a writable result and one live delta.
+                .allSatisfy(method -> assertThat(method.maxLocals()).isLessThanOrEqualTo(5));
+        Class<?> generated = definer.defineUnit(unit).primaryClass();
+        assertThat(generated.getMethod("sum", int.class).invoke(null, 3)).isEqualTo(2 * 4 + 60 * 3 + 59 * 60 / 2);
+    }
+
+    @Test
+    void testInferredScopesSurviveWithoutHelpers()
+    {
+        // The hidden owner cannot appear in the descriptor of an extracted helper.
+        ClassDesc owner = ClassDesc.of("test.HiddenOwner");
+        ClassDefinition definition = ClassDefinition.define(owner).access(PUBLIC, FINAL);
+        Parameter input = arg("input", owner);
+        CodeBlock.Builder body = definition.method("identity", owner, input).access(PUBLIC, STATIC).body();
+        Variable shared = body.declare("shared", input.invoke("hashCode", int.class));
+        body.append(shared.increment());
+        for (int index = 0; index < 20; index++) {
+            Variable hash = body.declare("hash" + index, input.invoke("hashCode", int.class));
+            body.append(hash.increment());
+        }
+        // Even a later write with no subsequent read keeps the first pair in the outer scope.
+        body.append(block(shared.set(constantInt(0)))).ret(input);
+
+        StatementPlanner.Result planned = StatementPlanner.plan(definition.build(), SPLITTING_POLICY, Set.of(), true);
+        assertThat(planned.generatedMethods()).isEmpty();
+        List<Statement> statements = planned.model().methods().getFirst().body().statements();
+        assertThat(statements.getFirst()).isInstanceOf(Statements.InitializedDeclaration.class);
+        assertThat(statements).hasSize(24);
+        assertThat(statements.subList(2, 22)).allMatch(CodeBlock.class::isInstance);
+    }
+
+    @Test
+    void testTemporaryAtStructuredNestingLimit()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(TestScopedBlockOutputSplitting.class).access(PUBLIC, FINAL);
+        Parameter input = arg("input", int.class);
+        CodeBlock.Builder body = definition.method("sum", int.class, input).access(PUBLIC, STATIC).body();
+        Variable result = body.declare("result", constantInt(0));
+        Variable first = body.declare("first", input.add(constantInt(1)));
+        Statement update = result.set(result.add(first));
+        // The method body and the conditional already account for two levels.
+        for (int level = 0; level < StructuredDepth.MAX_NESTING - 2; level++) {
+            update = block(update);
+        }
+        body.append(IfStatement.builder().condition(input.notEqual(constantInt(0))).then(update).build());
+        for (int index = 0; index < 12; index++) {
+            Variable delta = body.declare("delta" + index, input.add(constantInt(index)));
+            body.append(result.set(result.add(delta)));
+        }
+        body.ret(result);
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget()).policy(SPLITTING_POLICY).compileUnit(definition.build());
+        Class<?> generated = definer.defineUnit(unit).primaryClass();
+        assertThat(generated.getMethod("sum", int.class).invoke(null, 1)).isEqualTo(2 + 12 * 13 / 2);
+    }
+
+    @Test
+    void testTemporaryOneLevelBelowNestingLimitInTailHelper()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(TestScopedBlockOutputSplitting.class).access(PUBLIC, FINAL);
+        CodeBlock.Builder body = definition.method("evaluate", int.class).access(PUBLIC, STATIC).body();
+        Variable first = body.declare("first", constantInt(0));
+        Variable second = body.declare("second", constantInt(0));
+        for (int index = 1; index <= 5; index++) {
+            Variable delta = body.declare("delta" + index, constantInt(index));
+            Statement updates = block(first.set(first.add(delta)), second.set(second.add(delta)));
+            // The method body, conditional and then block put the updates at depth three.
+            for (int depth = 3; depth < StructuredDepth.MAX_NESTING - 1; depth++) {
+                updates = block(updates);
+            }
+            body.append(IfStatement.builder().condition(delta.notEqual(constantInt(0))).then(updates).build());
+        }
+        // Two live outputs and a statement before the return force the general tail planner.
+        body.append(first.set(first.add(second))).ret(first);
+
+        assertOnlyTailContinuations(definition, 2 * (1 + 2 + 3 + 4 + 5));
+    }
+
+    @Test
+    void testInferredScopesFallBackWhenContinuationChainIsTooDeep()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(TestScopedBlockOutputSplitting.class).access(PUBLIC, FINAL);
+        Parameter input = arg("input", int.class);
+        CodeBlock.Builder body = definition.method("sum", int.class, input).access(PUBLIC, STATIC).body();
+        Variable even = body.declare("even", constantInt(4));
+        Variable odd = body.declare("odd", constantInt(10));
+        for (int index = 0; index < 260; index++) {
+            Variable delta = body.declare("delta" + index, input.add(constantInt(index)));
+            Variable result = index % 2 == 0 ? even : odd;
+            body.append(result.set(result.add(delta)));
+        }
+        body.ret(even.add(odd));
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget())
+                .policy(new CompilationPolicy(85, 40, 10, 20, false))
+                .compileUnit(definition.build());
+        assertThat(unit.report().classes().stream().flatMap(info -> info.methods().stream()))
+                .hasSizeGreaterThan(1)
+                .allSatisfy(method -> assertThat(method.codeBytes()).isLessThanOrEqualTo(85));
+        Class<?> generated = definer.defineUnit(unit).primaryClass();
+        assertThat(generated.getMethod("sum", int.class).invoke(null, 1)).isEqualTo(4 + 10 + 260 * 261 / 2);
+    }
+
+    @Test
     void testScopedBlocksWithOneOutputSplit()
             throws ReflectiveOperationException
     {

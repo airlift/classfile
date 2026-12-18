@@ -53,7 +53,9 @@ Generated-execution benchmarks compile and define each workload once during tria
 setup, then measure only the hot generated code. They retain controls for the hidden
 lambda JIT boundary and invocation-density splitting, including common 32, 50, and
 64-field hash shapes. The `wideScope` benchmark sums nonzero array entries using
-256 or 512 short-lived locals.
+256 or 512 short-lived locals. With the benchmark's 7,200-byte target, only the
+512-local method crosses the statement-planning budget and exercises slot reuse
+and splitting.
 
 ```shell
 java -cp "target/test-classes:target/classes:$(cat target/benchmark-classpath.txt)" \

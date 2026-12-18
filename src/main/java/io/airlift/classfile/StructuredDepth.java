@@ -33,14 +33,27 @@ final class StructuredDepth
         new Validator().validate(requireNonNull(statement, "statement is null"), 0, 0, false, NO_PENDING);
     }
 
+    // A top-level statement starts at depth one. Reserve a level for the inferred
+    // scope and another for the chunk inside a tail or segment helper.
+    static boolean canWrap(Statement statement)
+    {
+        Validator validator = new Validator();
+        validator.validate(statement, 1, 0, false, NO_PENDING);
+        return !validator.tooDeepToWrap;
+    }
+
     private static final class Validator
     {
+        private boolean tooDeepToWrap;
         private IdentityHashMap<SyntheticExpression, Integer> expandedDepth;
 
         private void validate(Object value, int depth, int recursion, boolean queued, ArrayDeque<Node> pending)
         {
             if (depth > MAX_NESTING) {
                 throw new IllegalArgumentException("Structured statement nesting exceeds the supported limit of " + MAX_NESTING);
+            }
+            if (depth > MAX_NESTING - 2) {
+                tooDeepToWrap = true;
             }
             if (recursion == MAX_RECURSION) {
                 validateIterative(value, depth);

@@ -111,6 +111,12 @@ public class BenchmarkGeneratedExecution
             CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget())
                     .policy(DEFAULT_POLICY)
                     .compileUnit(BenchmarkClassfileGeneration.wideScopeModel(localCount));
+            boolean split = unit.report().classes().stream()
+                    .flatMap(info -> info.methods().stream())
+                    .anyMatch(method -> method.name().startsWith("sumNonZero$blocks$"));
+            if (split != (localCount == 512)) {
+                throw new IllegalStateException("Unexpected helper layout for " + localCount + " locals");
+            }
             MethodHandles.Lookup lookup = definer.defineUnit(unit).primaryLookup().orElseThrow();
             sumNonZero = lookup.findStatic(lookup.lookupClass(), "sumNonZero", MethodType.methodType(long.class, long[].class));
             values = new long[localCount];
