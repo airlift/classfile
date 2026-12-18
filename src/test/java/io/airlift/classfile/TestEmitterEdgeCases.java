@@ -43,6 +43,31 @@ class TestEmitterEdgeCases
     private static final AtomicLong NEXT_CLASS_ID = new AtomicLong();
 
     @Test
+    void testIntegerUpdatesUseIncrementWithinSignedShortRange()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = generatedClass("IntegerUpdates");
+        Parameter input = Parameter.arg("input", int.class);
+        MethodDefinition method = definition.method("update", int.class, input).access(PUBLIC, STATIC);
+        Variable result = method.body().declare("result", input);
+        method.body()
+                .append(result.set(result.add(constantInt(127))))
+                .append(result.set(result.subtract(constantInt(32768))))
+                .append(result.set(result.add(constantInt(32767))))
+                .append(result.set(result.subtract(constantInt(32769))))
+                .append(result.set(result.add(constantInt(32768))))
+                .append(result.set(result.subtract(constantInt(Integer.MIN_VALUE))))
+                .ret(result);
+
+        CompiledClass compiled = compile(definition);
+        CodeAttribute code = code(compiled, "update");
+        assertThat(opcodes(code)).filteredOn(opcode -> opcode == Opcode.IINC || opcode == Opcode.IINC_W || opcode == Opcode.IADD || opcode == Opcode.ISUB)
+                .containsExactly(Opcode.IINC, Opcode.IINC_W, Opcode.IINC_W, Opcode.ISUB, Opcode.IADD, Opcode.ISUB);
+        Method update = define(compiled).getMethod("update", int.class);
+        assertThat(update.invoke(null, Integer.MAX_VALUE)).isEqualTo(124);
+    }
+
+    @Test
     void testReturnOutsideFinallyNeedsNoTemporary()
     {
         ClassDefinition definition = generatedClass("DirectReturn");

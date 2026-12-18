@@ -58,6 +58,7 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static io.airlift.classfile.Identity.different;
+import static io.airlift.classfile.Identity.same;
 import static java.lang.classfile.TypeKind.DOUBLE;
 import static java.lang.classfile.TypeKind.FLOAT;
 import static java.lang.classfile.TypeKind.LONG;
@@ -909,10 +910,8 @@ public final class ClassCompiler
                 emitArguments(invokeDynamic.arguments(), callSite.invocationType(), context);
                 context.code().invokedynamic(callSite);
             }
-            case ExpressionNode.SetVariable setVariable -> {
-                emitExpressionInto(setVariable.value(), setVariable.variable(), context);
-            }
-            case ExpressionNode.Increment increment -> context.increment(increment.variable());
+            case ExpressionNode.SetVariable setVariable -> emitAssignment(setVariable, context);
+            case ExpressionNode.Increment increment -> context.increment(increment.variable(), 1);
             case ExpressionNode.Adapter adapter -> emitAdapter(adapter, context);
         }
     }
@@ -948,6 +947,29 @@ public final class ClassCompiler
     {
         MethodTypeDesc callSiteType = adaptedType.equals(originalType) ? descriptor : DescriptorUtils.methodType(adaptedType);
         return DynamicCallSiteDesc.of(BootstrapDescriptors.bindingCallSite(), "binding", callSiteType, index);
+    }
+
+    private static void emitAssignment(ExpressionNode.SetVariable assignment, EmitContext context)
+    {
+        Variable target = assignment.variable();
+        if (target.type().equals(ConstantDescs.CD_int) &&
+                assignment.value() instanceof CoreExpression core &&
+                core.node() instanceof ExpressionNode.Binary binary &&
+                (binary.operator().equals("+") || binary.operator().equals("-")) &&
+                same(binary.left(), target)) {
+            OptionalInt constant = intConstant(binary.right());
+            if (constant.isPresent()) {
+                int value = constant.orElseThrow();
+                int delta = binary.operator().equals("+") ? value : -value;
+                // Prefer a single instruction even when wide iinc costs one more byte
+                // than a compact load, bipush or ldc, arithmetic and store in slots 0-3.
+                if (delta >= Short.MIN_VALUE && delta <= Short.MAX_VALUE) {
+                    context.increment(target, delta);
+                    return;
+                }
+            }
+        }
+        emitExpressionInto(assignment.value(), target, context);
     }
 
     private static void emitExpressionInto(BytecodeExpression expression, Variable target, EmitContext context)
@@ -1972,10 +1994,10 @@ public final class ClassCompiler
             code.storeLocal(binding.kind(), binding.slot());
         }
 
-        private void increment(Variable variable)
+        private void increment(Variable variable, int delta)
         {
             LocalBinding binding = resolve(variable);
-            code.iinc(binding.slot(), 1);
+            code.iinc(binding.slot(), delta);
             if (variable.type().equals(ConstantDescs.CD_byte) ||
                     variable.type().equals(ConstantDescs.CD_char) ||
                     variable.type().equals(ConstantDescs.CD_short)) {
