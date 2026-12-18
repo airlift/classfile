@@ -1436,6 +1436,30 @@ class TestRuntimeDefiners
     }
 
     @Test
+    void testNestedBoundHandleWithExactAndErasedParameters()
+            throws ReflectiveOperationException
+    {
+        BoundMethodHandle identity = boundMethodHandle(MethodHandles.identity(String.class));
+        BoundMethodHandle trim = boundMethodHandle(MethodHandles.lookup().findVirtual(String.class, "trim", MethodType.methodType(String.class)));
+        Parameter value = arg("value", Object.class);
+        ClassDefinition definition = ClassDefinition.define(generatedClass("NestedBindings")).access(PUBLIC, FINAL);
+        BytecodeExpression nested = identity.invoke(identity.invoke(value));
+        definition.method("apply", String.class, value).access(PUBLIC, STATIC).body()
+                .ret(trim.invoke(nested).invoke("concat", String.class, identity.invoke(value)));
+
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        CompiledClass compiled = ClassCompiler.forTarget(definer.compilationTarget()).compileClass(definition.build());
+        assertThat(compiled.runtimeData().bindings())
+                .extracting(binding -> ((MethodHandle) binding).type())
+                .containsExactlyInAnyOrder(
+                        MethodType.methodType(String.class, Object.class),
+                        MethodType.methodType(String.class, String.class),
+                        MethodType.methodType(String.class, String.class));
+        Class<?> generated = definer.defineCompiledClass(compiled).lookupClass();
+        assertThat(generated.getMethod("apply", Object.class).invoke(null, " abc ")).isEqualTo("abc abc ");
+    }
+
+    @Test
     void testBoundMethodHandleIsAdaptedForDefinitionTarget()
             throws Throwable
     {
