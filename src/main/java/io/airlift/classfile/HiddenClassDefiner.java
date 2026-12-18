@@ -34,6 +34,7 @@ public final class HiddenClassDefiner
     private final RuntimeData runtimeData;
     private final boolean initialize;
     private final MethodHandles.Lookup.ClassOption[] options;
+    private final CompilationTarget compilationTarget;
 
     private HiddenClassDefiner(Builder builder)
     {
@@ -42,6 +43,7 @@ public final class HiddenClassDefiner
         runtimeData = builder.runtimeData;
         initialize = builder.initialize;
         options = builder.options.clone();
+        compilationTarget = CompilationTarget.forLookup(hostLookup, options);
     }
 
     public static Builder builder(MethodHandles.Lookup hostLookup)
@@ -53,7 +55,7 @@ public final class HiddenClassDefiner
     /// for this target before passing it to [HiddenClassDefiner#defineUnit(CompiledUnit)].
     public CompilationTarget compilationTarget()
     {
-        return CompilationTarget.forLookup(hostLookup, options);
+        return compilationTarget;
     }
 
     /// Compiles and defines one model as a hidden class using this definer's target.
@@ -210,6 +212,8 @@ public final class HiddenClassDefiner
             return this;
         }
 
+        /// Builds the definer and its [CompilationTarget], throwing [CompilationException] if the
+        /// host lookup lacks full privilege access.
         public HiddenClassDefiner build()
         {
             return new HiddenClassDefiner(this);

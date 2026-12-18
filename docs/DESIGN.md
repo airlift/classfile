@@ -41,7 +41,7 @@ The library does not provide:
 - a public model for every JVM instruction;
 - ASM types, visitors, labels, or handles in the public API;
 - byte-for-byte equivalence with ASM output;
-- thread-safe builders or concurrent compilation guarantees;
+- thread-safe model builders;
 - support for Java releases before 25.
 
 ## Design Standard
@@ -816,7 +816,12 @@ Compilation is parameterized by a `CompilationTarget` created from the actual
 defining class loader or hidden-class host lookup. The target supplies the fallback
 JDK hierarchy resolver and accessibility rules. Bundle-defined interfaces and
 superclasses are merged ahead of that resolver, so sibling branch merges work before
-any generated class has been loaded.
+any generated class has been loaded. A `CompilationTarget` is thread-safe and shared
+across compilations on a definer; its caches keep only positive hits (never misses,
+so classes defined later in the same loader remain visible) and retain only
+`ClassDesc`-based metadata (never `Class<?>` instances), with the class-loader
+accessibility cache storing only public, exported types because package-private
+visibility depends on the generated type's package.
 
 Every compiled artifact retains its target. Runtime definers reject artifacts from a
 different defining loader or lookup environment before installing bytes or runtime
@@ -868,12 +873,14 @@ distinct hosted package retains its synthetic host class for the lifetime of the
 `StandardClassDefiner`, while the hosted hidden classes unload independently unless
 `ClassOption.STRONG` is configured.
 
-Builders and compilers are not required to be thread-safe. A fully built runtime
-definer may be reused concurrently. Each definition call keeps its linkage state
-local, while the nominal definer protects its pending classfiles and runtime bindings
-with the generated class loader monitor and serializes per-package hidden-host creation
-under a dedicated lock. A failed definition releases only classfiles from that operation
-that remain pending; JVM classes already loaded or initialized cannot be rolled back.
+Model builders and compiler configurations are not required to be thread-safe. A fully
+built runtime definer and its `CompilationTarget` may be reused concurrently: each
+compilation keeps per-compile linkage state local while sharing the target's positive
+lookup caches, and the nominal definer protects its pending classfiles and runtime
+bindings with the generated class loader monitor and serializes per-package hidden-host
+creation under a dedicated lock. A failed definition releases only classfiles from that
+operation that remain pending; JVM classes already loaded or initialized cannot be
+rolled back.
 
 ## Dependencies
 

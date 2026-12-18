@@ -768,6 +768,51 @@ class TestRuntimeDefiners
     }
 
     @Test
+    void testTargetAccessibilityCacheDoesNotLeakPackagePrivateTypesAcrossPackages()
+    {
+        CompilationTarget target = CompilationTarget.forClassLoader(TestRuntimeDefiners.class.getClassLoader());
+        ClassCompiler compiler = ClassCompiler.forTarget(target);
+
+        ClassDefinition samePackage = ClassDefinition.define(generatedClass("SamePackageAccess")).access(PUBLIC, FINAL);
+        samePackage.method("value", PackagePrivateValue.class).access(PUBLIC, STATIC).body()
+                .ret(constantNull(PackagePrivateValue.class));
+        assertThat(compiler.compileClass(samePackage.build()).classfile()).isNotEmpty();
+
+        ClassDesc otherPackageType = ClassDesc.of("other.pkg.GeneratedOtherPackageAccess" + NEXT_CLASS_ID.incrementAndGet());
+        ClassDefinition otherPackage = ClassDefinition.define(otherPackageType).access(PUBLIC, FINAL);
+        otherPackage.method("value", PackagePrivateValue.class).access(PUBLIC, STATIC).body()
+                .ret(constantNull(PackagePrivateValue.class));
+        assertThatThrownBy(() -> compiler.compileClass(otherPackage.build()))
+                .isInstanceOf(CompilationException.class)
+                .hasMessageContaining("is not accessible from the generated runtime package");
+    }
+
+    @Test
+    void testTargetCachesDoNotCacheLookupMisses()
+            throws Exception
+    {
+        StandardClassDefiner definer = StandardClassDefiner.builder(TestRuntimeDefiners.class.getClassLoader()).build();
+        ClassCompiler compiler = ClassCompiler.forTarget(definer.compilationTarget());
+
+        ClassDesc dependencyType = generatedClass("LaterDefinedDependency");
+        ClassDefinition consumer = ClassDefinition.define(generatedClass("ConsumerOfLaterDependency")).access(PUBLIC, FINAL);
+        consumer.method("create", dependencyType).access(PUBLIC, STATIC).body()
+                .ret(BytecodeExpressions.newInstance(dependencyType, MethodTypeDesc.of(CD_void)));
+
+        assertThat(definer.compilationTarget().hierarchyResolver().getClassInfo(dependencyType)).isNull();
+        assertThatThrownBy(() -> compiler.compileClass(consumer.build()))
+                .isInstanceOf(CompilationException.class);
+
+        ClassDefinition dependency = ClassDefinition.define(dependencyType).access(PUBLIC, FINAL);
+        dependency.defaultConstructor().access(PUBLIC);
+        Class<?> dependencyClass = definer.defineClass(dependency.build());
+
+        assertThat(definer.compilationTarget().hierarchyResolver().getClassInfo(dependencyType)).isNotNull();
+        Class<?> consumerClass = definer.defineCompiledClass(compiler.compileClass(consumer.build()));
+        assertThat(consumerClass.getMethod("create").invoke(null)).isInstanceOf(dependencyClass);
+    }
+
+    @Test
     void testHiddenClassWithoutRuntimeDataHasNoClassData()
             throws IllegalAccessException
     {
@@ -2134,6 +2179,8 @@ class TestRuntimeDefiners
     }
 
     public static final class PublicValue {}
+
+    static final class PackagePrivateValue {}
 
     public static NominalNumber nominalNumber()
     {
