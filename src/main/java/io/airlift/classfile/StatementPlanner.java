@@ -48,15 +48,12 @@ final class StatementPlanner
     // split prematurely, then use a tighter grouping budget so extracted helpers remain below the
     // JIT target selected by CompilationPolicy.
     private static final int METHOD_ESTIMATE_TO_CODE_BUDGET_RATIO = 3;
-    private static final int REGION_ESTIMATE_TO_CODE_BUDGET_RATIO = 2;
+    static final int REGION_ESTIMATE_TO_CODE_BUDGET_RATIO = 2;
     private static final int JIT_COMPLEXITY_ESTIMATE_BUDGET = 7_200;
     private static final int MIN_COMPLEX_INVOCATIONS_PER_BLOCK = 2;
     private static final int MAX_CONTINUATION_DEPTH = 256;
     private static final int MIN_FINAL_CHUNK_BUDGET_DIVISOR = 8;
     private static final int SWITCH_DISPATCH_FANOUT = 16;
-    // Budget an 8-byte lookupswitch entry and a 3-byte goto per case. The emitter
-    // may omit the goto when the arm cannot complete normally.
-    private static final int SWITCH_ENTRY_ESTIMATE = 11 * REGION_ESTIMATE_TO_CODE_BUDGET_RATIO;
     private static final int[] EMPTY_INTS = {};
     private static final BitSet EMPTY_BITSET = new BitSet(0);
 
@@ -1220,16 +1217,18 @@ final class StatementPlanner
             // leaves: contiguous key ranges, each a switch over its own cases
             ArrayList<SwitchCallee> callees = new ArrayList<>();
             List<SwitchStatement.Case> cases = value.cases();
+            int selectorEstimate = ExpressionPlanner.estimate(key);
             int from = 0;
             while (from < cases.size()) {
                 int to = from;
-                long estimate = defaultEstimate;
+                long bodiesEstimate = (long) defaultEstimate + selectorEstimate;
                 while (to < cases.size()) {
-                    int candidateEstimate = SWITCH_ENTRY_ESTIMATE + ExpressionPlanner.estimate(cases.get(to).body());
-                    if (to > from && estimate + candidateEstimate > regionBudget) {
+                    long nextBodies = bodiesEstimate + ExpressionPlanner.estimate(cases.get(to).body());
+                    long candidateEstimate = nextBodies + ClassCompiler.estimateSwitchOverhead(cases, from, to + 1);
+                    if (to > from && candidateEstimate > regionBudget) {
                         break;
                     }
-                    estimate += candidateEstimate;
+                    bodiesEstimate = nextBodies;
                     to++;
                 }
                 Optional<BytecodeExpression> call = defineSwitchHelper(method, body, staged, List.of(value.rewrite(key, cases.subList(from, to), value.defaultCase())), abrupt);
