@@ -15,14 +15,17 @@ package io.airlift.classfile;
 
 import org.junit.jupiter.api.Test;
 
+import java.io.Serializable;
 import java.lang.classfile.Attributes;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.Instruction;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.attribute.CodeAttribute;
 import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Method;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -30,8 +33,10 @@ import java.util.concurrent.atomic.AtomicLong;
 import static io.airlift.classfile.BytecodeExpressions.constantDouble;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
 import static io.airlift.classfile.BytecodeExpressions.constantLong;
+import static io.airlift.classfile.BytecodeExpressions.constantNull;
 import static io.airlift.classfile.BytecodeExpressions.constantString;
 import static io.airlift.classfile.BytecodeExpressions.constantTrue;
+import static io.airlift.classfile.BytecodeExpressions.newArray;
 import static io.airlift.classfile.ClassfileTestUtils.defineHidden;
 import static java.lang.constant.ConstantDescs.CD_int;
 import static java.lang.constant.ConstantDescs.CD_void;
@@ -373,6 +378,131 @@ class TestEmitterEdgeCases
     }
 
     @Test
+    void testReflectiveConstructorResolvesNonJdkAndGeneratedArguments()
+            throws Exception
+    {
+        ClassDefinition classDefinition = generatedClass("NonJdkConstructorArgs");
+
+        // Non-JDK reference array passed to Object parameter
+        classDefinition.method("nonJdkArrayToObject", Object.class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(WidenedConstructor.class, newArray(SubValue[].class, 2)).invoke("value", Object.class));
+
+        // Generated (not yet defined) class passed to Object parameter
+        classDefinition.defaultConstructor().access(PUBLIC);
+        classDefinition.method("generatedToObject", Object.class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(WidenedConstructor.class, BytecodeExpressions.newInstance(classDefinition.type(), MethodTypeDesc.of(CD_void)))
+                        .invoke("value", Object.class));
+
+        // Non-JDK subtype and subtype array passed to non-JDK base type parameter
+        classDefinition.method("subtypeToBase", BaseValue.class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(BaseValueHolder.class, BytecodeExpressions.newInstance(SubValue.class)).invoke("value", BaseValue.class));
+        classDefinition.method("subtypeArrayToBaseArray", BaseValue[].class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(BaseValueArrayHolder.class, newArray(SubValue[].class, 3)).invoke("values", BaseValue[].class));
+
+        // Non-JDK subtype passed to boot (RuntimeException) and platform (SQLException) JDK constructors
+        classDefinition.method("appExceptionToRuntimeException", RuntimeException.class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(RuntimeException.class, BytecodeExpressions.newInstance(AppException.class)));
+        classDefinition.method("appExceptionToSqlException", SQLException.class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(SQLException.class, BytecodeExpressions.newInstance(AppException.class)));
+
+        // Generated array passed to Object[], Cloneable, and Serializable parameters
+        classDefinition.method("generatedArrayToObjectArray", Object[].class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(ObjectArrayHolder.class, newArray(classDefinition.type().arrayType(), 2)).invoke("values", Object[].class));
+        classDefinition.method("generatedArrayToCloneable", Cloneable.class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(CloneableHolder.class, newArray(classDefinition.type().arrayType(), 1)).invoke("value", Cloneable.class));
+        classDefinition.method("generatedArrayToSerializable", Serializable.class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(SerializableHolder.class, newArray(classDefinition.type().arrayType(), 1)).invoke("value", Serializable.class));
+
+        // Most-specific and exact overload selection
+        classDefinition.method("mostSpecificSubtype", String.class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(OverloadedHolder.class, BytecodeExpressions.newInstance(SubValue.class)).invoke("selected", String.class));
+        classDefinition.method("exactOverload", String.class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(OverloadedHolder.class, BytecodeExpressions.newInstance(BaseValue.class)).invoke("selected", String.class));
+        classDefinition.method("mostSpecificArray", String.class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(OverloadedArrayHolder.class, newArray(SubValue[].class, 1)).invoke("selected", String.class));
+        classDefinition.method("stringBuilderExact", String.class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(StringBuilder.class, constantString("ok")).invoke("toString", String.class));
+        classDefinition.method("narrowIntExact", String.class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(NarrowIntHolder.class, constantInt(7)).invoke("selected", String.class));
+
+        // Unloadable generated argument still rules out final classes and array parameters
+        classDefinition.method("generatedVsFinalString", String.class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(StringOrObjectHolder.class, BytecodeExpressions.newInstance(classDefinition.type(), MethodTypeDesc.of(CD_void)))
+                        .invoke("selected", String.class));
+        classDefinition.method("generatedVsArrayParam", String.class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(ArrayOrObjectHolder.class, BytecodeExpressions.newInstance(classDefinition.type(), MethodTypeDesc.of(CD_void)))
+                        .invoke("selected", String.class));
+
+        Class<?> generated = define(classDefinition.build());
+        assertThat(generated.getMethod("nonJdkArrayToObject").invoke(null)).isExactlyInstanceOf(SubValue[].class);
+        assertThat(generated.getMethod("generatedToObject").invoke(null)).isInstanceOf(generated);
+        assertThat(generated.getMethod("subtypeToBase").invoke(null)).isInstanceOf(SubValue.class);
+        Object subtypeArray = generated.getMethod("subtypeArrayToBaseArray").invoke(null);
+        assertThat(subtypeArray).isExactlyInstanceOf(SubValue[].class);
+        assertThat((BaseValue[]) subtypeArray).hasSize(3);
+        assertThat(((RuntimeException) generated.getMethod("appExceptionToRuntimeException").invoke(null)).getCause()).isInstanceOf(AppException.class);
+        assertThat(((SQLException) generated.getMethod("appExceptionToSqlException").invoke(null)).getCause()).isInstanceOf(AppException.class);
+        Object generatedObjectArray = generated.getMethod("generatedArrayToObjectArray").invoke(null);
+        assertThat(generatedObjectArray).isExactlyInstanceOf(generated.arrayType());
+        assertThat((Object[]) generatedObjectArray).hasSize(2);
+        assertThat(generated.getMethod("generatedArrayToCloneable").invoke(null)).isExactlyInstanceOf(generated.arrayType());
+        assertThat(generated.getMethod("generatedArrayToSerializable").invoke(null)).isExactlyInstanceOf(generated.arrayType());
+        assertThat(generated.getMethod("mostSpecificSubtype").invoke(null)).isEqualTo("BaseValue");
+        assertThat(generated.getMethod("exactOverload").invoke(null)).isEqualTo("BaseValue");
+        assertThat(generated.getMethod("mostSpecificArray").invoke(null)).isEqualTo("BaseValue[]");
+        assertThat(generated.getMethod("stringBuilderExact").invoke(null)).isEqualTo("ok");
+        assertThat(generated.getMethod("narrowIntExact").invoke(null)).isEqualTo("int");
+        assertThat(generated.getMethod("generatedVsFinalString").invoke(null)).isEqualTo("Object");
+        assertThat(generated.getMethod("generatedVsArrayParam").invoke(null)).isEqualTo("Object");
+
+        // Owner-loader-only resolution: generated subclass and generated owner share a dedicated definer loader
+        StandardClassDefiner isolatedDefiner = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        ClassDefinition generatedSub = generatedClass("IsolatedSubValue").superClass(BaseValue.class);
+        generatedSub.defaultConstructor().access(PUBLIC);
+        Class<?> generatedSubClass = isolatedDefiner.defineClass(generatedSub.build());
+
+        ClassDefinition generatedOwner = generatedClass("IsolatedOwner");
+        FieldDefinition valueField = generatedOwner.field("value", BaseValue.class).access(PUBLIC, FINAL).build();
+        Parameter valueParam = Parameter.arg("value", BaseValue.class);
+        MethodDefinition ownerCtor = generatedOwner.constructor(valueParam).access(PUBLIC);
+        ownerCtor.body()
+                .invokeSuperConstructor()
+                .append(ownerCtor.thisVariable().setField(valueField, valueParam))
+                .ret();
+        Class<?> generatedOwnerClass = isolatedDefiner.defineClass(generatedOwner.build());
+
+        ClassDefinition caller = generatedClass("IsolatedOwnerCaller");
+        caller.method("create", BaseValue.class).access(PUBLIC, STATIC)
+                .body().ret(BytecodeExpressions.newInstance(
+                                generatedOwnerClass,
+                                BytecodeExpressions.newInstance(generatedSub.type(), MethodTypeDesc.of(CD_void)))
+                        .getField(valueField));
+        Class<?> callerClass = isolatedDefiner.defineClass(caller.build());
+        assertThat(callerClass.getMethod("create").invoke(null)).isExactlyInstanceOf(generatedSubClass);
+
+        // Incompatible, truly ambiguous, narrow-int ambiguous, and unloadable-unknown cases are rejected
+        assertThatThrownBy(() -> BytecodeExpressions.newInstance(BaseValueHolder.class, constantString("wrong")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("No compatible public constructor found");
+        assertThatThrownBy(() -> BytecodeExpressions.newInstance(ObjectArrayHolder.class, newArray(int[].class, 1)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("No compatible public constructor found");
+        assertThatThrownBy(() -> BytecodeExpressions.newInstance(AmbiguousHolder.class, constantNull(SubValue.class), constantNull(SubValue.class)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Constructor is ambiguous");
+        assertThatThrownBy(() -> BytecodeExpressions.newInstance(NarrowIntHolder.class, Parameter.arg("value", short.class)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Constructor is ambiguous");
+        ClassDesc undefinedType = generatedClass("UndefinedArg").type();
+        assertThatThrownBy(() -> BytecodeExpressions.newInstance(MarkerOrObjectHolder.class, constantNull(undefinedType)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("provide an exact MethodTypeDesc");
+        assertThatThrownBy(() -> BytecodeExpressions.newInstance(NestedArrayHolder.class, constantNull(undefinedType.arrayType(2))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("provide an exact MethodTypeDesc");
+    }
+
+    @Test
     void testForInitializerCopiesRemainIndependent()
             throws ReflectiveOperationException
     {
@@ -488,4 +618,171 @@ class TestEmitterEdgeCases
             return value;
         }
     }
+
+    public static class BaseValue {}
+
+    public static final class SubValue
+            extends BaseValue {}
+
+    public interface Marker {}
+
+    public record BaseValueHolder(BaseValue value) {}
+
+    public static final class BaseValueArrayHolder
+    {
+        private final BaseValue[] values;
+
+        public BaseValueArrayHolder(BaseValue[] values)
+        {
+            this.values = values;
+        }
+
+        public BaseValue[] values()
+        {
+            return values;
+        }
+    }
+
+    public static final class ObjectArrayHolder
+    {
+        private final Object[] values;
+
+        public ObjectArrayHolder(Object[] values)
+        {
+            this.values = values;
+        }
+
+        public Object[] values()
+        {
+            return values;
+        }
+    }
+
+    public record CloneableHolder(Cloneable value) {}
+
+    public record SerializableHolder(Serializable value) {}
+
+    public static final class OverloadedHolder
+    {
+        private final String selected;
+
+        public OverloadedHolder(Object value)
+        {
+            this.selected = "Object";
+        }
+
+        public OverloadedHolder(BaseValue value)
+        {
+            this.selected = "BaseValue";
+        }
+
+        public String selected()
+        {
+            return selected;
+        }
+    }
+
+    public static final class OverloadedArrayHolder
+    {
+        private final String selected;
+
+        public OverloadedArrayHolder(Object[] values)
+        {
+            this.selected = "Object[]";
+        }
+
+        public OverloadedArrayHolder(BaseValue[] values)
+        {
+            this.selected = "BaseValue[]";
+        }
+
+        public String selected()
+        {
+            return selected;
+        }
+    }
+
+    public static final class NarrowIntHolder
+    {
+        private final String selected;
+
+        public NarrowIntHolder(byte value)
+        {
+            this.selected = "byte";
+        }
+
+        public NarrowIntHolder(int value)
+        {
+            this.selected = "int";
+        }
+
+        public String selected()
+        {
+            return selected;
+        }
+    }
+
+    public static final class StringOrObjectHolder
+    {
+        private final String selected;
+
+        public StringOrObjectHolder(String value)
+        {
+            this.selected = "String";
+        }
+
+        public StringOrObjectHolder(Object value)
+        {
+            this.selected = "Object";
+        }
+
+        public String selected()
+        {
+            return selected;
+        }
+    }
+
+    public static final class ArrayOrObjectHolder
+    {
+        private final String selected;
+
+        public ArrayOrObjectHolder(BaseValue[] values)
+        {
+            this.selected = "BaseValue[]";
+        }
+
+        public ArrayOrObjectHolder(Object value)
+        {
+            this.selected = "Object";
+        }
+
+        public String selected()
+        {
+            return selected;
+        }
+    }
+
+    public static final class MarkerOrObjectHolder
+    {
+        public MarkerOrObjectHolder(Marker value) {}
+
+        public MarkerOrObjectHolder(Object value) {}
+    }
+
+    public static final class NestedArrayHolder
+    {
+        public NestedArrayHolder(Object[] values) {}
+
+        public NestedArrayHolder(Object[][] values) {}
+    }
+
+    public static final class AmbiguousHolder
+    {
+        public AmbiguousHolder(Object first, BaseValue second) {}
+
+        public AmbiguousHolder(BaseValue first, Object second) {}
+    }
+
+    public static final class AppException
+            extends Exception {}
 }

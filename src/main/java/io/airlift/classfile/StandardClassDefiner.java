@@ -606,6 +606,6 @@ public final class StandardClassDefiner
         if (!type.isClassOrInterface()) {
             throw new IllegalArgumentException("type is not a class: " + type.displayName());
         }
-        return type.packageName().isEmpty() ? type.displayName() : type.packageName() + "." + type.displayName();
+        return DescriptorUtils.binaryName(type);
     }
 }

@@ -202,6 +202,25 @@ public final class DescriptorUtils
         return type.displayName();
     }
 
+    static String binaryName(ClassDesc type)
+    {
+        requireNonNull(type, "type is null");
+        if (type.isArray()) {
+            return type.descriptorString().replace('/', '.');
+        }
+        return type.packageName().isEmpty() ? type.displayName() : type.packageName() + "." + type.displayName();
+    }
+
+    static Optional<Class<?>> resolveClass(ClassDesc type, ClassLoader classLoader)
+    {
+        try {
+            return Optional.of(Class.forName(binaryName(type), false, classLoader));
+        }
+        catch (ClassNotFoundException | LinkageError _) {
+            return Optional.empty();
+        }
+    }
+
     static String quote(String value)
     {
         requireNonNull(value, "value is null");
