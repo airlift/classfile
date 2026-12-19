@@ -31,6 +31,8 @@ import java.lang.classfile.attribute.RuntimeVisibleAnnotationsAttribute;
 import java.lang.classfile.attribute.RuntimeVisibleParameterAnnotationsAttribute;
 import java.lang.classfile.attribute.SignatureAttribute;
 import java.lang.classfile.attribute.SourceFileAttribute;
+import java.lang.classfile.constantpool.ConstantPoolBuilder;
+import java.lang.classfile.constantpool.ConstantPoolException;
 import java.lang.classfile.constantpool.InvokeDynamicEntry;
 import java.lang.classfile.instruction.SwitchCase;
 import java.lang.constant.ClassDesc;
@@ -76,6 +78,7 @@ import static java.util.Objects.requireNonNull;
 /// explicitly authored class boundaries.
 public final class ClassCompiler
 {
+    private static final int JVM_U2_LIMIT = 65_535;
     private static final boolean[] NO_ALIAS_COPY_DECLARATIONS = {};
     private static final int LAMBDA_BOUNDARY_PADDING_PAIR_BYTES = 2;
 
@@ -277,7 +280,7 @@ public final class ClassCompiler
     {
         for (CompilationReport.MethodInfo method : classInfo.methods()) {
             if (method.codeBytes() > policy.hardMethodCodeLimit()) {
-                throw new CompilationException("Generated method %s.%s%s is %s bytes, above the configured %s-byte hard limit"
+                throw new CompilationLimitException("Generated method %s.%s%s is %s bytes, above the configured %s-byte hard limit"
                         .formatted(classInfo.type().displayName(), method.name(), method.type().descriptorString(), method.codeBytes(), policy.hardMethodCodeLimit()));
             }
         }
@@ -290,10 +293,11 @@ public final class ClassCompiler
             LinkageContext linkage,
             Set<HiddenClassLinkage.MethodReference> lambdaImplementations)
     {
+        ConstantPoolBuilder[] constantPool = new ConstantPoolBuilder[1];
         try {
             linkage.requireGeneratedType(definition.type());
             Set<ClassDesc> classDataTypes = LinkageValidator.validate(definition, linkage, classData);
-            byte[] classfile = buildClassfile(definition, bindings, classFile, linkage, Map.of());
+            byte[] classfile = buildClassfile(definition, bindings, classFile, linkage, Map.of(), constantPool);
 
             // The JDK builder enforces the JVM code length limit. When no hidden lambda target
             // needs padding, the probe's measurement describes the final classfile and is kept
@@ -305,7 +309,8 @@ public final class ClassCompiler
                 CompilationReport.ClassInfo unpadded = CompilationReport.measure(classFile, definition, classfile);
                 Map<HiddenClassLinkage.MethodReference, Integer> padding = lambdaBoundaryPadding(unpadded, lambdaImplementations);
                 if (!padding.isEmpty()) {
-                    byte[] paddedClassfile = buildClassfile(definition, bindings, classFile, linkage, padding);
+                    constantPool[0] = null;
+                    byte[] paddedClassfile = buildClassfile(definition, bindings, classFile, linkage, padding, constantPool);
                     if (measureFinalClass) {
                         CompilationReport.ClassInfo paddedInfo = CompilationReport.measure(classFile, definition, paddedClassfile);
                         LinkedHashMap<HiddenClassLinkage.MethodReference, Integer> fittingPadding = new LinkedHashMap<>(padding);
@@ -323,7 +328,8 @@ public final class ClassCompiler
                             classInfo = Optional.of(unpadded);
                         }
                         else {
-                            classfile = buildClassfile(definition, bindings, classFile, linkage, fittingPadding);
+                            constantPool[0] = null;
+                            classfile = buildClassfile(definition, bindings, classFile, linkage, fittingPadding, constantPool);
                         }
                     }
                     else {
@@ -343,6 +349,10 @@ public final class ClassCompiler
             throw e;
         }
         catch (RuntimeException e) {
+            Optional<CompilationLimitException> limitFailure = translateLimitException(definition.type(), Optional.ofNullable(constantPool[0]), e);
+            if (limitFailure.isPresent()) {
+                throw limitFailure.orElseThrow();
+            }
             throw new CompilationException("Failed to compile %s:%n%s".formatted(definition.type().displayName(), definition), e);
         }
     }
@@ -352,14 +362,124 @@ public final class ClassCompiler
             BindingCollector bindings,
             ClassFile classFile,
             LinkageContext linkage,
-            Map<HiddenClassLinkage.MethodReference, Integer> lambdaBoundaryPadding)
+            Map<HiddenClassLinkage.MethodReference, Integer> lambdaBoundaryPadding,
+            ConstantPoolBuilder[] constantPool)
     {
-        return classFile.build(definition.type(), classBuilder -> emitClass(
-                definition,
-                classBuilder,
-                bindings,
-                linkage,
-                lambdaBoundaryPadding));
+        return classFile.build(definition.type(), classBuilder -> {
+            constantPool[0] = classBuilder.constantPool();
+            emitClass(
+                    definition,
+                    classBuilder,
+                    bindings,
+                    linkage,
+                    lambdaBoundaryPadding);
+        });
+    }
+
+    static Optional<CompilationLimitException> translateLimitException(ClassDesc type, Optional<ConstantPoolBuilder> constantPool, RuntimeException exception)
+    {
+        if (!(exception instanceof IllegalArgumentException) || exception instanceof ConstantPoolException) {
+            return Optional.empty();
+        }
+        String message = exception.getMessage();
+        if (message == null) {
+            return Optional.empty();
+        }
+        OptionalInt codeLength = parseCodeLengthOutsideAllowedRange(message);
+        if (codeLength.isPresent() && codeLength.orElseThrow() > CompilationPolicy.JVM_METHOD_CODE_LIMIT) {
+            return Optional.of(new CompilationLimitException(
+                    "Generated class %s exceeds the JVM method code limit of %s bytes: %s"
+                            .formatted(type.displayName(), CompilationPolicy.JVM_METHOD_CODE_LIMIT, message),
+                    exception));
+        }
+        if (message.startsWith("Constant pool is too large")) {
+            return Optional.of(new CompilationLimitException(
+                    "Generated class %s exceeds the JVM constant-pool limit of %s entries: %s"
+                            .formatted(type.displayName(), JVM_U2_LIMIT, message),
+                    exception));
+        }
+        OptionalInt invalidPoolIndex = parseInvalidConstantPoolIndex(message);
+        if (invalidPoolIndex.isPresent() &&
+                invalidPoolIndex.orElseThrow() > JVM_U2_LIMIT &&
+                (constantPool.isEmpty() || constantPool.orElseThrow().size() > JVM_U2_LIMIT)) {
+            return Optional.of(new CompilationLimitException(
+                    "Generated class %s exceeds the JVM constant-pool limit of %s entries: %s"
+                            .formatted(type.displayName(), JVM_U2_LIMIT, message),
+                    exception));
+        }
+        if (message.equals("string too long") || message.startsWith("String too long: ")) {
+            return Optional.of(new CompilationLimitException(
+                    "Generated class %s exceeds the JVM UTF-8 constant length limit of %s bytes: %s"
+                            .formatted(type.displayName(), JVM_U2_LIMIT, message),
+                    exception));
+        }
+        if (message.equals("Label target offset overflow")) {
+            return Optional.of(new CompilationLimitException(
+                    "Generated class %s exceeds the JVM branch-offset limit: %s"
+                            .formatted(type.displayName(), message),
+                    exception));
+        }
+        OptionalInt invalidSlot = parseInvalidSlotIndex(message);
+        if (invalidSlot.isPresent() && invalidSlot.orElseThrow() > JVM_U2_LIMIT) {
+            return Optional.of(new CompilationLimitException(
+                    "Generated class %s exceeds the JVM local-variable slot limit of %s: %s"
+                            .formatted(type.displayName(), JVM_U2_LIMIT, message),
+                    exception));
+        }
+        return Optional.empty();
+    }
+
+    private static OptionalInt parseCodeLengthOutsideAllowedRange(String message)
+    {
+        String prefix = "Code length ";
+        if (!message.startsWith(prefix)) {
+            return OptionalInt.empty();
+        }
+        int suffixIndex = message.indexOf(" is outside the allowed range", prefix.length());
+        if (suffixIndex < 0) {
+            return OptionalInt.empty();
+        }
+        return parseInt(message, prefix.length(), suffixIndex);
+    }
+
+    private static OptionalInt parseInvalidConstantPoolIndex(String message)
+    {
+        int suffixIndex = message.indexOf(" is not a valid index.");
+        if (suffixIndex <= 0) {
+            return OptionalInt.empty();
+        }
+        return parseInt(message, 0, suffixIndex);
+    }
+
+    private static OptionalInt parseInvalidSlotIndex(String message)
+    {
+        String prefix = "Invalid slot index :";
+        if (!message.startsWith(prefix)) {
+            return OptionalInt.empty();
+        }
+        return parseInt(message, prefix.length(), message.length());
+    }
+
+    private static OptionalInt parseInt(String message, int start, int end)
+    {
+        try {
+            return OptionalInt.of(Integer.parseInt(message, start, end, 10));
+        }
+        catch (NumberFormatException _) {
+            return OptionalInt.empty();
+        }
+    }
+
+    private static void checkConstantPoolLimits(ClassDesc type, ConstantPoolBuilder constantPool)
+    {
+        if (constantPool.size() > JVM_U2_LIMIT) {
+            throw new CompilationLimitException("Generated class %s has %s constant-pool entries, above the JVM limit of %s"
+                    .formatted(type.displayName(), constantPool.size(), JVM_U2_LIMIT));
+        }
+        if (constantPool.bootstrapMethodCount() > JVM_U2_LIMIT) {
+            throw new CompilationLimitException("Generated class %s has %s bootstrap methods, above the JVM limit of %s"
+                    .formatted(type.displayName(), constantPool.bootstrapMethodCount(), JVM_U2_LIMIT));
+        }
     }
 
     private Map<HiddenClassLinkage.MethodReference, Integer> lambdaBoundaryPadding(
@@ -433,6 +553,23 @@ public final class ClassCompiler
             LinkageContext linkage,
             Map<HiddenClassLinkage.MethodReference, Integer> lambdaBoundaryPadding)
     {
+        if (definition.interfaces().size() > JVM_U2_LIMIT) {
+            throw new CompilationLimitException("Generated class %s declares %s interfaces, above the JVM limit of %s"
+                    .formatted(definition.type().displayName(), definition.interfaces().size(), JVM_U2_LIMIT));
+        }
+        if (definition.fields().size() > JVM_U2_LIMIT) {
+            throw new CompilationLimitException("Generated class %s declares %s fields, above the JVM limit of %s"
+                    .formatted(definition.type().displayName(), definition.fields().size(), JVM_U2_LIMIT));
+        }
+        if (definition.methods().size() > JVM_U2_LIMIT) {
+            throw new CompilationLimitException("Generated class %s declares %s methods, above the JVM limit of %s"
+                    .formatted(definition.type().displayName(), definition.methods().size(), JVM_U2_LIMIT));
+        }
+        if (definition.recordComponents().size() > JVM_U2_LIMIT) {
+            throw new CompilationLimitException("Generated record %s declares %s components, above the JVM limit of %s"
+                    .formatted(definition.type().displayName(), definition.recordComponents().size(), JVM_U2_LIMIT));
+        }
+
         builder.withFlags(classAccess(definition.access()))
                 .withSuperclass(definition.superClass())
                 .withInterfaceSymbols(definition.interfaces());
@@ -468,6 +605,10 @@ public final class ClassCompiler
         // entries can be reused across methods only within this builder.
         Map<DynamicCallSiteDesc, InvokeDynamicEntry> boundCallSiteEntries = new IdentityHashMap<>();
         for (MethodDefinition.Model method : definition.methods()) {
+            if (method.exceptions().size() > JVM_U2_LIMIT) {
+                throw new CompilationLimitException("Generated method %s.%s%s declares %s exceptions, above the JVM limit of %s"
+                        .formatted(definition.type().displayName(), method.name(), method.methodType().descriptorString(), method.exceptions().size(), JVM_U2_LIMIT));
+            }
             builder.withMethod(method.name(), method.methodType(), access(method.access()), methodBuilder -> {
                 method.signature().ifPresent(signature -> methodBuilder.with(SignatureAttribute.of(signature)));
                 if (!method.exceptions().isEmpty()) {
@@ -508,6 +649,7 @@ public final class ClassCompiler
                 }
             });
         }
+        checkConstantPoolLimits(definition.type(), builder.constantPool());
     }
 
     private static RecordComponentInfo recordComponent(RecordComponentDefinition component)
@@ -544,6 +686,7 @@ public final class ClassCompiler
         if (method.isClassInitializer()) {
             code.return_();
         }
+        checkConstantPoolLimits(definition.type(), code.constantPool());
     }
 
     private static void emitBlock(CodeBlock block, EmitContext context, boolean nested)
@@ -850,7 +993,7 @@ public final class ClassCompiler
         List<ProtectedRegion> catchRegions = new ArrayList<>();
         for (TryCatch.CatchClause catchClause : statement.catches()) {
             Label handler = context.code().newLabel();
-            tryRegion.ranges().forEach(range -> context.code().exceptionCatch(range.start(), range.end(), handler, catchClause.exceptionType()));
+            tryRegion.ranges().forEach(range -> context.exceptionCatch(range.start(), range.end(), handler, catchClause.exceptionType()));
             context.code().labelBinding(handler);
             context.enterScope();
             try {
@@ -878,10 +1021,10 @@ public final class ClassCompiler
 
         if (finallyBlock != null) {
             Label finallyHandler = context.code().newLabel();
-            tryRegion.ranges().forEach(range -> context.code().exceptionCatchAll(range.start(), range.end(), finallyHandler));
+            tryRegion.ranges().forEach(range -> context.exceptionCatchAll(range.start(), range.end(), finallyHandler));
             catchRegions.stream()
                     .flatMap(region -> region.ranges().stream())
-                    .forEach(range -> context.code().exceptionCatchAll(range.start(), range.end(), finallyHandler));
+                    .forEach(range -> context.exceptionCatchAll(range.start(), range.end(), finallyHandler));
             context.code().labelBinding(finallyHandler);
             int throwableSlot = context.allocateTemporary(REFERENCE);
             context.code().astore(throwableSlot);
@@ -1988,6 +2131,7 @@ public final class ClassCompiler
         private Set<LocalValue> nonOwningBindings;
         private Map<Object, LoopLabels> loops;
         private int finalizerDepth;
+        private int exceptionHandlerCount;
 
         private EmitContext(
                 ClassModel definition,
@@ -2166,7 +2310,33 @@ public final class ClassCompiler
         private int allocate(TypeKind kind)
         {
             ArrayDeque<Integer> free = kind.slotSize() == 2 ? freeTwoSlotLocals : freeOneSlotLocals;
-            return free.isEmpty() ? code.allocateLocal(kind) : free.pop();
+            int slot = free.isEmpty() ? code.allocateLocal(kind) : free.pop();
+            if (slot + kind.slotSize() > JVM_U2_LIMIT) {
+                throw new CompilationLimitException("Generated method %s.%s%s exceeds the JVM limit of %s local-variable slots"
+                        .formatted(definition.type().displayName(), method.name(), method.methodType().descriptorString(), JVM_U2_LIMIT));
+            }
+            return slot;
+        }
+
+        private void exceptionCatch(Label start, Label end, Label handler, ClassDesc catchType)
+        {
+            recordExceptionHandler();
+            code.exceptionCatch(start, end, handler, catchType);
+        }
+
+        private void exceptionCatchAll(Label start, Label end, Label handler)
+        {
+            recordExceptionHandler();
+            code.exceptionCatchAll(start, end, handler);
+        }
+
+        private void recordExceptionHandler()
+        {
+            exceptionHandlerCount++;
+            if (exceptionHandlerCount > JVM_U2_LIMIT) {
+                throw new CompilationLimitException("Generated method %s.%s%s exceeds the JVM limit of %s exception handlers"
+                        .formatted(definition.type().displayName(), method.name(), method.methodType().descriptorString(), JVM_U2_LIMIT));
+            }
         }
 
         private int allocateTemporary(TypeKind kind)

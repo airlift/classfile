@@ -964,9 +964,14 @@ boundaries:
   unless `ClassOption.STRONG` is configured.
 
 When a method satisfies the JVM's hard limits but cannot be improved safely, the
-default is to emit runnable code and report the missed optimization. A final method
-above the configured hard code-size limit produces `CompilationException`; the JDK
-classfile API remains the backstop for other classfile-format limits.
+default is to emit runnable code and report the missed optimization. Exceeding a
+configured hard code-size limit, a compiler complexity limit (such as structured
+nesting depth or continuation depth), or a JVM classfile/method size limit (such as
+the 64 KiB method code limit, constant-pool limit, UTF-8 constant length limit,
+parameter or local-variable slot limits, or classfile structural count limits)
+produces `CompilationLimitException`, a subclass of `CompilationException`. Callers
+can test `instanceof CompilationLimitException` to distinguish size and complexity
+limits from linkage, verification, or internal compiler errors.
 
 ## Diagnostics
 

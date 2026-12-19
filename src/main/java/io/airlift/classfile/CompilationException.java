@@ -13,7 +13,7 @@
  */
 package io.airlift.classfile;
 
-/// Indicates that a validated logical model could not be lowered, linked, or verified as a
+/// Indicates that a logical model could not be validated, lowered, linked, or verified as a
 /// classfile for the selected compilation target.
 public class CompilationException
         extends RuntimeException

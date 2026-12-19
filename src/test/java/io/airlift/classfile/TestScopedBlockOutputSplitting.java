@@ -749,7 +749,7 @@ class TestScopedBlockOutputSplitting
         assertThatThrownBy(() -> ClassCompiler.forTarget(definer.compilationTarget())
                 .policy(policy)
                 .compileUnit(definition.build()))
-                .isInstanceOf(CompilationException.class)
+                .isInstanceOf(CompilationLimitException.class)
                 .hasMessageContaining("requested target for method evaluate()I would create 300 continuation helpers")
                 .hasMessageContaining("limits generated continuation depth to 256")
                 .hasMessageContaining("cannot coarsen the helpers within the hard method limit");

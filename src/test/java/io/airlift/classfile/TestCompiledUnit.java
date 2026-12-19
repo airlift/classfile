@@ -649,13 +649,13 @@ class TestCompiledUnit
                 .policy(new CompilationPolicy(1, 1, 1, 1, false));
 
         assertThatThrownBy(() -> compiler.compileClass(model))
-                .isInstanceOf(CompilationException.class)
+                .isInstanceOf(CompilationLimitException.class)
                 .hasMessageContaining("above the configured 1-byte hard limit");
         assertThatThrownBy(() -> compiler.compileClassBundle(List.of(model)))
-                .isInstanceOf(CompilationException.class)
+                .isInstanceOf(CompilationLimitException.class)
                 .hasMessageContaining("above the configured 1-byte hard limit");
         assertThatThrownBy(() -> compiler.compileUnit(model))
-                .isInstanceOf(CompilationException.class)
+                .isInstanceOf(CompilationLimitException.class)
                 .hasMessageContaining("above the configured 1-byte hard limit");
     }
 
@@ -684,13 +684,13 @@ class TestCompiledUnit
         body.append(zero);
         ClassModel oversized = definition.build();
         assertThatThrownBy(() -> compiler.compileClass(oversized))
-                .isInstanceOf(CompilationException.class)
+                .isInstanceOf(CompilationLimitException.class)
                 .hasCauseInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> compiler.compileClassBundle(List.of(oversized)))
-                .isInstanceOf(CompilationException.class)
+                .isInstanceOf(CompilationLimitException.class)
                 .hasCauseInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> compiler.compileUnit(oversized))
-                .isInstanceOf(CompilationException.class)
+                .isInstanceOf(CompilationLimitException.class)
                 .hasCauseInstanceOf(IllegalArgumentException.class);
     }
 
