@@ -262,7 +262,7 @@ public final class MethodDefinition
             slots += descriptor.equals("J") || descriptor.equals("D") ? 2 : 1;
         }
         if (slots > 255) {
-            throw new IllegalArgumentException("Method parameters use %s local-variable slots; the JVM limit is 255%s"
+            throw new CompilationLimitException("Method parameters use %s local-variable slots; the JVM limit is 255%s"
                     .formatted(slots, access.contains(STATIC) ? "" : " including the receiver"));
         }
     }

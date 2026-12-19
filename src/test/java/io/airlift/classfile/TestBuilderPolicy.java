@@ -74,7 +74,7 @@ class TestBuilderPolicy
         ClassDefinition staticDefinition = ClassDefinition.define(ClassDesc.of("test.TooManyStaticParameters"));
         MethodDefinition staticMethod = staticDefinition.method("invalid", void.class, tooManyWideParameters);
         assertThatThrownBy(() -> staticMethod.access(STATIC))
-                .isInstanceOf(IllegalArgumentException.class)
+                .isInstanceOf(CompilationLimitException.class)
                 .hasMessage("Method parameters use 256 local-variable slots; the JVM limit is 255");
 
         Parameter[] maximumInstanceParameters = Stream.concat(
@@ -84,7 +84,7 @@ class TestBuilderPolicy
         ClassDefinition instanceDefinition = ClassDefinition.define(ClassDesc.of("test.TooManyInstanceParameters"));
         MethodDefinition instanceMethod = instanceDefinition.method("invalid", void.class, maximumInstanceParameters);
         assertThatThrownBy(() -> instanceMethod.access(PUBLIC))
-                .isInstanceOf(IllegalArgumentException.class)
+                .isInstanceOf(CompilationLimitException.class)
                 .hasMessage("Method parameters use 256 local-variable slots; the JVM limit is 255 including the receiver");
         instanceMethod.access(STATIC);
     }
@@ -125,7 +125,7 @@ class TestBuilderPolicy
                 "invalid",
                 MethodTypeDesc.of(CD_void, tooManyParameters.stream().map(Parameter::type).toList()),
                 tooManyParameters))
-                .isInstanceOf(IllegalArgumentException.class)
+                .isInstanceOf(CompilationLimitException.class)
                 .hasMessage("Method parameters use 256 local-variable slots; the JVM limit is 255");
     }
 

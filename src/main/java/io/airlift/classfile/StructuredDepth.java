@@ -50,7 +50,7 @@ final class StructuredDepth
         private void validate(Object value, int depth, int recursion, boolean queued, ArrayDeque<Node> pending)
         {
             if (depth > MAX_NESTING) {
-                throw new IllegalArgumentException("Structured statement nesting exceeds the supported limit of " + MAX_NESTING);
+                throw new CompilationLimitException("Structured statement nesting exceeds the supported limit of " + MAX_NESTING);
             }
             if (depth > MAX_NESTING - 2) {
                 tooDeepToWrap = true;

@@ -141,8 +141,8 @@ emitted method. It defaults to the classfile limit of 65,535 bytes.
 
 The JDK Class-File API enforces the 65,535-byte limit during emission. The compiler
 checks a lower configured hard limit after emission. `compileClass(...)`,
-`compileClassBundle(...)`, and `compileUnit(...)` each throw `CompilationException`
-if a method exceeds either limit.
+`compileClassBundle(...)`, and `compileUnit(...)` each throw `CompilationLimitException`
+(a subclass of `CompilationException`) if a method exceeds either limit.
 
 At the default limit, `compileClass(...)`, `compileClassBundle(...)`, and
 `compileUnit(...)` parse the emitted bytes during compilation only when hidden
@@ -150,9 +150,12 @@ lambda targets may need padding. `CompiledUnit.report()` computes and caches the
 report lazily on first access, reusing any measurements already taken during
 compilation.
 
-For descriptors, constant pools, and other bounded classfile structures, the
-compiler relies on the JDK Class-File API and the JVM's checks during class
-definition and linkage.
+JVM classfile-format limits detected directly or reported by the JDK Class-File API
+during emission (including the 65,535-byte method code limit, constant-pool count,
+UTF-8 constant length, local-variable slots, and checked counts for interfaces,
+fields, methods, declared method exceptions, and authored exception handlers), as
+well as compiler complexity limits such as continuation depth and structured nesting
+depth, are also reported as `CompilationLimitException`.
 
 Lower hard limits are useful in tests because they exercise splitting without
 creating enormous fixtures.
@@ -459,7 +462,7 @@ target would create a deeper chain, the planner combines adjacent regions while
 keeping their estimated sizes below the hard method limit. If no grouping fits,
 the outcome depends on the blocks in the chain. A chain containing any inferred
 scope falls back to general tail planning. A chain made entirely of authored
-blocks fails with a planning diagnostic. The bound limits compiler-added frames
+blocks fails with `CompilationLimitException`. The bound limits compiler-added frames
 but cannot guarantee safety for every caller depth or Java stack size.
 
 ### General Tail Continuations
@@ -833,7 +836,7 @@ layout, local indexes, branch widths, and instruction forms selected during emis
 The compiler does not repeat planning after measuring the emitted bytecode.
 
 If a method exceeds 65,535 bytes, the JDK builder rejects it during emission.
-The resulting `CompilationException` carries the JDK's code-length error as its
+The resulting `CompilationLimitException` carries the JDK's code-length error as its
 cause. If the method fits in 65,535 bytes but exceeds a lower configured hard
 limit, the compiler reports the physical class, method name, descriptor, actual
 bytecode length, and configured limit.
