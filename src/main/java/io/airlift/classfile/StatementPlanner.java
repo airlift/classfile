@@ -802,9 +802,9 @@ final class StatementPlanner
             return blocks.stream().mapToInt(ExpressionPlanner::estimate).sum();
         }
 
-        private static CompilationException continuationDepthException(MethodDefinition.Model method, int desiredDepth)
+        private static CompilationLimitException continuationDepthException(MethodDefinition.Model method, int desiredDepth)
         {
-            return new CompilationException("The requested target for method %s%s would create %s continuation helpers, but the compiler limits generated continuation depth to %s and cannot coarsen the helpers within the hard method limit"
+            return new CompilationLimitException("The requested target for method %s%s would create %s continuation helpers, but the compiler limits generated continuation depth to %s and cannot coarsen the helpers within the hard method limit"
                     .formatted(method.name(), method.methodType().descriptorString(), desiredDepth, MAX_CONTINUATION_DEPTH));
         }
 

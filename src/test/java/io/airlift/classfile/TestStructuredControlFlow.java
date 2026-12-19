@@ -50,7 +50,7 @@ class TestStructuredControlFlow
         ClassDefinition definition = generatedClass("DeepStructuredNesting");
         definition.method("value", int.class).access(PUBLIC, STATIC).body().append(body);
         assertThatThrownBy(definition::build)
-                .isInstanceOf(IllegalArgumentException.class)
+                .isInstanceOf(CompilationLimitException.class)
                 .hasMessage("Structured statement nesting exceeds the supported limit of " + StructuredDepth.MAX_NESTING);
     }
 
