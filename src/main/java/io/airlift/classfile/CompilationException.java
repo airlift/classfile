@@ -15,6 +15,9 @@ package io.airlift.classfile;
 
 /// Indicates that a validated logical model could not be lowered, linked, or verified as a
 /// classfile for the selected compilation target.
+///
+/// [CompilationLimitException] can also be thrown while building the model when a method exceeds
+/// the JVM parameter-slot limit or the structured nesting-depth limit.
 public class CompilationException
         extends RuntimeException
 {

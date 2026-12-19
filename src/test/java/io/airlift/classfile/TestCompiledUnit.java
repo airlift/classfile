@@ -649,13 +649,13 @@ class TestCompiledUnit
                 .policy(new CompilationPolicy(1, 1, 1, 1, false));
 
         assertThatThrownBy(() -> compiler.compileClass(model))
-                .isInstanceOf(CompilationException.class)
+                .isInstanceOf(CompilationLimitException.class)
                 .hasMessageContaining("above the configured 1-byte hard limit");
         assertThatThrownBy(() -> compiler.compileClassBundle(List.of(model)))
-                .isInstanceOf(CompilationException.class)
+                .isInstanceOf(CompilationLimitException.class)
                 .hasMessageContaining("above the configured 1-byte hard limit");
         assertThatThrownBy(() -> compiler.compileUnit(model))
-                .isInstanceOf(CompilationException.class)
+                .isInstanceOf(CompilationLimitException.class)
                 .hasMessageContaining("above the configured 1-byte hard limit");
     }
 
@@ -683,14 +683,21 @@ class TestCompiledUnit
 
         body.append(zero);
         ClassModel oversized = definition.build();
+        String expectedMessage = "Generated method %s.<clinit>()void is 65537 bytes, above the JVM limit of 65535 bytes"
+                .formatted(type.displayName());
         assertThatThrownBy(() -> compiler.compileClass(oversized))
-                .isInstanceOf(CompilationException.class)
-                .hasCauseInstanceOf(IllegalArgumentException.class);
+                .isInstanceOf(CompilationLimitException.class)
+                .hasMessage(expectedMessage)
+                .hasCauseInstanceOf(IllegalArgumentException.class)
+                .cause()
+                .hasMessageContaining("Code length 65537 is outside the allowed range");
         assertThatThrownBy(() -> compiler.compileClassBundle(List.of(oversized)))
-                .isInstanceOf(CompilationException.class)
+                .isInstanceOf(CompilationLimitException.class)
+                .hasMessage(expectedMessage)
                 .hasCauseInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> compiler.compileUnit(oversized))
-                .isInstanceOf(CompilationException.class)
+                .isInstanceOf(CompilationLimitException.class)
+                .hasMessage(expectedMessage)
                 .hasCauseInstanceOf(IllegalArgumentException.class);
     }
 

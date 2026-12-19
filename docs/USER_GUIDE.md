@@ -931,7 +931,7 @@ boundaries:
   are moved only when the compiler can prove equivalent Java behavior.
 - **One indivisible operation can still be too large.** If a method exceeds
   65,535 bytes of bytecode, the JDK builder rejects it during emission and
-  `CompilationException` wraps the JDK's code-length error. If emission succeeds
+  `CompilationLimitException` wraps the JDK's code-length error. If emission succeeds
   but the method exceeds a lower configured hard limit, the compiler reports the
   physical method name, actual bytecode length, and configured limit.
 - **Class-level heroics are limited.** Under helper-count or constant-pool pressure,
@@ -964,9 +964,18 @@ boundaries:
   unless `ClassOption.STRONG` is configured.
 
 When a method satisfies the JVM's hard limits but cannot be improved safely, the
-default is to emit runnable code and report the missed optimization. A final method
-above the configured hard code-size limit produces `CompilationException`; the JDK
-classfile API remains the backstop for other classfile-format limits.
+default is to emit runnable code and report the missed optimization. Exceeding a
+configured hard code-size limit, a compiler complexity limit (structured nesting depth
+or continuation depth), or a JVM classfile/method size limit (the 65,535-byte method
+code limit, constant-pool count, UTF-8 constant length, parameter or local-variable
+slots, or checked counts for interfaces, fields, methods, declared method exceptions,
+and authored exception handlers) produces `CompilationLimitException`, a subclass of
+`CompilationException`. Parameter-slot and structured nesting-depth limits surface
+while building the model (such as from `MethodDefinition.access(...)` and
+`ClassDefinition.build()`), so callers that distinguish size and complexity limits
+from linkage, verification, or internal compiler errors via
+`instanceof CompilationLimitException` should cover model building as well as
+compilation.
 
 ## Diagnostics
 

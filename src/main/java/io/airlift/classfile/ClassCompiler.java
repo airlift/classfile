@@ -285,7 +285,7 @@ public final class ClassCompiler
     {
         for (CompilationReport.MethodInfo method : classInfo.methods()) {
             if (method.codeBytes() > policy.hardMethodCodeLimit()) {
-                throw new CompilationException("Generated method %s.%s%s is %s bytes, above the configured %s-byte hard limit"
+                throw new CompilationLimitException("Generated method %s.%s%s is %s bytes, above the configured %s-byte hard limit"
                         .formatted(classInfo.type().displayName(), method.name(), method.type().descriptorString(), method.codeBytes(), policy.hardMethodCodeLimit()));
             }
         }
@@ -362,12 +362,21 @@ public final class ClassCompiler
             LinkageContext linkage,
             Map<HiddenClassLinkage.MethodReference, Integer> lambdaBoundaryPadding)
     {
-        return classFile.build(definition.type(), classBuilder -> emitClass(
-                definition,
-                classBuilder,
-                bindings,
-                linkage,
-                lambdaBoundaryPadding));
+        try {
+            return classFile.build(definition.type(), classBuilder -> emitClass(
+                    definition,
+                    classBuilder,
+                    bindings,
+                    linkage,
+                    lambdaBoundaryPadding));
+        }
+        catch (RuntimeException e) {
+            Optional<CompilationLimitException> limit = ClassLimits.translate(definition.type(), e);
+            if (limit.isPresent()) {
+                throw limit.orElseThrow();
+            }
+            throw e;
+        }
     }
 
     private Map<HiddenClassLinkage.MethodReference, Integer> lambdaBoundaryPadding(
@@ -441,6 +450,8 @@ public final class ClassCompiler
             LinkageContext linkage,
             Map<HiddenClassLinkage.MethodReference, Integer> lambdaBoundaryPadding)
     {
+        ClassLimits.checkClass(definition);
+
         builder.withFlags(classAccess(definition.access()))
                 .withSuperclass(definition.superClass())
                 .withInterfaceSymbols(definition.interfaces());
@@ -476,6 +487,7 @@ public final class ClassCompiler
         // entries can be reused across methods only within this builder.
         Map<DynamicCallSiteDesc, InvokeDynamicEntry> boundCallSiteEntries = new IdentityHashMap<>();
         for (MethodDefinition.Model method : definition.methods()) {
+            ClassLimits.checkMethodExceptions(definition.type(), method);
             builder.withMethod(method.name(), method.methodType(), access(method.access()), methodBuilder -> {
                 method.signature().ifPresent(signature -> methodBuilder.with(SignatureAttribute.of(signature)));
                 if (!method.exceptions().isEmpty()) {
@@ -516,6 +528,7 @@ public final class ClassCompiler
                 }
             });
         }
+        ClassLimits.checkConstantPool(definition.type(), builder.constantPool());
     }
 
     private static RecordComponentInfo recordComponent(RecordComponentDefinition component)
@@ -919,7 +932,7 @@ public final class ClassCompiler
         List<ProtectedRegion> catchRegions = new ArrayList<>();
         for (TryCatch.CatchClause catchClause : statement.catches()) {
             Label handler = context.code().newLabel();
-            tryRegion.ranges().forEach(range -> context.code().exceptionCatch(range.start(), range.end(), handler, catchClause.exceptionType()));
+            tryRegion.ranges().forEach(range -> context.exceptionCatch(range.start(), range.end(), handler, catchClause.exceptionType()));
             context.code().labelBinding(handler);
             context.enterScope();
             try {
@@ -947,10 +960,10 @@ public final class ClassCompiler
 
         if (finallyBlock != null) {
             Label finallyHandler = context.code().newLabel();
-            tryRegion.ranges().forEach(range -> context.code().exceptionCatchAll(range.start(), range.end(), finallyHandler));
+            tryRegion.ranges().forEach(range -> context.exceptionCatchAll(range.start(), range.end(), finallyHandler));
             catchRegions.stream()
                     .flatMap(region -> region.ranges().stream())
-                    .forEach(range -> context.code().exceptionCatchAll(range.start(), range.end(), finallyHandler));
+                    .forEach(range -> context.exceptionCatchAll(range.start(), range.end(), finallyHandler));
             context.code().labelBinding(finallyHandler);
             int throwableSlot = context.allocateTemporary(REFERENCE);
             context.code().astore(throwableSlot);
@@ -2057,6 +2070,7 @@ public final class ClassCompiler
         private Set<LocalValue> nonOwningBindings;
         private Map<Object, LoopLabels> loops;
         private int finalizerDepth;
+        private int exceptionHandlerCount;
 
         private EmitContext(
                 ClassModel definition,
@@ -2235,7 +2249,27 @@ public final class ClassCompiler
         private int allocate(TypeKind kind)
         {
             ArrayDeque<Integer> free = kind.slotSize() == 2 ? freeTwoSlotLocals : freeOneSlotLocals;
-            return free.isEmpty() ? code.allocateLocal(kind) : free.pop();
+            int slot = free.isEmpty() ? code.allocateLocal(kind) : free.pop();
+            ClassLimits.checkLocalSlots(definition.type(), method, slot + kind.slotSize());
+            return slot;
+        }
+
+        private void exceptionCatch(Label start, Label end, Label handler, ClassDesc catchType)
+        {
+            recordExceptionHandler();
+            code.exceptionCatch(start, end, handler, catchType);
+        }
+
+        private void exceptionCatchAll(Label start, Label end, Label handler)
+        {
+            recordExceptionHandler();
+            code.exceptionCatchAll(start, end, handler);
+        }
+
+        private void recordExceptionHandler()
+        {
+            exceptionHandlerCount++;
+            ClassLimits.checkExceptionHandlers(definition.type(), method, exceptionHandlerCount);
         }
 
         private int allocateTemporary(TypeKind kind)
