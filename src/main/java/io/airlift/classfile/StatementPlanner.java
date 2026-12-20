@@ -1304,7 +1304,7 @@ final class StatementPlanner
                             .build());
                 }
                 statements.addAll(callThenReturn(callees.getLast().call(), returnType).statements());
-                return statements;
+                return List.copyOf(statements);
             }
             Statement chain = new Statements.Expression(callees.getLast().call());
             for (int index = callees.size() - 2; index >= 0; index--) {
