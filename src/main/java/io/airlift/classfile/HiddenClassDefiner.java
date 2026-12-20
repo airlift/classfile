@@ -27,6 +27,13 @@ import static java.util.Objects.requireNonNull;
 /// Hidden classes are not discoverable by binary name. Compile for this definer's
 /// [HiddenClassDefiner#compilationTarget()] and retain the returned lookup or [DefinedUnit] to
 /// access the generated classes.
+///
+/// A definer is immutable and safe to share across threads. Callers that define many classes or
+/// reuse one compiled template with distinct class data can keep a single definer and pass
+/// per-definition [RuntimeData] to [#defineClass(ClassModel,RuntimeData)],
+/// [#defineCompiledClass(CompiledClass,RuntimeData)], or
+/// [#defineUnit(CompiledUnit,RuntimeData)] without rebuilding the definer or its
+/// [CompilationTarget].
 public final class HiddenClassDefiner
 {
     private final MethodHandles.Lookup hostLookup;
@@ -61,13 +68,21 @@ public final class HiddenClassDefiner
     /// Compiles and defines one model as a hidden class using this definer's target.
     public MethodHandles.Lookup defineClass(ClassModel definition)
     {
+        return defineClass(definition, RuntimeData.EMPTY);
+    }
+
+    /// Compiles and defines one model as a hidden class using this definer's target and the
+    /// supplied runtime data.
+    public MethodHandles.Lookup defineClass(ClassModel definition, RuntimeData runtimeData)
+    {
         requireNonNull(definition, "definition is null");
-        if (!runtimeData.bindings().isEmpty()) {
+        RuntimeData configuredRuntimeData = RuntimeData.merge(this.runtimeData, requireNonNull(runtimeData, "runtimeData is null"));
+        if (!configuredRuntimeData.bindings().isEmpty()) {
             throw new IllegalStateException("Preconfigured bindings cannot be used when compiling a class definition");
         }
         ClassCompiler compiler = ClassCompiler.forTarget(compilationTarget());
-        if (runtimeData.classData().isPresent()) {
-            compiler = compiler.classData(runtimeData.classData().orElseThrow());
+        if (configuredRuntimeData.classData().isPresent()) {
+            compiler = compiler.classData(configuredRuntimeData.classData().orElseThrow());
         }
         CompiledClass compiledClass = compiler.compileClass(definition);
         return defineCompiledClass(compiledClass);
@@ -77,9 +92,18 @@ public final class HiddenClassDefiner
     /// definer's target.
     public MethodHandles.Lookup defineCompiledClass(CompiledClass compiledClass)
     {
+        return defineCompiledClass(compiledClass, RuntimeData.EMPTY);
+    }
+
+    /// Defines an already compiled hidden class with the supplied runtime data. The artifact must
+    /// have been compiled for this definer's target.
+    public MethodHandles.Lookup defineCompiledClass(CompiledClass compiledClass, RuntimeData runtimeData)
+    {
         requireNonNull(compiledClass, "compiledClass is null");
+        requireNonNull(runtimeData, "runtimeData is null");
         compiledClass.target().requireCompatibleWith(compilationTarget());
-        RuntimeData effectiveRuntimeData = RuntimeData.merge(runtimeData, compiledClass.runtimeData());
+        RuntimeData configuredRuntimeData = RuntimeData.merge(this.runtimeData, runtimeData);
+        RuntimeData effectiveRuntimeData = RuntimeData.merge(configuredRuntimeData, compiledClass.runtimeData());
         compiledClass.validateRuntimeData(effectiveRuntimeData);
         try {
             if (compiledClass.lambdaFactoryRequired()) {
@@ -107,9 +131,19 @@ public final class HiddenClassDefiner
     /// lookups. The unit must have been compiled for this definer's target.
     public DefinedUnit defineUnit(CompiledUnit unit)
     {
+        return defineUnit(unit, RuntimeData.EMPTY);
+    }
+
+    /// Defines every physical class in dependency order with the supplied runtime data and returns
+    /// the primary class and hidden lookups. The unit must have been compiled for this definer's
+    /// target.
+    public DefinedUnit defineUnit(CompiledUnit unit, RuntimeData runtimeData)
+    {
         requireNonNull(unit, "unit is null");
+        requireNonNull(runtimeData, "runtimeData is null");
         unit.target().requireCompatibleWith(compilationTarget());
-        unit.validateDefinable(runtimeData);
+        RuntimeData configuredRuntimeData = RuntimeData.merge(this.runtimeData, runtimeData);
+        unit.validateDefinable(configuredRuntimeData);
         Map<CompiledUnit.LinkedMethod, MethodHandle> linkedMethods = new LinkedHashMap<>();
         Map<ClassDesc, Class<?>> classes = new LinkedHashMap<>();
         Map<ClassDesc, MethodHandles.Lookup> lookups = new LinkedHashMap<>();
@@ -122,7 +156,7 @@ public final class HiddenClassDefiner
                 }
                 return handle;
             });
-            RuntimeData effectiveRuntimeData = RuntimeData.merge(runtimeData, compiledRuntimeData);
+            RuntimeData effectiveRuntimeData = RuntimeData.merge(configuredRuntimeData, compiledRuntimeData);
             unit.validateRuntimeData(type, effectiveRuntimeData);
             MethodHandles.Lookup defined;
             try {

@@ -36,6 +36,7 @@ import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CyclicBarrier;
@@ -846,6 +847,141 @@ class TestRuntimeDefiners
                 .build()
                 .defineClass(definition);
         assertThat(hidden.findStatic(hidden.lookupClass(), "value", MethodType.methodType(String.class)).invoke()).isSameAs(data);
+    }
+
+    @Test
+    void testHiddenClassDefinerPerCallRuntimeData()
+            throws Throwable
+    {
+        HiddenClassDefiner definer = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+        ClassCompiler compiler = ClassCompiler.forTarget(definer.compilationTarget());
+
+        String boundSuffix = new String("-bound");
+        ClassDefinition classDefinition = ClassDefinition.define(generatedClass("PerCallRuntimeData")).access(PUBLIC, FINAL);
+        classDefinition.method("value", String.class)
+                .access(PUBLIC, STATIC)
+                .body()
+                .ret(classData(String.class).invoke("concat", String.class, boundConstant(boundSuffix, String.class)));
+        ClassModel model = classDefinition.build();
+
+        String firstData = new String("first");
+        String secondData = new String("second");
+
+        // defineClass(ClassModel, RuntimeData)
+        MethodHandles.Lookup firstDefined = definer.defineClass(model, RuntimeData.ofClassData(firstData));
+        MethodHandles.Lookup secondDefined = definer.defineClass(model, RuntimeData.ofClassData(secondData));
+        assertThat(firstDefined.lookupClass()).isNotSameAs(secondDefined.lookupClass());
+        assertThat(firstDefined.findStatic(firstDefined.lookupClass(), "value", MethodType.methodType(String.class)).invoke())
+                .isEqualTo("first-bound");
+        assertThat(secondDefined.findStatic(secondDefined.lookupClass(), "value", MethodType.methodType(String.class)).invoke())
+                .isEqualTo("second-bound");
+
+        // defineCompiledClass(CompiledClass, RuntimeData)
+        CompiledClass compiledClass = compiler.compileClass(model);
+        MethodHandles.Lookup firstCompiled = definer.defineCompiledClass(compiledClass, RuntimeData.ofClassData(firstData));
+        MethodHandles.Lookup secondCompiled = definer.defineCompiledClass(compiledClass, RuntimeData.ofClassData(secondData));
+        assertThat(firstCompiled.lookupClass()).isNotSameAs(secondCompiled.lookupClass());
+        assertThat(firstCompiled.findStatic(firstCompiled.lookupClass(), "value", MethodType.methodType(String.class)).invoke())
+                .isEqualTo("first-bound");
+        assertThat(secondCompiled.findStatic(secondCompiled.lookupClass(), "value", MethodType.methodType(String.class)).invoke())
+                .isEqualTo("second-bound");
+
+        // defineUnit(CompiledUnit, RuntimeData) with reusable split template + placeholder
+        Placeholder<Integer> scale = Placeholder.of("scale", int.class);
+        ClassDefinition unitDefinition = ClassDefinition.define(generatedClass("PerCallUnitRuntimeData")).access(PUBLIC, FINAL);
+        Parameter input = arg("input", int.class);
+        MethodDefinition compute = unitDefinition.method("compute", int.class, input).access(PUBLIC, STATIC);
+        Variable accumulator = compute.body().declare("accumulator", input.multiply(placeholder(scale)));
+        for (int index = 0; index < 30; index++) {
+            compute.body().append(accumulator.set(accumulator.add(constantInt(1))));
+        }
+        compute.body().ret(accumulator.add(classData(Integer.class).invoke("intValue", int.class)));
+
+        CompiledUnit template = compiler
+                .policy(CompilationPolicy.builder()
+                        .hardMethodCodeLimit(65_535)
+                        .targetMethodCodeLimit(80)
+                        .maxInlineSize(35)
+                        .frequentInlineSize(40)
+                        .build())
+                .compileUnit(unitDefinition.build());
+        assertThat(template.report().classes().getFirst().methods().size()).isGreaterThan(2);
+
+        DefinedUnit firstUnit = definer.defineUnit(template.bind(Map.of(scale, 2)), RuntimeData.ofClassData(100));
+        DefinedUnit secondUnit = definer.defineUnit(template.bind(Map.of(scale, 3)), RuntimeData.ofClassData(200));
+        assertThat(firstUnit.primaryClass()).isNotSameAs(secondUnit.primaryClass());
+        assertThat(firstUnit.primaryLookup().orElseThrow()
+                .findStatic(firstUnit.primaryClass(), "compute", MethodType.methodType(int.class, int.class))
+                .invoke(5))
+                .isEqualTo(140);
+        assertThat(secondUnit.primaryLookup().orElseThrow()
+                .findStatic(secondUnit.primaryClass(), "compute", MethodType.methodType(int.class, int.class))
+                .invoke(5))
+                .isEqualTo(245);
+
+        // Null checks
+        assertThatThrownBy(() -> definer.defineClass(model, null))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessage("runtimeData is null");
+        assertThatThrownBy(() -> definer.defineCompiledClass(compiledClass, null))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessage("runtimeData is null");
+        assertThatThrownBy(() -> definer.defineUnit(template, null))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessage("runtimeData is null");
+
+        // Wrong classData type is rejected
+        assertThatThrownBy(() -> definer.defineCompiledClass(compiledClass, RuntimeData.ofClassData(42)))
+                .isInstanceOf(CompilationException.class)
+                .hasMessageContaining("runtime class data");
+        assertThatThrownBy(() -> definer.defineUnit(template.bind(Map.of(scale, 2)), RuntimeData.ofClassData("wrong")))
+                .isInstanceOf(CompilationException.class)
+                .hasMessageContaining("runtime class data");
+
+        // Preconfigured bindings on per-call RuntimeData are rejected for defineClass
+        assertThatThrownBy(() -> definer.defineClass(model, new RuntimeData(Optional.of(firstData), List.of("binding"))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Preconfigured bindings cannot be used when compiling a class definition");
+
+        // Conflicts with definer-configured or compiled RuntimeData use value identity
+        String configuredData = new String("equal-data");
+        String equalDifferentData = new String("equal-data");
+        HiddenClassDefiner configuredDefiner = HiddenClassDefiner.builder(MethodHandles.lookup())
+                .runtimeData(RuntimeData.ofClassData(configuredData))
+                .build();
+        ClassCompiler configuredCompiler = ClassCompiler.forTarget(configuredDefiner.compilationTarget());
+        CompiledClass configuredCompiledClass = configuredCompiler.compileClass(model);
+        CompiledUnit configuredCompiledUnit = configuredCompiler.compileUnit(model);
+
+        assertThatThrownBy(() -> configuredDefiner.defineClass(model, RuntimeData.ofClassData(equalDifferentData)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Runtime data is incompatible");
+        assertThatThrownBy(() -> configuredDefiner.defineCompiledClass(configuredCompiledClass, RuntimeData.ofClassData(equalDifferentData)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Runtime data is incompatible");
+        assertThatThrownBy(() -> configuredDefiner.defineUnit(configuredCompiledUnit, RuntimeData.ofClassData(equalDifferentData)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Runtime data is incompatible");
+
+        // Same-identity RuntimeData succeeds
+        MethodHandles.Lookup matchingLookup = configuredDefiner.defineCompiledClass(configuredCompiledClass, RuntimeData.ofClassData(configuredData));
+        assertThat(matchingLookup.findStatic(matchingLookup.lookupClass(), "value", MethodType.methodType(String.class)).invoke())
+                .isEqualTo("equal-data-bound");
+        DefinedUnit matchingUnit = configuredDefiner.defineUnit(configuredCompiledUnit, RuntimeData.ofClassData(configuredData));
+        assertThat(matchingUnit.primaryLookup().orElseThrow()
+                .findStatic(matchingUnit.primaryClass(), "value", MethodType.methodType(String.class))
+                .invoke())
+                .isEqualTo("equal-data-bound");
+
+        // Conflict between compiled classData and per-call classData is rejected
+        CompiledClass compiledWithData = compiler.classData(configuredData).compileClass(model);
+        CompiledUnit unitWithData = compiler.classData(configuredData).compileUnit(model);
+        assertThatThrownBy(() -> definer.defineCompiledClass(compiledWithData, RuntimeData.ofClassData(equalDifferentData)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Runtime data is incompatible");
+        assertThatThrownBy(() -> definer.defineUnit(unitWithData, RuntimeData.ofClassData(equalDifferentData)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Runtime data is incompatible");
     }
 
     @Test

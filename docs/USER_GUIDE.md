@@ -795,8 +795,10 @@ HiddenClassDefiner definer = standardDefiner.hiddenClassDefinerBuilder("com.exam
 
 The first call for a package defines a synthetic host class in `standardDefiner`'s loader
 and caches its lookup on `standardDefiner`, so repeated calls for that package reuse the
-same host and share a compatible `CompilationTarget` whenever the `NESTMATE` option agrees
-(allowing a `CompiledUnit` to be defined repeatedly with different `runtimeData`). The
+same host and share a compatible `CompilationTarget` whenever the `NESTMATE` option agrees.
+To define one `CompiledUnit` repeatedly with distinct class data without rebuilding the
+definer or its `CompilationTarget`, reuse one `HiddenClassDefiner` and pass per-definition
+`RuntimeData` to `defineUnit(unit, runtimeData)` (or `defineClass` / `defineCompiledClass`). The
 hosted package is a new runtime package in `standardDefiner`'s loader, so it does not
 grant package-private access to application classes in a same-named package loaded by
 another loader, and `ClassOption.NESTMATE` nests only with the synthetic host class and
