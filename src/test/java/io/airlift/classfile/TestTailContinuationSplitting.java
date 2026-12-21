@@ -973,6 +973,152 @@ class TestTailContinuationSplitting
         }
     }
 
+    @Test
+    void testRegionExtractionHandlesUninitializedConditionalOutputs()
+            throws ReflectiveOperationException
+    {
+        // Uninitialized local written in only one arm of an inlineIf inside a statement run must
+        // not be passed into a $statements$ helper unassigned.
+        ClassDefinition partialDefinition = ClassDefinition.define(TestTailContinuationSplitting.class).access(PUBLIC, FINAL);
+        Parameter partialFlag = arg("flag", boolean.class);
+        Parameter partialSink = arg("sink", int[].class);
+        MethodDefinition partialEvaluate = partialDefinition.method("evaluate", int.class, partialFlag, partialSink).access(PUBLIC, STATIC);
+        Variable partialValue = partialEvaluate.body().declare(int.class, "v0");
+        partialEvaluate.body().append(BytecodeExpressions.inlineIf(partialFlag, partialValue.set(constantInt(23)), partialSink.setElement(0, constantInt(1))));
+        for (int index = 0; index < 20; index++) {
+            partialEvaluate.body().append(partialSink.setElement(0, partialSink.getElement(0).add(constantInt(index))));
+        }
+        partialEvaluate.body().ret(partialSink.getElement(0));
+
+        ClassModel partialModel = partialDefinition.build();
+        StandardClassDefiner partialDefiner = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        CompiledUnit partialUnit = ClassCompiler.forTarget(partialDefiner.compilationTarget())
+                .policy(SPLITTING_POLICY)
+                .compileUnit(partialModel);
+        Class<?> partialClass = partialDefiner.defineUnit(partialUnit).primaryClass();
+        int[] partialArray = {0};
+        assertThat(partialClass.getMethod("evaluate", boolean.class, int[].class).invoke(null, true, partialArray)).isEqualTo(190);
+        partialArray[0] = 0;
+        assertThat(partialClass.getMethod("evaluate", boolean.class, int[].class).invoke(null, false, partialArray)).isEqualTo(191);
+
+        // Uninitialized local written on BOTH arms of an inlineIf definitely initializes the output
+        // and may be extracted into a $statements$ helper.
+        ClassDefinition definiteDefinition = ClassDefinition.define(TestTailContinuationSplitting.class).access(PUBLIC, FINAL);
+        Parameter definiteFlag = arg("flag", boolean.class);
+        Parameter definiteSink = arg("sink", int[].class);
+        MethodDefinition definiteEvaluate = definiteDefinition.method("evaluate", int.class, definiteFlag, definiteSink).access(PUBLIC, STATIC);
+        Variable definiteValue = definiteEvaluate.body().declare(int.class, "v0");
+        definiteEvaluate.body().append(BytecodeExpressions.inlineIf(definiteFlag, definiteValue.set(constantInt(23)), definiteValue.set(constantInt(11))));
+        for (int index = 0; index < 20; index++) {
+            definiteEvaluate.body().append(definiteSink.setElement(0, definiteSink.getElement(0).add(constantInt(index))));
+        }
+        definiteEvaluate.body().ret(definiteValue.add(definiteSink.getElement(0)));
+
+        ClassModel definiteModel = definiteDefinition.build();
+        StatementPlanner.Result definitePlanned = StatementPlanner.plan(definiteModel, SPLITTING_POLICY, Set.of(), false);
+        assertThat(definitePlanned.model().methods().stream()
+                .filter(method -> method.name().contains("$statements$")))
+                .as("conditional first write should be extracted into a $statements$ helper returning v0")
+                .anySatisfy(method -> {
+                    assertThat(method.returnType().descriptorString()).isEqualTo("I");
+                    assertThat(method.parameters()).noneMatch(parameter -> parameter.name().equals("v0"));
+                });
+        StandardClassDefiner definiteDefiner = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        CompiledUnit definiteUnit = ClassCompiler.forTarget(definiteDefiner.compilationTarget())
+                .policy(SPLITTING_POLICY)
+                .compileUnit(definiteModel);
+        Class<?> definiteClass = definiteDefiner.defineUnit(definiteUnit).primaryClass();
+        int[] definiteArray = {0};
+        assertThat(definiteClass.getMethod("evaluate", boolean.class, int[].class).invoke(null, true, definiteArray)).isEqualTo(213);
+        definiteArray[0] = 0;
+        assertThat(definiteClass.getMethod("evaluate", boolean.class, int[].class).invoke(null, false, definiteArray)).isEqualTo(201);
+    }
+
+    @Test
+    void testTailHelperDoesNotDuplicateStateSuffix()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(TestTailContinuationSplitting.class).access(PUBLIC, FINAL);
+        Parameter values = arg("values", int[].class);
+        Parameter limit = arg("limit", int.class);
+        MethodDefinition evaluate = definition.method("evaluate", int.class, values, limit).access(PUBLIC, STATIC);
+        Variable totalState = evaluate.body().declare("totalState", constantInt(0));
+        for (int round = 0; round < ROUNDS; round++) {
+            evaluate.body().append(sumLoop(values, totalState, round));
+            evaluate.body().append(IfStatement.builder()
+                    .condition(totalState.greaterThan(limit))
+                    .then(block(constantInt(-round).ret()))
+                    .build());
+        }
+        evaluate.body().ret(totalState);
+
+        ClassModel model = definition.build();
+        StatementPlanner.Result planned = StatementPlanner.plan(model, SPLITTING_POLICY, Set.of(), false);
+        assertThat(planned.generatedMethods()).anyMatch(name -> name.contains("$tail$"));
+        List<String> tailDeclaredNames = planned.model().methods().stream()
+                .filter(method -> method.name().contains("$tail$"))
+                .flatMap(method -> declaredVariableNames(method).stream())
+                .toList();
+        assertThat(tailDeclaredNames)
+                .contains("totalState")
+                .noneMatch(name -> name.contains("StateState"));
+
+        for (Class<?> generated : defineNominalAndHidden(model, SPLITTING_POLICY)) {
+            assertThat(generated.getMethod("evaluate", int[].class, int.class).invoke(null, new int[] {1, 2, 3}, 100_000))
+                    .isEqualTo(expectedLoopResult(new int[] {1, 2, 3}, 100_000));
+        }
+    }
+
+    private static List<String> declaredVariableNames(MethodDefinition.Model method)
+    {
+        List<String> names = new ArrayList<>();
+        if (method.hasBody()) {
+            collectDeclaredVariableNames(method.body(), names);
+        }
+        return names;
+    }
+
+    private static void collectDeclaredVariableNames(Statement statement, List<String> names)
+    {
+        switch (statement) {
+            case Statements.Declaration declaration -> names.add(declaration.variable().name());
+            case Statements.InitializedDeclaration declaration -> names.add(declaration.variable().name());
+            case CodeBlock block -> block.statements().forEach(child -> collectDeclaredVariableNames(child, names));
+            case IfStatement ifStatement -> {
+                for (IfStatement clause : ifStatement.clauses()) {
+                    collectDeclaredVariableNames(clause.ifTrue(), names);
+                }
+                collectDeclaredVariableNames(ifStatement.clauses().getLast().ifFalse(), names);
+            }
+            case ForLoop loop -> {
+                collectDeclaredVariableNames(loop.initializer(), names);
+                collectDeclaredVariableNames(loop.update(), names);
+                collectDeclaredVariableNames(loop.body(), names);
+            }
+            case WhileLoop loop -> collectDeclaredVariableNames(loop.body(), names);
+            case DoWhileLoop loop -> collectDeclaredVariableNames(loop.body(), names);
+            case SwitchStatement switchStatement -> {
+                switchStatement.cases().forEach(item -> collectDeclaredVariableNames(item.body(), names));
+                collectDeclaredVariableNames(switchStatement.defaultCase(), names);
+            }
+            case TryCatch tryCatch -> {
+                collectDeclaredVariableNames(tryCatch.tryBlock(), names);
+                tryCatch.catches().forEach(clause -> {
+                    names.add(clause.variable().name());
+                    collectDeclaredVariableNames(clause.body(), names);
+                });
+                tryCatch.finallyBlock().ifPresent(block -> collectDeclaredVariableNames(block, names));
+            }
+            case BytecodeExpression _,
+                 Statements.Expression _,
+                 Statements.Comment _,
+                 Statements.ConstructorInvocation _,
+                 Statements.Jump _,
+                 Statements.LabelBinding _,
+                 LoopJump _ -> {}
+        }
+    }
+
     private interface StructureFactory
     {
         Statement create(Variable out, Variable counter, Parameter key);
