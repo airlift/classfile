@@ -73,10 +73,11 @@ public final class MethodDefinition
                 throw new IllegalArgumentException("Duplicate parameter name: " + parameter.name());
             }
         }
-        parameters.forEach(parameter -> parameter.requireBindable(this));
-        parameters.forEach(parameter -> parameter.bind(this));
+        Object identity = new Object();
+        parameters.forEach(parameter -> parameter.requireBindable(identity));
+        parameters.forEach(parameter -> parameter.bind(identity));
         methodType = MethodTypeDesc.of(requireNonNull(returnType, "returnType is null"), parameters.stream().map(Parameter::type).toList());
-        receiver = Optional.of(new Variable("this", declaringType, this));
+        receiver = Optional.of(new Variable("this", declaringType, identity));
     }
 
     public MethodDefinition access(AccessFlag... access)
