@@ -1084,7 +1084,7 @@ final class ModelValidator
         }
     }
 
-    private static boolean isReturnOrThrow(ExpressionNode node)
+    static boolean isReturnOrThrow(ExpressionNode node)
     {
         return isReturn(node) || (node instanceof ExpressionNode.Adapter adapter && adapter.keyword().equals("throw"));
     }

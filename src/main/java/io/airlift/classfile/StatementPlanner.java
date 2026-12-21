@@ -36,6 +36,10 @@ import java.util.stream.Collectors;
 import static io.airlift.classfile.HelperNames.sanitize;
 import static io.airlift.classfile.Identity.different;
 import static io.airlift.classfile.Identity.same;
+import static io.airlift.classfile.LocalAccessAnalysis.initializesOutput;
+import static io.airlift.classfile.LocalAccessAnalysis.liveAtStart;
+import static io.airlift.classfile.LocalAccessAnalysis.readsBeforeWrite;
+import static io.airlift.classfile.LocalAccessAnalysis.writesOrExitsBeforeRead;
 import static java.lang.constant.ConstantDescs.CD_void;
 import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.STATIC;
@@ -1409,9 +1413,18 @@ final class StatementPlanner
             LinkedHashSet<Variable> redeclared = new LinkedHashSet<>();
             LinkedHashSet<LocalValue> referenced = new LinkedHashSet<>();
             range.forEach(statement -> referenced.addAll(ExpressionPlanner.locals(statement)));
+            LinkedHashSet<Variable> referencedPrefix = new LinkedHashSet<>();
             for (LocalValue local : referenced) {
                 if (local instanceof Variable variable && prefixDeclarations.contains(variable)) {
-                    if (!isLiveAtStart(range, List.of(), variable)) {
+                    referencedPrefix.add(variable);
+                }
+            }
+            Set<Variable> livePrefix = referencedPrefix.isEmpty()
+                    ? Set.of()
+                    : liveAtStart(range, List.of(), referencedPrefix, Integer.MAX_VALUE);
+            for (LocalValue local : referenced) {
+                if (local instanceof Variable variable && prefixDeclarations.contains(variable)) {
+                    if (!livePrefix.contains(variable)) {
                         redeclared.add(variable);
                     }
                     else if (assigned.test(variable)) {
@@ -1603,8 +1616,8 @@ final class StatementPlanner
             LinkedHashSet<Variable> scratch = writes.stream()
                     .filter(variable -> hasUninitializedDeclaration(method.body(), variable))
                     .collect(Collectors.toCollection(LinkedHashSet::new));
-            if (scratch.stream().anyMatch(variable -> region.stream().anyMatch(block -> readsBeforeWrite(block, variable)) ||
-                    isLiveAtStart(liveAfter, liveAfterBody, variable))) {
+            if (!scratch.isEmpty() && (!liveAtStart(liveAfter, liveAfterBody, scratch, 1).isEmpty() ||
+                    scratch.stream().anyMatch(variable -> region.stream().anyMatch(block -> readsBeforeWrite(block, variable))))) {
                 return Optional.empty();
             }
             writes.removeAll(scratch);
@@ -1620,9 +1633,7 @@ final class StatementPlanner
             if (hasUnsupportedOwnerLocal(locals, receiver)) {
                 return Optional.empty();
             }
-            LinkedHashSet<Variable> liveWrites = writes.stream()
-                    .filter(variable -> isLiveAtStart(liveAfter, liveAfterBody, variable))
-                    .collect(Collectors.toCollection(LinkedHashSet::new));
+            Set<Variable> liveWrites = writes.isEmpty() ? Set.of() : liveAtStart(liveAfter, liveAfterBody, writes, 2);
             if (liveWrites.size() > 1) {
                 return Optional.empty();
             }
@@ -1690,7 +1701,7 @@ final class StatementPlanner
                 return false;
             }
             for (int index = 0; index < regionStart; index++) {
-                if (firstAccess(source.get(index), variable) == FirstAccess.WRITE) {
+                if (writesOrExitsBeforeRead(source.get(index), variable)) {
                     return true;
                 }
             }
@@ -2247,11 +2258,6 @@ final class StatementPlanner
         }
     }
 
-    private static boolean initializesOutput(Statement statement, Variable output)
-    {
-        return firstAccess(statement, output) == FirstAccess.WRITE;
-    }
-
     private static boolean hasInitializer(CodeBlock body, Variable variable)
     {
         return body.statements().stream()
@@ -2337,7 +2343,7 @@ final class StatementPlanner
     }
 
     // True when a goto, or a break or continue of a loop outside the statement, can leave it.
-    private static boolean jumpsOut(Statement statement)
+    static boolean jumpsOut(Statement statement)
     {
         Set<Object> loops = Collections.newSetFromMap(new IdentityHashMap<>());
         Set<Object> targets = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -2355,39 +2361,160 @@ final class StatementPlanner
     }
 
     // True when the statement never completes normally: it returns or throws on every path, so code after it
-    // cannot run.
-    private static boolean endsAbruptly(Statement statement)
+    // cannot run. Evaluated iteratively so deeply nested trees cannot overflow small JVM stacks.
+    static boolean endsAbruptly(Statement root)
     {
-        return switch (statement) {
-            case CodeBlock block -> block.statements().stream().anyMatch(StatementPlanner::endsAbruptly);
-            case IfStatement value -> endsAbruptly(value);
-            case SwitchStatement value -> value.cases().stream().allMatch(item -> endsAbruptly(item.body())) && endsAbruptly(value.defaultCase());
-            case TryCatch value -> value.finallyBlock().map(StatementPlanner::endsAbruptly).orElse(false) ||
-                    (endsAbruptly(value.tryBlock()) && value.catches().stream().allMatch(item -> endsAbruptly(item.body())));
-            case Statements.Expression value -> endsAbruptly(value.expression());
-            case CoreExpression core -> ModelValidator.isReturn(core.node()) ||
-                    (core.node() instanceof ExpressionNode.Adapter adapter && adapter.keyword().equals("throw"));
-            default -> false;
-        };
-    }
-
-    private static boolean endsAbruptly(IfStatement value)
-    {
-        IfStatement current = value;
+        int leaf = endsAbruptlyLeaf(root);
+        if (leaf >= 0) {
+            return leaf != 0;
+        }
+        ArrayDeque<AbruptFrame> frames = new ArrayDeque<>();
+        ArrayDeque<Object> rootChildren = new ArrayDeque<>(1);
+        rootChildren.add(root);
+        frames.push(new AbruptFrame(true, rootChildren));
         while (true) {
-            if (!endsAbruptly(current.ifTrue())) {
-                return false;
+            AbruptFrame frame = frames.peek();
+            if (frame.children().isEmpty()) {
+                frames.pop();
+                boolean result = frame.requireAll();
+                if (frames.isEmpty()) {
+                    return result;
+                }
+                if (propagateAbruptResult(frames, result)) {
+                    return result;
+                }
+                continue;
             }
-            if (!current.hasElseIf()) {
-                return endsAbruptly(current.ifFalse());
+            Object next = frame.children().pollFirst();
+            if (next instanceof AbruptFrame subFrame) {
+                frames.push(subFrame);
+                continue;
             }
-            current = current.elseIf();
+            Statement statement = (Statement) next;
+            int simple = endsAbruptlyLeaf(statement);
+            if (simple >= 0) {
+                boolean result = simple != 0;
+                if (propagateAbruptResult(frames, result)) {
+                    return result;
+                }
+                continue;
+            }
+            switch (statement) {
+                case CodeBlock block -> frames.push(new AbruptFrame(false, new ArrayDeque<>(block.statements())));
+                case IfStatement value -> {
+                    ArrayDeque<Object> children = new ArrayDeque<>(2);
+                    IfStatement current = value;
+                    while (true) {
+                        children.addLast(current.ifTrue());
+                        if (!current.hasElseIf()) {
+                            children.addLast(current.ifFalse());
+                            break;
+                        }
+                        current = current.elseIf();
+                    }
+                    frames.push(new AbruptFrame(true, children));
+                }
+                case SwitchStatement value -> {
+                    ArrayDeque<Object> children = new ArrayDeque<>(value.cases().size() + 1);
+                    for (SwitchStatement.Case item : value.cases()) {
+                        children.addLast(item.body());
+                    }
+                    children.addLast(value.defaultCase());
+                    frames.push(new AbruptFrame(true, children));
+                }
+                case TryCatch value -> {
+                    ArrayDeque<Object> tryAndCatches = new ArrayDeque<>(1 + value.catches().size());
+                    tryAndCatches.addLast(value.tryBlock());
+                    for (TryCatch.CatchClause clause : value.catches()) {
+                        tryAndCatches.addLast(clause.body());
+                    }
+                    AbruptFrame tryFrame = new AbruptFrame(true, tryAndCatches);
+                    if (value.finallyBlock().isPresent()) {
+                        ArrayDeque<Object> orChildren = new ArrayDeque<>(2);
+                        orChildren.addLast(value.finallyBlock().orElseThrow());
+                        orChildren.addLast(tryFrame);
+                        frames.push(new AbruptFrame(false, orChildren));
+                    }
+                    else {
+                        frames.push(tryFrame);
+                    }
+                }
+                case BytecodeExpression _,
+                     Statements.Expression _,
+                     Statements.Declaration _,
+                     Statements.InitializedDeclaration _,
+                     Statements.Comment _,
+                     Statements.ConstructorInvocation _,
+                     Statements.Jump _,
+                     Statements.LabelBinding _,
+                     ForLoop _,
+                     WhileLoop _,
+                     DoWhileLoop _,
+                     LoopJump _ -> throw new AssertionError("Handled by endsAbruptlyLeaf: " + statement);
+            }
         }
     }
 
-    private static boolean readsBeforeWrite(CodeBlock block, Variable variable)
+    private record AbruptFrame(boolean requireAll, ArrayDeque<Object> children) {}
+
+    private static boolean propagateAbruptResult(ArrayDeque<AbruptFrame> frames, boolean result)
     {
-        return isLiveAtStart(List.of(block), List.of(), variable);
+        while (!frames.isEmpty()) {
+            AbruptFrame parent = frames.peek();
+            if (result != parent.requireAll()) {
+                frames.pop();
+                continue;
+            }
+            if (!parent.children().isEmpty()) {
+                return false;
+            }
+            frames.pop();
+        }
+        return true;
+    }
+
+    // Returns 1 if definitely abrupt, 0 if definitely normal, or -1 if compound.
+    private static int endsAbruptlyLeaf(Statement statement)
+    {
+        if (statement instanceof CodeBlock block) {
+            boolean hasCompound = false;
+            for (Statement child : block.statements()) {
+                int childResult = endsAbruptlySimpleLeaf(child);
+                if (childResult == 1) {
+                    return 1;
+                }
+                if (childResult < 0) {
+                    hasCompound = true;
+                }
+            }
+            return hasCompound ? -1 : 0;
+        }
+        return endsAbruptlySimpleLeaf(statement);
+    }
+
+    // Non-recursive leaf check (O(1) stack) returning 1 if abrupt, 0 if normal, or -1 if compound.
+    private static int endsAbruptlySimpleLeaf(Statement statement)
+    {
+        return switch (statement) {
+            case CoreExpression core -> ModelValidator.isReturnOrThrow(core.node()) ? 1 : 0;
+            case Statements.Expression value -> (value.expression() instanceof CoreExpression core &&
+                    ModelValidator.isReturnOrThrow(core.node())) ? 1 : 0;
+            case CodeBlock block -> block.isEmpty() ? 0 : -1;
+            case IfStatement value -> (!value.hasElseIf() && value.ifFalse().isEmpty()) ? 0 : -1;
+            case SwitchStatement _,
+                 TryCatch _ -> -1;
+            case BytecodeExpression _,
+                 Statements.Declaration _,
+                 Statements.InitializedDeclaration _,
+                 Statements.Comment _,
+                 Statements.ConstructorInvocation _,
+                 Statements.Jump _,
+                 Statements.LabelBinding _,
+                 ForLoop _,
+                 WhileLoop _,
+                 DoWhileLoop _,
+                 LoopJump _ -> 0;
+        };
     }
 
     private static String stateName(Map<String, Integer> names, Variable variable)
@@ -2764,7 +2891,7 @@ final class StatementPlanner
                 }
                 writtenVariables[index] = scan.copyWrites();
 
-                updateLiveIn(statement, referencedIds, topLevelDeclarationId[index], outerLocals, trackedVariableCount, live);
+                LocalAccessAnalysis.updateLiveIn(statement, referencedIds, topLevelDeclarationId[index], outerLocals, trackedVariableCount, live);
                 if (uninitializedDeclarations.isEmpty()) {
                     if (cutCursor >= 0 && cuts.get(cutCursor) == index) {
                         lastSnapshot = snapshotLive(live, lastSnapshot);
@@ -2794,7 +2921,7 @@ final class StatementPlanner
                 lastSnapshot = EMPTY_BITSET;
                 cutCursor = cuts.size() - 1;
                 for (int index = count - 1; index >= cuts.getFirst(); index--) {
-                    updateLiveIn(statements.get(index), referencedLocals[index], topLevelDeclarationId[index], outerLocals, trackedVariableCount, live);
+                    LocalAccessAnalysis.updateLiveIn(statements.get(index), referencedLocals[index], topLevelDeclarationId[index], outerLocals, trackedVariableCount, live);
                     if (cutCursor >= 0 && cuts.get(cutCursor) == index) {
                         lastSnapshot = snapshotLive(live, lastSnapshot);
                         liveIn[index] = lastSnapshot;
@@ -2817,39 +2944,6 @@ final class StatementPlanner
                     lastReference,
                     liveIn,
                     cuts));
-        }
-
-        private static void updateLiveIn(
-                Statement statement,
-                int[] referencedIds,
-                int topLevelDeclarationId,
-                LocalValue[] outerLocals,
-                int trackedVariableCount,
-                BitSet live)
-        {
-            // No top-level statement can jump out here: raw jumps abort analysis above, and the
-            // validator rejects loop jumps outside their enclosing loop. The opaque constructs
-            // therefore read every tracked local they reference without needing `jumpsOut`.
-            boolean opaque = statement instanceof ForLoop || statement instanceof WhileLoop ||
-                    statement instanceof SwitchStatement || statement instanceof TryCatch;
-            for (int id : referencedIds) {
-                if (id >= trackedVariableCount) {
-                    continue;
-                }
-                if (opaque) {
-                    live.set(id);
-                }
-                else {
-                    switch (firstAccess(statement, (Variable) outerLocals[id])) {
-                        case READ -> live.set(id);
-                        case WRITE -> live.clear(id);
-                        case NONE -> {}
-                    }
-                }
-            }
-            if (topLevelDeclarationId >= 0) {
-                live.clear(topLevelDeclarationId);
-            }
         }
 
         private static BitSet snapshotLive(BitSet live, BitSet previous)
@@ -3067,142 +3161,5 @@ final class StatementPlanner
             }
         }
         return false;
-    }
-
-    private static boolean isLiveAtStart(
-            List<Statement> statements,
-            List<? extends LocalValue> liveAfterStatements,
-            Variable variable)
-    {
-        for (Statement statement : statements) {
-            switch (firstAccess(statement, variable)) {
-                case READ -> {
-                    return true;
-                }
-                case WRITE -> {
-                    return false;
-                }
-                case NONE -> {}
-            }
-        }
-        return liveAfterStatements.stream().anyMatch(local -> same(local, variable));
-    }
-
-    private static FirstAccess firstAccess(Statement statement, Variable variable)
-    {
-        return switch (statement) {
-            case BytecodeExpression expression -> firstAccess(expression, variable);
-            case Statements.Expression expression -> firstAccess(expression.expression(), variable);
-            case Statements.InitializedDeclaration declaration -> firstAccess(declaration.initializer(), variable);
-            case CodeBlock block -> firstAccessStatements(block.statements(), variable);
-            case IfStatement value -> firstAccess(value, variable);
-            case DoWhileLoop value -> {
-                FirstAccess body = firstAccess(value.body(), variable);
-                yield body != FirstAccess.NONE ? body : firstAccess(value.condition(), variable);
-            }
-            case Statements.ConstructorInvocation value -> firstAccessExpressions(value.arguments(), variable);
-            // A jump out of the statement continues at code the walk cannot see, so it counts as a read.
-            case ForLoop _,
-                 SwitchStatement _,
-                 TryCatch _,
-                 WhileLoop _ -> ExpressionPlanner.locals(statement).stream().anyMatch(local -> same(local, variable)) || jumpsOut(statement) ? FirstAccess.READ : FirstAccess.NONE;
-            case LoopJump _,
-                 Statements.Jump _ -> FirstAccess.READ;
-            case Statements.Comment _,
-                 Statements.Declaration _,
-                 Statements.LabelBinding _ -> FirstAccess.NONE;
-        };
-    }
-
-    private static FirstAccess firstAccess(IfStatement value, Variable variable)
-    {
-        FirstAccess merged = null;
-        IfStatement current = value;
-        while (true) {
-            FirstAccess condition = firstAccess(current.condition(), variable);
-            if (condition != FirstAccess.NONE) {
-                return merged == null ? condition : merge(merged, condition);
-            }
-            FirstAccess ifTrue = firstAccess(current.ifTrue(), variable);
-            merged = merged == null ? ifTrue : merge(merged, ifTrue);
-            if (merged == FirstAccess.READ) {
-                return FirstAccess.READ;
-            }
-            if (!current.hasElseIf()) {
-                return merge(merged, firstAccess(current.ifFalse(), variable));
-            }
-            current = current.elseIf();
-        }
-    }
-
-    private static FirstAccess firstAccess(BytecodeExpression expression, Variable variable)
-    {
-        return switch (expression) {
-            case LocalValue local -> same(local, variable) ? FirstAccess.READ : FirstAccess.NONE;
-            case SyntheticExpression synthetic -> {
-                ExpressionPlan plan = requireNonNull(synthetic.expansion(ExpansionContext.INSTANCE), "synthetic expansion is null");
-                FirstAccess setup = firstAccess(plan.setup(), variable);
-                yield setup != FirstAccess.NONE ? setup : firstAccess(plan.value(), variable);
-            }
-            case CoreExpression core -> switch (core.node()) {
-                case ExpressionNode.SetVariable value -> {
-                    FirstAccess initializer = firstAccess(value.value(), variable);
-                    yield initializer != FirstAccess.NONE ? initializer : same(value.variable(), variable) ? FirstAccess.WRITE : FirstAccess.NONE;
-                }
-                case ExpressionNode.Increment value -> same(value.variable(), variable) ? FirstAccess.READ : FirstAccess.NONE;
-                case ExpressionNode.Binary value -> {
-                    FirstAccess left = firstAccess(value.left(), variable);
-                    if (left != FirstAccess.NONE) {
-                        yield left;
-                    }
-                    FirstAccess right = firstAccess(value.right(), variable);
-                    if ((value.operator().equals("&&") || value.operator().equals("||")) && right == FirstAccess.WRITE) {
-                        yield FirstAccess.READ;
-                    }
-                    yield right;
-                }
-                case ExpressionNode.InlineIf value -> {
-                    FirstAccess condition = firstAccess(value.condition(), variable);
-                    yield condition != FirstAccess.NONE ? condition : merge(
-                            firstAccess(value.ifTrue(), variable),
-                            firstAccess(value.ifFalse(), variable));
-                }
-                default -> firstAccessExpressions(core.children(), variable);
-            };
-        };
-    }
-
-    private static FirstAccess firstAccessStatements(List<? extends Statement> statements, Variable variable)
-    {
-        for (Statement statement : statements) {
-            FirstAccess access = firstAccess(statement, variable);
-            if (access != FirstAccess.NONE) {
-                return access;
-            }
-        }
-        return FirstAccess.NONE;
-    }
-
-    private static FirstAccess firstAccessExpressions(List<? extends BytecodeExpression> expressions, Variable variable)
-    {
-        for (BytecodeExpression expression : expressions) {
-            FirstAccess access = firstAccess(expression, variable);
-            if (access != FirstAccess.NONE) {
-                return access;
-            }
-        }
-        return FirstAccess.NONE;
-    }
-
-    private static FirstAccess merge(FirstAccess left, FirstAccess right)
-    {
-        return left == right ? left : FirstAccess.READ;
-    }
-
-    private enum FirstAccess
-    {
-        NONE,
-        READ,
-        WRITE,
     }
 }
