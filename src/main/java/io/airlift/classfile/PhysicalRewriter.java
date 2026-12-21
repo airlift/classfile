@@ -68,10 +68,10 @@ final class PhysicalRewriter
             case Statements.Expression value -> new Statements.Expression(expression(value.expression(), currentOwner, invocationRewrite));
             case Statements.InitializedDeclaration value -> new Statements.InitializedDeclaration(value.variable(), expression(value.initializer(), currentOwner, invocationRewrite));
             case CodeBlock value -> block(value, currentOwner, invocationRewrite);
-            case IfStatement value -> value.rewrite(
-                    expression(value.condition(), currentOwner, invocationRewrite),
-                    block(value.ifTrue(), currentOwner, invocationRewrite),
-                    block(value.ifFalse(), currentOwner, invocationRewrite));
+            case IfStatement value -> IfStatement.rewriteChain(
+                    value,
+                    condition -> expression(condition, currentOwner, invocationRewrite),
+                    nested -> block(nested, currentOwner, invocationRewrite));
             case ForLoop value -> value.rewrite(
                     block(value.initializer(), currentOwner, invocationRewrite),
                     expression(value.condition(), currentOwner, invocationRewrite),

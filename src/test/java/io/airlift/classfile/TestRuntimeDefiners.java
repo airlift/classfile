@@ -1703,6 +1703,27 @@ class TestRuntimeDefiners
         returned.method("run", Integer.class).access(PUBLIC, STATIC).body().ret(constantString("x"));
         assertLinkageFailure(returned, "method run()Ljava/lang/Integer; body statement 0", "return value of type String is not assignable to return type Integer");
 
+        ClassDefinition elseIfReturned = ClassDefinition.define(generatedClass("ElseIfReturnMismatch")).access(PUBLIC, FINAL);
+        Parameter selector = Parameter.arg("selector", int.class);
+        elseIfReturned.method("run", Integer.class, selector).access(PUBLIC, STATIC).body()
+                .append(IfStatement.builder()
+                        .condition(selector.equal(constantInt(0)))
+                        .then(constantNull(Integer.class).ret())
+                        .otherwise(IfStatement.builder()
+                                .condition(selector.equal(constantInt(1)))
+                                .then(constantNull(Integer.class).ret())
+                                .otherwise(IfStatement.builder()
+                                        .condition(selector.equal(constantInt(2)))
+                                        .then(constantString("x").ret())
+                                        .otherwise(constantNull(Integer.class).ret())
+                                        .build())
+                                .build())
+                        .build());
+        assertLinkageFailure(
+                elseIfReturned,
+                "method run(I)Ljava/lang/Integer; body statement 0 else if 2 then statement 0",
+                "return value of type String is not assignable to return type Integer");
+
         ClassDefinition argument = ClassDefinition.define(generatedClass("ArgumentMismatch")).access(PUBLIC, FINAL);
         argument.method("run", String.class).access(PUBLIC, STATIC).body()
                 .ret(invokeStatic(String.class, "valueOf", MethodTypeDesc.of(CD_String, classDesc(char[].class)), constantString("x")));

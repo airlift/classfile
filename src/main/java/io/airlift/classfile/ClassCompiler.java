@@ -807,24 +807,38 @@ public final class ClassCompiler
 
     private static void emitIf(IfStatement statement, EmitContext context)
     {
-        if (hasRedundantGuard(statement)) {
-            emitStatement(statement.ifTrue().statements().getFirst(), context);
-            return;
-        }
-        Label falseLabel = context.code().newLabel();
-        emitBranch(statement.condition(), false, falseLabel, context);
-        emitBlock(statement.ifTrue(), context, true);
-        if (statement.ifFalse().isEmpty()) {
+        Label end = null;
+        IfStatement current = statement;
+        while (true) {
+            boolean last = !current.hasElseIf();
+            if (last && hasRedundantGuard(current)) {
+                emitStatement(current.ifTrue().statements().getFirst(), context);
+                if (end != null) {
+                    context.code().labelBinding(end).nop();
+                }
+                return;
+            }
+            Label falseLabel = context.code().newLabel();
+            emitBranch(current.condition(), false, falseLabel, context);
+            emitBlock(current.ifTrue(), context, true);
+            boolean hasRemaining = !last || !current.ifFalse().isEmpty();
+            if (hasRemaining && ModelValidator.canCompleteNormally(current.ifTrue())) {
+                if (end == null) {
+                    end = context.code().newLabel();
+                }
+                context.code().goto_(end);
+            }
             context.code().labelBinding(falseLabel);
+            if (last) {
+                break;
+            }
+            current = current.elseIf();
         }
-        else if (!ModelValidator.canCompleteNormally(statement.ifTrue())) {
-            context.code().labelBinding(falseLabel);
-            emitBlock(statement.ifFalse(), context, true);
+        CodeBlock trailingElse = current.ifFalse();
+        if (!trailingElse.isEmpty()) {
+            emitBlock(trailingElse, context, true);
         }
-        else {
-            Label end = context.code().newLabel();
-            context.code().goto_(end).labelBinding(falseLabel);
-            emitBlock(statement.ifFalse(), context, true);
+        if (end != null) {
             context.code().labelBinding(end);
         }
         // Even a jump in dead code must target an instruction. An empty else or
@@ -1301,12 +1315,19 @@ public final class ClassCompiler
             case Statements.Expression expression -> emitTerminalValue(expression.expression(), result, context);
             case CodeBlock block -> emitValueBlock(block, result, context, true);
             case IfStatement ifStatement -> {
-                Label falseLabel = context.code().newLabel();
                 Label end = context.code().newLabel();
-                emitBranch(ifStatement.condition(), false, falseLabel, context);
-                emitValueBlock(ifStatement.ifTrue(), result, context, true);
-                context.code().goto_(end).labelBinding(falseLabel);
-                emitValueBlock(ifStatement.ifFalse(), result, context, true);
+                IfStatement current = ifStatement;
+                while (true) {
+                    Label falseLabel = context.code().newLabel();
+                    emitBranch(current.condition(), false, falseLabel, context);
+                    emitValueBlock(current.ifTrue(), result, context, true);
+                    context.code().goto_(end).labelBinding(falseLabel);
+                    if (!current.hasElseIf()) {
+                        emitValueBlock(current.ifFalse(), result, context, true);
+                        break;
+                    }
+                    current = current.elseIf();
+                }
                 context.code().labelBinding(end);
             }
             default -> throw new IllegalArgumentException("Statement does not terminally assign " + result.name() + ": " + statement);
@@ -1340,12 +1361,25 @@ public final class ClassCompiler
             case BytecodeExpression expression -> terminallyAssigns(expression, variable);
             case Statements.Expression expression -> terminallyAssigns(expression.expression(), variable);
             case CodeBlock block -> terminallyAssigns(block, variable);
-            case IfStatement ifStatement -> ExpressionPlanner.locals(ifStatement.condition()).stream().noneMatch(local -> local == variable) &&
-                    !writesVariable(ifStatement.condition(), variable) &&
-                    terminallyAssigns(ifStatement.ifTrue(), variable) &&
-                    terminallyAssigns(ifStatement.ifFalse(), variable);
+            case IfStatement ifStatement -> terminallyAssigns(ifStatement, variable);
             default -> false;
         };
+    }
+
+    private static boolean terminallyAssigns(IfStatement ifStatement, Variable variable)
+    {
+        IfStatement current = ifStatement;
+        while (true) {
+            if (ExpressionPlanner.locals(current.condition()).stream().anyMatch(local -> local == variable) ||
+                    writesVariable(current.condition(), variable) ||
+                    !terminallyAssigns(current.ifTrue(), variable)) {
+                return false;
+            }
+            if (!current.hasElseIf()) {
+                return terminallyAssigns(current.ifFalse(), variable);
+            }
+            current = current.elseIf();
+        }
     }
 
     private static boolean terminallyAssigns(BytecodeExpression expression, Variable variable)
@@ -1369,6 +1403,20 @@ public final class ClassCompiler
         return visitVariableWrites(expression, written -> written == variable);
     }
 
+    private static boolean visitVariableWrites(IfStatement ifStatement, Predicate<Variable> visitor)
+    {
+        IfStatement current = ifStatement;
+        while (true) {
+            if (visitVariableWrites(current.condition(), visitor) || visitVariableWrites(current.ifTrue(), visitor)) {
+                return true;
+            }
+            if (!current.hasElseIf()) {
+                return visitVariableWrites(current.ifFalse(), visitor);
+            }
+            current = current.elseIf();
+        }
+    }
+
     private static boolean visitVariableWrites(Statement statement, Predicate<Variable> visitor)
     {
         return switch (statement) {
@@ -1376,9 +1424,7 @@ public final class ClassCompiler
             case Statements.Expression expression -> visitVariableWrites(expression.expression(), visitor);
             case Statements.InitializedDeclaration declaration -> visitVariableWrites(declaration.initializer(), visitor);
             case CodeBlock block -> visitVariableWrites(block, visitor);
-            case IfStatement ifStatement -> visitVariableWrites(ifStatement.condition(), visitor) ||
-                    visitVariableWrites(ifStatement.ifTrue(), visitor) ||
-                    visitVariableWrites(ifStatement.ifFalse(), visitor);
+            case IfStatement ifStatement -> visitVariableWrites(ifStatement, visitor);
             case ForLoop loop -> visitVariableWrites(loop.initializer(), visitor) ||
                     visitVariableWrites(loop.condition(), visitor) ||
                     visitVariableWrites(loop.update(), visitor) ||

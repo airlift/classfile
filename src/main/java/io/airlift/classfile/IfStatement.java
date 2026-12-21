@@ -13,7 +13,12 @@
  */
 package io.airlift.classfile;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.UnaryOperator;
+
 import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.Identity.different;
 import static io.airlift.classfile.Identity.same;
 import static java.lang.constant.ConstantDescs.CD_boolean;
 import static java.util.Objects.requireNonNull;
@@ -63,6 +68,37 @@ public final class IfStatement
         return description;
     }
 
+    boolean hasElseIf()
+    {
+        return ifFalse.statements().size() == 1 &&
+                ifFalse.labels().isEmpty() &&
+                ifFalse.statements().getFirst() instanceof IfStatement;
+    }
+
+    IfStatement elseIf()
+    {
+        if (!hasElseIf()) {
+            throw new IllegalStateException("IfStatement does not continue with an else-if");
+        }
+        return (IfStatement) ifFalse.statements().getFirst();
+    }
+
+    List<IfStatement> clauses()
+    {
+        if (!hasElseIf()) {
+            return List.of(this);
+        }
+        ArrayList<IfStatement> clauses = new ArrayList<>();
+        IfStatement current = this;
+        while (true) {
+            clauses.add(current);
+            if (!current.hasElseIf()) {
+                return List.copyOf(clauses);
+            }
+            current = current.elseIf();
+        }
+    }
+
     IfStatement rewrite(BytecodeExpression condition, CodeBlock ifTrue, CodeBlock ifFalse)
     {
         if (same(this.condition, condition) && same(this.ifTrue, ifTrue) && same(this.ifFalse, ifFalse)) {
@@ -71,13 +107,62 @@ public final class IfStatement
         return new IfStatement(condition, ifTrue, ifFalse, description);
     }
 
+    static IfStatement rewriteChain(
+            IfStatement head,
+            UnaryOperator<BytecodeExpression> conditionRewriter,
+            UnaryOperator<CodeBlock> blockRewriter)
+    {
+        if (!head.hasElseIf()) {
+            return head.rewrite(
+                    conditionRewriter.apply(head.condition()),
+                    blockRewriter.apply(head.ifTrue()),
+                    blockRewriter.apply(head.ifFalse()));
+        }
+        List<IfStatement> originals = head.clauses();
+        int count = originals.size();
+        BytecodeExpression[] conditions = new BytecodeExpression[count];
+        CodeBlock[] trues = new CodeBlock[count];
+        boolean changed = false;
+        for (int index = 0; index < count; index++) {
+            IfStatement item = originals.get(index);
+            conditions[index] = conditionRewriter.apply(item.condition());
+            trues[index] = blockRewriter.apply(item.ifTrue());
+            changed |= different(conditions[index], item.condition()) || different(trues[index], item.ifTrue());
+        }
+        IfStatement tail = originals.get(count - 1);
+        CodeBlock rewrittenFalse = blockRewriter.apply(tail.ifFalse());
+        changed |= different(rewrittenFalse, tail.ifFalse());
+        if (!changed) {
+            return head;
+        }
+        IfStatement result = tail.rewrite(conditions[count - 1], trues[count - 1], rewrittenFalse);
+        for (int index = count - 2; index >= 0; index--) {
+            IfStatement item = originals.get(index);
+            result = item.rewrite(conditions[index], trues[index], item.ifFalse().withStatements(List.of(result)));
+        }
+        return result;
+    }
+
     @Override
     public String toString()
     {
-        if (ifFalse.isEmpty()) {
-            return prefix() + "if (" + condition + ") " + ifTrue;
+        StringBuilder builder = new StringBuilder();
+        IfStatement current = this;
+        while (true) {
+            builder.append(current.prefix())
+                    .append("if (")
+                    .append(current.condition)
+                    .append(") ")
+                    .append(current.ifTrue);
+            if (current.ifFalse.isEmpty()) {
+                return builder.toString();
+            }
+            if (!current.hasElseIf()) {
+                return builder.append(" else ").append(current.ifFalse).toString();
+            }
+            builder.append(" else ");
+            current = current.elseIf();
         }
-        return prefix() + "if (" + condition + ") " + ifTrue + " else " + ifFalse;
     }
 
     private String prefix()

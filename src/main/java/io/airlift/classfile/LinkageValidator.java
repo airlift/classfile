@@ -198,9 +198,26 @@ final class LinkageValidator
                     statement(loop.body(), " for body");
                 }
                 case IfStatement ifStatement -> {
-                    expression(ifStatement.condition(), " if condition");
-                    statement(ifStatement.ifTrue(), " then");
-                    statement(ifStatement.ifFalse(), " otherwise");
+                    IfStatement current = ifStatement;
+                    int index = 0;
+                    while (true) {
+                        if (index == 0) {
+                            expression(current.condition(), " if condition");
+                            statement(current.ifTrue(), " then");
+                        }
+                        else {
+                            int mark = enter(" else if ", index);
+                            expression(current.condition(), " condition");
+                            statement(current.ifTrue(), " then");
+                            exit(mark);
+                        }
+                        if (!current.hasElseIf()) {
+                            statement(current.ifFalse(), " otherwise");
+                            break;
+                        }
+                        current = current.elseIf();
+                        index++;
+                    }
                 }
                 case LoopJump _,
                      Statements.Comment _,

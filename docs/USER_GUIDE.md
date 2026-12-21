@@ -906,8 +906,9 @@ The logical `ClassModel`, reusable blocks, and expressions are never mutated. A 
 placed twice is analyzed and emitted twice, and physical bindings remain local to
 each placement.
 
-Structured statements may nest up to 512 lexical/control-flow levels. Deeper models
-are rejected deterministically before recursive validation, planning, diagnostics, or
+Structured statements may nest up to 512 lexical/control-flow levels. Flat `else-if`
+chains do not accumulate structured nesting depth per clause. Deeper models are
+rejected deterministically before recursive validation, planning, diagnostics, or
 emission begins.
 
 Small methods are not split merely to satisfy every inline threshold. The hard JVM

@@ -458,15 +458,24 @@ final class ModelValidator
 
         private Completion analyzeIf(IfStatement statement)
         {
-            Completion condition = analyzeExpression(statement.condition());
-            if (!condition.fallsThrough()) {
-                return condition;
+            boolean fallsThrough = false;
+            boolean normalExit = false;
+            IfStatement current = statement;
+            while (true) {
+                Completion condition = analyzeExpression(current.condition());
+                normalExit |= condition.normalExit();
+                if (!condition.fallsThrough()) {
+                    return new Completion(fallsThrough, normalExit);
+                }
+                Completion ifTrue = analyzeBlock(current.ifTrue());
+                fallsThrough |= ifTrue.fallsThrough();
+                normalExit |= ifTrue.normalExit();
+                if (!current.hasElseIf()) {
+                    Completion ifFalse = analyzeBlock(current.ifFalse());
+                    return new Completion(fallsThrough || ifFalse.fallsThrough(), normalExit || ifFalse.normalExit());
+                }
+                current = current.elseIf();
             }
-            Completion ifTrue = analyzeBlock(statement.ifTrue());
-            Completion ifFalse = analyzeBlock(statement.ifFalse());
-            return new Completion(
-                    ifTrue.fallsThrough() || ifFalse.fallsThrough(),
-                    condition.normalExit() || ifTrue.normalExit() || ifFalse.normalExit());
         }
 
         private Completion analyzeSwitch(SwitchStatement statement)
@@ -657,9 +666,16 @@ final class ModelValidator
                     scan(loop.body(), true);
                 }
                 case IfStatement ifStatement -> {
-                    scan(ifStatement.condition(), true);
-                    scan(ifStatement.ifTrue(), true);
-                    scan(ifStatement.ifFalse(), true);
+                    IfStatement current = ifStatement;
+                    while (true) {
+                        scan(current.condition(), true);
+                        scan(current.ifTrue(), true);
+                        if (!current.hasElseIf()) {
+                            scan(current.ifFalse(), true);
+                            break;
+                        }
+                        current = current.elseIf();
+                    }
                 }
                 case LoopJump _,
                      Statements.Comment _,
@@ -815,8 +831,15 @@ final class ModelValidator
                      LoopJump _ -> {}
                 case CodeBlock nested -> collectThisConstructorTargets(nested, targets);
                 case IfStatement ifStatement -> {
-                    collectThisConstructorTargets(ifStatement.ifTrue(), targets);
-                    collectThisConstructorTargets(ifStatement.ifFalse(), targets);
+                    IfStatement current = ifStatement;
+                    while (true) {
+                        collectThisConstructorTargets(current.ifTrue(), targets);
+                        if (!current.hasElseIf()) {
+                            collectThisConstructorTargets(current.ifFalse(), targets);
+                            break;
+                        }
+                        current = current.elseIf();
+                    }
                 }
                 case ForLoop forLoop -> {
                     collectThisConstructorTargets(forLoop.initializer(), targets);
@@ -853,9 +876,16 @@ final class ModelValidator
                 case Statements.InitializedDeclaration declaration -> validateReturns(declaration.initializer(), returnType, activeExpressions);
                 case CodeBlock nested -> validateReturns(nested, returnType, activeExpressions);
                 case IfStatement ifStatement -> {
-                    validateReturns(ifStatement.condition(), returnType, activeExpressions);
-                    validateReturns(ifStatement.ifTrue(), returnType, activeExpressions);
-                    validateReturns(ifStatement.ifFalse(), returnType, activeExpressions);
+                    IfStatement current = ifStatement;
+                    while (true) {
+                        validateReturns(current.condition(), returnType, activeExpressions);
+                        validateReturns(current.ifTrue(), returnType, activeExpressions);
+                        if (!current.hasElseIf()) {
+                            validateReturns(current.ifFalse(), returnType, activeExpressions);
+                            break;
+                        }
+                        current = current.elseIf();
+                    }
                 }
                 case ForLoop forLoop -> {
                     validateReturns(forLoop.initializer(), returnType, activeExpressions);
@@ -1035,9 +1065,23 @@ final class ModelValidator
             case Statements.Expression expression -> !(expression.expression() instanceof CoreExpression core && isReturnOrThrow(core.node()));
             case Statements.Jump _, LoopJump _ -> false;
             case CodeBlock nested -> canCompleteNormally(nested);
-            case IfStatement ifStatement -> canCompleteNormally(ifStatement.ifTrue()) || canCompleteNormally(ifStatement.ifFalse());
+            case IfStatement ifStatement -> canCompleteNormally(ifStatement);
             default -> true;
         };
+    }
+
+    private static boolean canCompleteNormally(IfStatement ifStatement)
+    {
+        IfStatement current = ifStatement;
+        while (true) {
+            if (canCompleteNormally(current.ifTrue())) {
+                return true;
+            }
+            if (!current.hasElseIf()) {
+                return canCompleteNormally(current.ifFalse());
+            }
+            current = current.elseIf();
+        }
     }
 
     private static boolean isReturnOrThrow(ExpressionNode node)
@@ -1291,9 +1335,16 @@ final class ModelValidator
                 }
                 case CodeBlock block -> validateBlock(block, false);
                 case IfStatement ifStatement -> {
-                    validateCondition(ifStatement.condition());
-                    validateBlock(ifStatement.ifTrue(), false);
-                    validateBlock(ifStatement.ifFalse(), false);
+                    IfStatement current = ifStatement;
+                    while (true) {
+                        validateCondition(current.condition());
+                        validateBlock(current.ifTrue(), false);
+                        if (!current.hasElseIf()) {
+                            validateBlock(current.ifFalse(), false);
+                            break;
+                        }
+                        current = current.elseIf();
+                    }
                 }
                 case ForLoop forLoop -> {
                     int visibleMark = visible.mark();
@@ -1796,12 +1847,7 @@ final class ModelValidator
                 }
                 case LoopJump _ -> EnumSet.noneOf(ConstructorState.class);
                 case CodeBlock nested -> analyzeBlock(nested, states, constructorInvocationAllowed);
-                case IfStatement ifStatement -> {
-                    validateExpression(ifStatement.condition(), states, constructorInvocationAllowed);
-                    Set<ConstructorState> result = analyzeBlock(ifStatement.ifTrue(), states, constructorInvocationAllowed);
-                    result.addAll(analyzeBlock(ifStatement.ifFalse(), states, constructorInvocationAllowed));
-                    yield result;
-                }
+                case IfStatement ifStatement -> analyzeIf(ifStatement, states, constructorInvocationAllowed);
                 case ForLoop forLoop -> analyzeForLoop(forLoop, states, constructorInvocationAllowed);
                 case WhileLoop whileLoop -> analyzeWhileLoop(whileLoop, states, constructorInvocationAllowed);
                 case DoWhileLoop doWhileLoop -> analyzeDoWhileLoop(doWhileLoop, states, constructorInvocationAllowed);
@@ -1854,6 +1900,24 @@ final class ModelValidator
             }
             invocation.arguments().forEach(argument -> validateExpression(argument, states, constructorInvocationAllowed));
             return EnumSet.of(ConstructorState.INITIALIZED);
+        }
+
+        private Set<ConstructorState> analyzeIf(
+                IfStatement ifStatement,
+                Set<ConstructorState> states,
+                boolean constructorInvocationAllowed)
+        {
+            Set<ConstructorState> result = EnumSet.noneOf(ConstructorState.class);
+            IfStatement current = ifStatement;
+            while (true) {
+                validateExpression(current.condition(), states, constructorInvocationAllowed);
+                result.addAll(analyzeBlock(current.ifTrue(), states, constructorInvocationAllowed));
+                if (!current.hasElseIf()) {
+                    result.addAll(analyzeBlock(current.ifFalse(), states, constructorInvocationAllowed));
+                    return result;
+                }
+                current = current.elseIf();
+            }
         }
 
         private Set<ConstructorState> analyzeForLoop(
@@ -1995,8 +2059,15 @@ final class ModelValidator
                          LoopJump _ -> {}
                     case CodeBlock nested -> rejectConstructorInvocations(nested);
                     case IfStatement ifStatement -> {
-                        rejectConstructorInvocations(ifStatement.ifTrue());
-                        rejectConstructorInvocations(ifStatement.ifFalse());
+                        IfStatement current = ifStatement;
+                        while (true) {
+                            rejectConstructorInvocations(current.ifTrue());
+                            if (!current.hasElseIf()) {
+                                rejectConstructorInvocations(current.ifFalse());
+                                break;
+                            }
+                            current = current.elseIf();
+                        }
                     }
                     case ForLoop forLoop -> {
                         rejectConstructorInvocations(forLoop.initializer());

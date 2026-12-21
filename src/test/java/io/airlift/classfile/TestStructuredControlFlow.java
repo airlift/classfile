@@ -67,6 +67,122 @@ class TestStructuredControlFlow
         assertThat(recursive.expansions()).isEqualTo(1);
     }
 
+    @Test
+    void testDeepElseIfChainCompilesAndExecutes()
+            throws Exception
+    {
+        ClassDefinition definition = generatedClass("DeepElseIfChain");
+        Parameter input = Parameter.arg("input", int.class);
+        MethodDefinition method = definition.method("evaluate", int.class, input).access(PUBLIC, STATIC);
+        Variable result = method.body().declare(int.class, "result");
+
+        int clauses = 1_000;
+        Statement chain = result.set(constantInt(-1));
+        for (int index = clauses - 1; index >= 0; index--) {
+            chain = IfStatement.builder()
+                    .condition(input.equal(constantInt(index)))
+                    .then(result.set(constantInt(index * 10)))
+                    .otherwise(chain)
+                    .build();
+        }
+        method.body().append(chain).ret(result);
+
+        ClassModel model = definition.build();
+        Class<?> generated = define(model);
+        Method evaluate = generated.getMethod("evaluate", int.class);
+        assertThat(evaluate.invoke(null, 0)).isEqualTo(0);
+        assertThat(evaluate.invoke(null, 256)).isEqualTo(2_560);
+        assertThat(evaluate.invoke(null, 999)).isEqualTo(9_990);
+        assertThat(evaluate.invoke(null, 1_000)).isEqualTo(-1);
+    }
+
+    @Test
+    void testDeepElseIfChainStillChecksDefiniteAssignment()
+    {
+        ClassDefinition definition = generatedClass("DeepElseIfUnassigned");
+        Parameter input = Parameter.arg("input", int.class);
+        MethodDefinition method = definition.method("evaluate", int.class, input).access(PUBLIC, STATIC);
+        Variable result = method.body().declare(int.class, "result");
+
+        Statement chain = block();
+        for (int index = 599; index >= 0; index--) {
+            chain = IfStatement.builder()
+                    .condition(input.equal(constantInt(index)))
+                    .then(result.set(constantInt(index)))
+                    .otherwise(chain)
+                    .build();
+        }
+        method.body().append(chain).ret(result);
+
+        assertThatThrownBy(definition::build)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Variable result might not have been initialized: public static int evaluate(int input)");
+    }
+
+    @Test
+    void testDeepNestedThenBranchesStillRespectNestingLimit()
+    {
+        Statement nested = constantInt(1).ret();
+        for (int index = 0; index < StructuredDepth.MAX_NESTING; index++) {
+            nested = IfStatement.builder()
+                    .condition(constantTrue())
+                    .then(nested)
+                    .build();
+        }
+        ClassDefinition definition = generatedClass("DeepNestedThen");
+        definition.method("value", int.class).access(PUBLIC, STATIC).body().append(nested).ret(constantInt(0));
+        assertThatThrownBy(definition::build)
+                .isInstanceOf(CompilationLimitException.class)
+                .hasMessage("Structured statement nesting exceeds the supported limit of " + StructuredDepth.MAX_NESTING);
+    }
+
+    @Test
+    void testElseIfChainRejectsUnassignedLocalFromEarlierThenBranch()
+    {
+        ClassDefinition definition = generatedClass("ElseIfEarlierUnassigned");
+        Parameter input = Parameter.arg("input", int.class);
+        MethodDefinition method = definition.method("evaluate", int.class, input).access(PUBLIC, STATIC);
+        Variable result = method.body().declare(int.class, "result");
+
+        Statement chain = IfStatement.builder()
+                .condition(input.equal(constantInt(0)))
+                .then(block())
+                .otherwise(IfStatement.builder()
+                        .condition(input.equal(constantInt(1)))
+                        .then(result.set(constantInt(1)))
+                        .otherwise(result.set(constantInt(2)))
+                        .build())
+                .build();
+        method.body().append(chain).ret(result);
+
+        assertThatThrownBy(definition::build)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Variable result might not have been initialized: public static int evaluate(int input)");
+    }
+
+    @Test
+    void testElseIfChainRejectsMissingReturnFromEarlierThenBranch()
+    {
+        ClassDefinition definition = generatedClass("ElseIfEarlierMissingReturn");
+        Parameter input = Parameter.arg("input", int.class);
+        MethodDefinition method = definition.method("evaluate", int.class, input).access(PUBLIC, STATIC);
+
+        Statement chain = IfStatement.builder()
+                .condition(input.equal(constantInt(0)))
+                .then(block())
+                .otherwise(IfStatement.builder()
+                        .condition(input.equal(constantInt(1)))
+                        .then(constantInt(1).ret())
+                        .otherwise(constantInt(2).ret())
+                        .build())
+                .build();
+        method.body().append(chain);
+
+        assertThatThrownBy(definition::build)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Method can complete without returning: public static int evaluate(int input)");
+    }
+
     private static final class RecursiveSyntheticExpression
             implements SyntheticExpression
     {

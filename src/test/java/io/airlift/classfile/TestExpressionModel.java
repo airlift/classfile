@@ -224,6 +224,33 @@ class TestExpressionModel
     }
 
     @Test
+    void testSourceLikeElseIfRendering()
+    {
+        Parameter input = Parameter.arg("input", int.class);
+        CodeBlock.Builder block = CodeBlock.blockBuilder();
+        Variable result = block.declare(int.class, "result");
+        IfStatement chain = IfStatement.builder()
+                .condition(input.equal(constantInt(0)))
+                .then(result.set(constantInt(10)))
+                .otherwise(IfStatement.builder()
+                        .condition(input.equal(constantInt(1)))
+                        .then(result.set(constantInt(20)))
+                        .otherwise(result.set(constantInt(30)))
+                        .build())
+                .build();
+
+        assertThat(chain.toString()).isEqualTo(
+                """
+                if ((input == 0)) {
+                    result = 10;
+                } else if ((input == 1)) {
+                    result = 20;
+                } else {
+                    result = 30;
+                }""");
+    }
+
+    @Test
     void testClassDefinitionRejectsDuplicateMembers()
     {
         ClassDefinition definition = ClassDefinition.define(ClassDesc.of("test.Duplicates")).access(PUBLIC);

@@ -481,9 +481,16 @@ final class ClassSharder
                 case Statements.ConstructorInvocation value -> value.arguments().forEach(this::visit);
                 case CodeBlock value -> visit(value);
                 case IfStatement value -> {
-                    visit(value.condition());
-                    visit(value.ifTrue());
-                    visit(value.ifFalse());
+                    IfStatement current = value;
+                    while (true) {
+                        visit(current.condition());
+                        visit(current.ifTrue());
+                        if (!current.hasElseIf()) {
+                            visit(current.ifFalse());
+                            break;
+                        }
+                        current = current.elseIf();
+                    }
                 }
                 case ForLoop value -> {
                     visit(value.initializer());
@@ -613,6 +620,21 @@ final class ClassSharder
         return block.statements().stream().anyMatch(statement -> requiresPrimaryClass(statement, logicalOwner, candidates, linkage));
     }
 
+    private static boolean requiresPrimaryClass(IfStatement value, ClassDesc logicalOwner, Set<MethodKey> candidates, LinkageContext linkage)
+    {
+        IfStatement current = value;
+        while (true) {
+            if (requiresPrimaryClass(current.condition(), logicalOwner, candidates, linkage) ||
+                    requiresPrimaryClass(current.ifTrue(), logicalOwner, candidates, linkage)) {
+                return true;
+            }
+            if (!current.hasElseIf()) {
+                return requiresPrimaryClass(current.ifFalse(), logicalOwner, candidates, linkage);
+            }
+            current = current.elseIf();
+        }
+    }
+
     private static boolean requiresPrimaryClass(Statement statement, ClassDesc logicalOwner, Set<MethodKey> candidates, LinkageContext linkage)
     {
         return switch (statement) {
@@ -624,7 +646,7 @@ final class ClassSharder
                     value.catches().stream().anyMatch(catchClause -> requiresPrimaryClass(catchClause.body(), logicalOwner, candidates, linkage)) ||
                     value.finallyBlock().map(finallyBlock -> requiresPrimaryClass(finallyBlock, logicalOwner, candidates, linkage)).orElse(false);
             case CodeBlock value -> requiresPrimaryClass(value, logicalOwner, candidates, linkage);
-            case IfStatement value -> requiresPrimaryClass(value.condition(), logicalOwner, candidates, linkage) || requiresPrimaryClass(value.ifTrue(), logicalOwner, candidates, linkage) || requiresPrimaryClass(value.ifFalse(), logicalOwner, candidates, linkage);
+            case IfStatement value -> requiresPrimaryClass(value, logicalOwner, candidates, linkage);
             case ForLoop value -> requiresPrimaryClass(value.initializer(), logicalOwner, candidates, linkage) || requiresPrimaryClass(value.condition(), logicalOwner, candidates, linkage) || requiresPrimaryClass(value.update(), logicalOwner, candidates, linkage) || requiresPrimaryClass(value.body(), logicalOwner, candidates, linkage);
             case WhileLoop value -> requiresPrimaryClass(value.condition(), logicalOwner, candidates, linkage) || requiresPrimaryClass(value.body(), logicalOwner, candidates, linkage);
             case DoWhileLoop value -> requiresPrimaryClass(value.body(), logicalOwner, candidates, linkage) || requiresPrimaryClass(value.condition(), logicalOwner, candidates, linkage);
@@ -760,9 +782,16 @@ final class ClassSharder
                 }
                 case CodeBlock value -> visit(value);
                 case IfStatement value -> {
-                    visit(value.condition());
-                    visit(value.ifTrue());
-                    visit(value.ifFalse());
+                    IfStatement current = value;
+                    while (true) {
+                        visit(current.condition());
+                        visit(current.ifTrue());
+                        if (!current.hasElseIf()) {
+                            visit(current.ifFalse());
+                            break;
+                        }
+                        current = current.elseIf();
+                    }
                 }
                 case ForLoop value -> {
                     visit(value.initializer());
@@ -1059,9 +1088,16 @@ final class ClassSharder
                 }
                 case CodeBlock value -> visit(value.statements());
                 case IfStatement value -> {
-                    visit(value.condition());
-                    visit(value.ifTrue());
-                    visit(value.ifFalse());
+                    IfStatement current = value;
+                    while (slots <= limit) {
+                        visit(current.condition());
+                        visit(current.ifTrue());
+                        if (!current.hasElseIf()) {
+                            visit(current.ifFalse());
+                            break;
+                        }
+                        current = current.elseIf();
+                    }
                 }
                 case ForLoop value -> {
                     visit(value.initializer());
@@ -1204,9 +1240,16 @@ final class ClassSharder
                 }
                 case CodeBlock value -> visit(value.statements());
                 case IfStatement value -> {
-                    visit(value.condition());
-                    visit(value.ifTrue());
-                    visit(value.ifFalse());
+                    IfStatement current = value;
+                    while (true) {
+                        visit(current.condition());
+                        visit(current.ifTrue());
+                        if (!current.hasElseIf()) {
+                            visit(current.ifFalse());
+                            break;
+                        }
+                        current = current.elseIf();
+                    }
                 }
                 case ForLoop value -> {
                     visit(value.initializer());
@@ -1410,9 +1453,16 @@ final class ClassSharder
                 }
                 case CodeBlock value -> visit(value);
                 case IfStatement value -> {
-                    visit(value.condition());
-                    visit(value.ifTrue());
-                    visit(value.ifFalse());
+                    IfStatement current = value;
+                    while (true) {
+                        visit(current.condition());
+                        visit(current.ifTrue());
+                        if (!current.hasElseIf()) {
+                            visit(current.ifFalse());
+                            break;
+                        }
+                        current = current.elseIf();
+                    }
                 }
                 case ForLoop value -> {
                     visit(value.initializer());
