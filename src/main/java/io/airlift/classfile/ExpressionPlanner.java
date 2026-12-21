@@ -41,6 +41,8 @@ import static java.util.Objects.requireNonNull;
 
 final class ExpressionPlanner
 {
+    static final int IF_CLAUSE_ESTIMATE = 12;
+
     private ExpressionPlanner() {}
 
     static Result plan(ClassModel definition, CompilationPolicy policy, boolean hiddenClass)
@@ -183,7 +185,7 @@ final class ExpressionPlanner
         {
             IfStatement current = value;
             while (true) {
-                if (!consume(12) || !fits(current.condition()) || !fits(current.ifTrue())) {
+                if (!consume(IF_CLAUSE_ESTIMATE) || !fits(current.condition()) || !fits(current.ifTrue())) {
                     return false;
                 }
                 if (!current.hasElseIf()) {
@@ -614,7 +616,7 @@ final class ExpressionPlanner
         int total = 0;
         IfStatement current = value;
         while (true) {
-            total += 12 + estimate(current.condition()) + estimate(current.ifTrue());
+            total += IF_CLAUSE_ESTIMATE + estimate(current.condition()) + estimate(current.ifTrue());
             if (!current.hasElseIf()) {
                 return total + estimate(current.ifFalse());
             }
@@ -670,7 +672,7 @@ final class ExpressionPlanner
             case IfStatement value -> {
                 IfStatement current = value;
                 while (true) {
-                    counter.estimate += 12;
+                    counter.estimate += IF_CLAUSE_ESTIMATE;
                     collectMetrics(current.condition(), counter);
                     collectMetrics(current.ifTrue(), counter);
                     if (!current.hasElseIf()) {

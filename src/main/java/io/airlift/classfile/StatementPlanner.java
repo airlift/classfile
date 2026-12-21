@@ -22,6 +22,7 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -56,10 +57,14 @@ final class StatementPlanner
     static final int REGION_ESTIMATE_TO_CODE_BUDGET_RATIO = 2;
     private static final int JIT_COMPLEXITY_ESTIMATE_BUDGET = 7_200;
     private static final int MIN_COMPLEX_INVOCATIONS_PER_BLOCK = 2;
-    private static final int MAX_CONTINUATION_DEPTH = 256;
+    static final int MAX_GENERATED_CALL_DEPTH = 256;
+    private static final int UNCOMPUTED_HEIGHT = -1;
+    private static final int UNREACHABLE_DEPTH = -2;
     private static final int MIN_FINAL_CHUNK_BUDGET_DIVISOR = 8;
     private static final int SWITCH_DISPATCH_FANOUT = 16;
+    static final int TINY_BRANCH_ESTIMATE = 64;
     private static final int[] EMPTY_INTS = {};
+    private static final int[] UNCOMPUTED_CALLEES = {};
     private static final BitSet EMPTY_BITSET = new BitSet(0);
 
     private StatementPlanner() {}
@@ -76,15 +81,28 @@ final class StatementPlanner
                 policy.frequentInlineSize(),
                 hiddenClass,
                 expressionHelpers);
-        ArrayList<MethodDefinition.Model> methods = new ArrayList<>();
-        boolean changed = false;
-        for (MethodDefinition.Model method : definition.methods()) {
+        List<MethodDefinition.Model> originalMethods = definition.methods();
+        ArrayList<MethodDefinition.Model> methods = null;
+        for (int index = 0; index < originalMethods.size(); index++) {
+            MethodDefinition.Model method = originalMethods.get(index);
             MethodDefinition.Model planned = planner.method(method);
-            methods.add(planned);
-            changed |= different(planned, method);
+            if (different(planned, method)) {
+                if (methods == null) {
+                    methods = new ArrayList<>(originalMethods.size());
+                    methods.addAll(originalMethods.subList(0, index));
+                }
+                methods.add(planned);
+            }
+            else if (methods != null) {
+                methods.add(method);
+            }
         }
-        if (!changed && planner.helpers.isEmpty()) {
+        if (methods == null && planner.helpers.isEmpty()) {
             return new Result(definition, List.of());
+        }
+        if (methods == null) {
+            methods = new ArrayList<>(originalMethods.size() + planner.helpers.size());
+            methods.addAll(originalMethods);
         }
         methods.addAll(planner.helpers);
         return new Result(new ClassModel(
@@ -99,13 +117,43 @@ final class StatementPlanner
                 definition.signature(),
                 definition.sourceFile(),
                 definition.visibleAnnotations(),
-                definition.invisibleAnnotations()), List.copyOf(planner.names));
+                definition.invisibleAnnotations()), planner.names.isEmpty() ? List.of() : List.copyOf(planner.names));
     }
 
     record Result(ClassModel model, List<String> generatedMethods) {}
 
-    private static final class Planner
+    record PreparedHelper(MethodDefinition definition, IdentityHashMap<LocalValue, BytecodeExpression> replacements) {}
+
+    record PartitionResult(List<Integer> starts, boolean exceededLimit, int desiredPartitions) {}
+
+    record PlannedSyntheticExpression(ClassDesc type, CodeBlock setup, BytecodeExpression value, String rendering)
+            implements SyntheticExpression
     {
+        PlannedSyntheticExpression
+        {
+            requireNonNull(type, "type is null");
+            requireNonNull(setup, "setup is null");
+            requireNonNull(value, "value is null");
+            requireNonNull(rendering, "rendering is null");
+        }
+
+        @Override
+        public ExpressionPlan expansion(ExpansionContext context)
+        {
+            requireNonNull(context, "context is null");
+            return new ExpressionPlan(setup, value);
+        }
+
+        @Override
+        public String toString()
+        {
+            return rendering;
+        }
+    }
+
+    static final class Planner
+    {
+        private final ClassModel definition;
         private final ClassDesc owner;
         private final int methodBudget;
         private final int regionBudget;
@@ -115,9 +163,16 @@ final class StatementPlanner
         private final int complexBlockEstimate;
         private final boolean hiddenClass;
         private final Set<String> expressionHelpers;
-        private final ArrayList<MethodDefinition.Model> helpers = new ArrayList<>();
-        private final ArrayList<String> names = new ArrayList<>();
-        private final HelperNames helperNames;
+        private List<MethodDefinition.Model> helpers = List.of();
+        private List<String> names = List.of();
+        private Map<String, Integer> helperIndexByName = Map.of();
+        private List<int[]> helperDirectCallees = List.of();
+        // Cached longest helper call path from each helper (UNCOMPUTED_HEIGHT means stale/not yet computed).
+        private List<Integer> helperHeights = List.of();
+        private List<PendingHelper> pendingHelpers = List.of();
+        private Optional<HelperNames> helperNames = Optional.empty();
+        private Optional<BranchPlanner> branchPlanner = Optional.empty();
+        private boolean drainingPendingHelpers;
         private int nextSwitchKey;
 
         private Planner(
@@ -130,6 +185,7 @@ final class StatementPlanner
                 boolean hiddenClass,
                 Set<String> expressionHelpers)
         {
+            this.definition = definition;
             this.owner = definition.type();
             this.methodBudget = methodBudget;
             this.regionBudget = regionBudget;
@@ -141,26 +197,300 @@ final class StatementPlanner
             // intentionally tiny policies where it would dominate the authored target.
             this.complexBlockEstimate = complexSequenceBudget > frequentInlineSize * 2 ? frequentInlineSize : Integer.MAX_VALUE;
             this.hiddenClass = hiddenClass;
-            this.expressionHelpers = Set.copyOf(expressionHelpers);
-            helperNames = new HelperNames(definition);
+            this.expressionHelpers = expressionHelpers.isEmpty() ? Set.of() : Set.copyOf(expressionHelpers);
         }
 
         private MethodDefinition.Model method(MethodDefinition.Model method)
         {
-            return method(method, methodBudget);
+            MethodDefinition.Model planned = planMethod(method, methodBudget, 0, MAX_GENERATED_CALL_DEPTH);
+            if (planned.hasBody() && !pendingHelpers.isEmpty()) {
+                drainPendingHelpers(planned.body());
+            }
+            return planned;
         }
 
-        private MethodDefinition.Model method(MethodDefinition.Model method, int triggerBudget)
+        // Plans queued helpers in topological order (callers before callees) using exact call-graph depth from root.
+        private void drainPendingHelpers(Statement root)
+        {
+            if (drainingPendingHelpers || pendingHelpers.isEmpty()) {
+                return;
+            }
+            drainingPendingHelpers = true;
+            try {
+                int[] rootCallees = directHelperCallees(root);
+                while (!pendingHelpers.isEmpty()) {
+                    int pickIndex = selectTopmostPendingHelper();
+                    PendingHelper pending = pendingHelpers.remove(pickIndex);
+                    int helperIndex = pending.helperIndex();
+                    int depthFromRoot = maxDepthFromRoot(rootCallees, helperIndex);
+                    if (depthFromRoot == UNREACHABLE_DEPTH) {
+                        continue;
+                    }
+                    MethodDefinition.Model plannedHelper = planMethod(
+                            helpers.get(helperIndex),
+                            regionBudget,
+                            depthFromRoot,
+                            pending.softDepthBudget());
+                    helpers.set(helperIndex, plannedHelper);
+                    helperDirectCallees.set(helperIndex, UNCOMPUTED_CALLEES);
+                    Collections.fill(helperHeights, UNCOMPUTED_HEIGHT);
+                }
+            }
+            finally {
+                drainingPendingHelpers = false;
+            }
+        }
+
+        // Selects the first pending helper not reachable from any other pending helper.
+        private int selectTopmostPendingHelper()
+        {
+            if (pendingHelpers.size() <= 1) {
+                return 0;
+            }
+            HashSet<Integer> reachableFromPending = new HashSet<>();
+            ArrayDeque<Integer> stack = new ArrayDeque<>();
+            for (PendingHelper pending : pendingHelpers) {
+                for (int callee : helperCallees(pending.helperIndex())) {
+                    if (reachableFromPending.add(callee)) {
+                        stack.push(callee);
+                    }
+                }
+            }
+            while (!stack.isEmpty()) {
+                int current = stack.pop();
+                for (int callee : helperCallees(current)) {
+                    if (reachableFromPending.add(callee)) {
+                        stack.push(callee);
+                    }
+                }
+            }
+            for (int index = 0; index < pendingHelpers.size(); index++) {
+                if (!reachableFromPending.contains(pendingHelpers.get(index).helperIndex())) {
+                    return index;
+                }
+            }
+            return 0;
+        }
+
+        int regionBudget()
+        {
+            return regionBudget;
+        }
+
+        int continuationHardEstimateBudget()
+        {
+            return continuationHardEstimateBudget;
+        }
+
+        boolean hiddenClass()
+        {
+            return hiddenClass;
+        }
+
+        private BranchPlanner branchPlanner()
+        {
+            if (branchPlanner.isEmpty()) {
+                branchPlanner = Optional.of(new BranchPlanner(this));
+            }
+            return branchPlanner.orElseThrow();
+        }
+
+        void queuePendingHelper(int helperIndex, int softDepthBudget)
+        {
+            if (pendingHelpers.isEmpty()) {
+                pendingHelpers = new ArrayList<>();
+            }
+            pendingHelpers.add(new PendingHelper(helperIndex, softDepthBudget));
+        }
+
+        // Registers a newly generated helper; direct helper callees are resolved lazily on demand.
+        int registerHelper(String name, MethodDefinition.Model helper)
+        {
+            if (helpers.isEmpty()) {
+                helpers = new ArrayList<>();
+                names = new ArrayList<>();
+                helperIndexByName = new HashMap<>();
+                helperDirectCallees = new ArrayList<>();
+                helperHeights = new ArrayList<>();
+            }
+            int index = helpers.size();
+            helpers.add(helper);
+            names.add(name);
+            helperIndexByName.put(name, index);
+            helperDirectCallees.add(UNCOMPUTED_CALLEES);
+            helperHeights.add(UNCOMPUTED_HEIGHT);
+            return index;
+        }
+
+        private int[] helperCallees(int helperIndex)
+        {
+            int[] callees = helperDirectCallees.get(helperIndex);
+            if (same(callees, UNCOMPUTED_CALLEES)) {
+                callees = directHelperCallees(helpers.get(helperIndex).body());
+                helperDirectCallees.set(helperIndex, callees);
+            }
+            return callees;
+        }
+
+        // Returns the longest statement-helper call chain reachable from root (0 if root invokes no helpers).
+        int maxGeneratedCallDepth(Statement root)
+        {
+            if (helperIndexByName.isEmpty()) {
+                return 0;
+            }
+            int maxDepth = 0;
+            for (int calleeIndex : directHelperCallees(root)) {
+                maxDepth = Math.max(maxDepth, 1 + helperHeight(calleeIndex));
+            }
+            return maxDepth;
+        }
+
+        // Returns the longest statement-helper call chain reachable from any statement in statements.
+        private int maxGeneratedCallDepth(List<? extends Statement> statements)
+        {
+            if (helperIndexByName.isEmpty()) {
+                return 0;
+            }
+            int maxDepth = 0;
+            for (Statement statement : statements) {
+                maxDepth = Math.max(maxDepth, maxGeneratedCallDepth(statement));
+            }
+            return maxDepth;
+        }
+
+        // Returns the longest path length from rootCallees to targetIndex, or UNREACHABLE_DEPTH if unreachable.
+        private int maxDepthFromRoot(int[] rootCallees, int targetIndex)
+        {
+            // Entries hold UNCOMPUTED_HEIGHT before traversal, UNREACHABLE_DEPTH when no path reaches targetIndex, or >= 0.
+            int[] distance = new int[helpers.size()];
+            Arrays.fill(distance, UNCOMPUTED_HEIGHT);
+            distance[targetIndex] = 0;
+            int maxDepth = UNREACHABLE_DEPTH;
+            for (int calleeIndex : rootCallees) {
+                int dist = distanceToTarget(calleeIndex, distance);
+                if (dist >= 0) {
+                    maxDepth = Math.max(maxDepth, 1 + dist);
+                }
+            }
+            return maxDepth;
+        }
+
+        // Computes the longest path from rootIndex to the target pre-seeded at 0 in distance.
+        private int distanceToTarget(int rootIndex, int[] distance)
+        {
+            if (distance[rootIndex] != UNCOMPUTED_HEIGHT) {
+                return distance[rootIndex];
+            }
+            ArrayDeque<Integer> stack = new ArrayDeque<>();
+            ArrayDeque<Boolean> expanded = new ArrayDeque<>();
+            stack.push(rootIndex);
+            expanded.push(false);
+            while (!stack.isEmpty()) {
+                int index = stack.pop();
+                boolean ready = expanded.pop();
+                if (distance[index] != UNCOMPUTED_HEIGHT) {
+                    continue;
+                }
+                int[] callees = helperCallees(index);
+                if (!ready) {
+                    stack.push(index);
+                    expanded.push(true);
+                    for (int callee : callees) {
+                        if (distance[callee] == UNCOMPUTED_HEIGHT) {
+                            stack.push(callee);
+                            expanded.push(false);
+                        }
+                    }
+                }
+                else {
+                    int best = UNREACHABLE_DEPTH;
+                    for (int callee : callees) {
+                        int child = distance[callee];
+                        if (child >= 0) {
+                            best = Math.max(best, 1 + child);
+                        }
+                    }
+                    distance[index] = best;
+                }
+            }
+            return distance[rootIndex];
+        }
+
+        // Computes and caches the longest call chain beneath helper rootIndex (0 for a leaf helper).
+        private int helperHeight(int rootIndex)
+        {
+            int cached = helperHeights.get(rootIndex);
+            if (cached != UNCOMPUTED_HEIGHT) {
+                return cached;
+            }
+            ArrayDeque<Integer> stack = new ArrayDeque<>();
+            ArrayDeque<Boolean> expanded = new ArrayDeque<>();
+            stack.push(rootIndex);
+            expanded.push(false);
+            while (!stack.isEmpty()) {
+                int index = stack.pop();
+                boolean ready = expanded.pop();
+                if (helperHeights.get(index) != UNCOMPUTED_HEIGHT) {
+                    continue;
+                }
+                int[] callees = helperCallees(index);
+                if (!ready) {
+                    stack.push(index);
+                    expanded.push(true);
+                    for (int callee : callees) {
+                        if (helperHeights.get(callee) == UNCOMPUTED_HEIGHT) {
+                            stack.push(callee);
+                            expanded.push(false);
+                        }
+                    }
+                }
+                else {
+                    int height = 0;
+                    for (int callee : callees) {
+                        height = Math.max(height, 1 + helperHeights.get(callee));
+                    }
+                    helperHeights.set(index, height);
+                }
+            }
+            return helperHeights.get(rootIndex);
+        }
+
+        // Collects distinct indices of generated statement helpers directly invoked by root.
+        private int[] directHelperCallees(Statement root)
+        {
+            if (helperIndexByName.isEmpty()) {
+                return EMPTY_INTS;
+            }
+            LinkedHashSet<Integer> callees = new LinkedHashSet<>();
+            contains(root, _ -> false, node -> {
+                if (node instanceof ExpressionNode.Invoke invoke && invoke.owner().equals(owner)) {
+                    Integer calleeIndex = helperIndexByName.get(invoke.name());
+                    if (calleeIndex != null) {
+                        callees.add(calleeIndex);
+                    }
+                }
+                return false;
+            });
+            return callees.isEmpty() ? EMPTY_INTS : callees.stream().mapToInt(Integer::intValue).toArray();
+        }
+
+        private MethodDefinition.Model planMethod(MethodDefinition.Model method, int triggerBudget, int continuationDepth, int softDepthBudget)
         {
             if (!method.hasBody() || method.isConstructor() || method.isClassInitializer() || expressionHelpers.contains(method.name())) {
+                return method;
+            }
+            if (continuationDepth >= MAX_GENERATED_CALL_DEPTH) {
                 return method;
             }
             BodyAnalysis analysis = analyze(method.body());
             if (!analysis.needsPlanning(triggerBudget)) {
                 return method;
             }
+            if (softDepthBudget <= 0 && analysis.estimate() <= continuationHardEstimateBudget) {
+                return method;
+            }
             if (analysis.hasSynthetic()) {
-                CodeBlock planned = planSyntheticSetups(method, method.body());
+                CodeBlock planned = planSyntheticSetups(method, method.body(), continuationDepth);
                 if (different(planned, method.body())) {
                     method = copy(method, planned);
                     analysis = analyze(planned);
@@ -169,9 +499,12 @@ final class StatementPlanner
                     }
                 }
             }
-            if (analysis.largestBranch() > triggerBudget) {
-                CodeBlock branches = extractBranches(method, method.body(), triggerBudget);
+            if (analysis.largestBranch() > triggerBudget && !writesReceiver(method)) {
+                CodeBlock branches = branchPlanner().extractBranches(method, method.body(), triggerBudget, continuationDepth, softDepthBudget);
                 if (different(branches, method.body())) {
+                    if (continuationDepth == 0) {
+                        drainPendingHelpers(branches);
+                    }
                     method = copy(method, branches);
                     analysis = analyze(branches);
                     if (!analysis.needsPlanning(triggerBudget)) {
@@ -180,7 +513,7 @@ final class StatementPlanner
                 }
             }
             if (analysis.estimate() > triggerBudget) {
-                CodeBlock switchBody = extractSwitchRanges(method, method.body());
+                CodeBlock switchBody = extractSwitchRanges(method, method.body(), continuationDepth);
                 if (different(switchBody, method.body())) {
                     method = copy(method, switchBody);
                     analysis = analyze(switchBody);
@@ -196,10 +529,10 @@ final class StatementPlanner
                     method = copy(method, scoped);
                 }
             }
-            CodeBlock body = extract(method, List.of(), !ordinaryPlanning);
+            CodeBlock body = extract(method, List.of(), !ordinaryPlanning, continuationDepth);
             // An unchanged body is already known to exceed the trigger budget.
             if (ordinaryPlanning && (same(body, method.body()) || ExpressionPlanner.estimate(body) > triggerBudget)) {
-                body = extractTailContinuations(method, body);
+                body = extractTailContinuations(method, body, continuationDepth);
             }
             return same(body, method.body()) ? method : copy(method, body);
         }
@@ -288,154 +621,64 @@ final class StatementPlanner
                     invocations >= count * MIN_COMPLEX_INVOCATIONS_PER_BLOCK;
         }
 
-        private CodeBlock extractBranches(MethodDefinition.Model method, CodeBlock block, int triggerBudget)
+        private CodeBlock planSyntheticSetups(MethodDefinition.Model method, CodeBlock block, int continuationDepth)
         {
-            if (ExpressionPlanner.estimate(block) <= triggerBudget) {
-                return block;
-            }
-
             boolean changed = false;
             ArrayList<Statement> statements = new ArrayList<>(block.statements().size());
             for (Statement statement : block.statements()) {
-                Statement rewritten = extractBranches(method, statement, triggerBudget);
+                Statement rewritten = planSyntheticSetups(method, statement, continuationDepth);
                 statements.add(rewritten);
                 changed |= different(rewritten, statement);
             }
             return changed ? block.withStatements(statements) : block;
         }
 
-        private Statement extractBranches(MethodDefinition.Model method, Statement statement, int triggerBudget)
-        {
-            if (statement instanceof CodeBlock block) {
-                return extractBranches(method, block, triggerBudget);
-            }
-            if (!(statement instanceof IfStatement ifStatement) || ExpressionPlanner.estimate(ifStatement) <= triggerBudget) {
-                return statement;
-            }
-
-            return IfStatement.rewriteChain(
-                    ifStatement,
-                    condition -> condition,
-                    branch -> extractBranch(method, branch).orElseGet(() -> extractBranches(method, branch, triggerBudget)));
-        }
-
-        private Optional<CodeBlock> extractBranch(MethodDefinition.Model method, CodeBlock branch)
-        {
-            if (branch.isEmpty() || !isExtractableBranchBlock(branch)) {
-                return Optional.empty();
-            }
-
-            LinkedHashSet<Variable> declarations = new LinkedHashSet<>();
-            collectDeclarations(branch, declarations);
-            LinkedHashSet<Variable> writes = new LinkedHashSet<>();
-            collectWrittenVariables(branch, writes);
-            writes.removeAll(declarations);
-            if (!writes.isEmpty()) {
-                return Optional.empty();
-            }
-
-            LinkedHashSet<LocalValue> locals = new LinkedHashSet<>(ExpressionPlanner.locals(branch));
-            locals.removeAll(declarations);
-            Optional<Variable> receiver = hiddenReceiver(method, locals);
-            if (hasUnsupportedOwnerLocal(locals, receiver)) {
-                return Optional.empty();
-            }
-            int parameterSlots = locals.stream().mapToInt(local -> ExpressionPlanner.slotSize(local.type())).sum();
-            if (parameterSlots > 255) {
-                return Optional.empty();
-            }
-
-            String sourceName = method.name();
-            int generatedSuffix = sourceName.indexOf("$branches$");
-            if (generatedSuffix >= 0) {
-                sourceName = sourceName.substring(0, generatedSuffix);
-            }
-            String methodName = helperName(sourceName, "branches");
-            ArrayList<Parameter> parameters = new ArrayList<>(locals.size());
-            IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
-            bindHelperParameters(locals, receiver, parameters, replacements);
-
-            MethodDefinition helper = new MethodDefinition(owner, methodName, CD_void, parameters);
-            if (receiver.isPresent()) {
-                helper.access(PRIVATE, SYNTHETIC);
-                replacements.put(receiver.orElseThrow(), helper.thisVariable());
-            }
-            else {
-                helper.access(PRIVATE, STATIC, SYNTHETIC);
-            }
-            helper.comment("structured branch extracted from " + method.name());
-            helper.body()
-                    .append(ExpressionPlanner.rewrite(branch, local -> replacements.getOrDefault(local, local)))
-                    .ret();
-            MethodDefinition.Model plannedHelper = method(helper.build(), regionBudget);
-            helpers.add(plannedHelper);
-            names.add(methodName);
-
-            BytecodeExpression[] arguments = helperArguments(locals, receiver);
-            BytecodeExpression call = receiver
-                    .map(value -> value.invokeSpecial(owner, methodName, helper.methodType(), arguments))
-                    .orElseGet(() -> BytecodeExpressions.invokeStatic(owner, methodName, helper.methodType(), arguments));
-            return Optional.of(CodeBlock.block(call));
-        }
-
-        private CodeBlock planSyntheticSetups(MethodDefinition.Model method, CodeBlock block)
-        {
-            boolean changed = false;
-            ArrayList<Statement> statements = new ArrayList<>(block.statements().size());
-            for (Statement statement : block.statements()) {
-                Statement rewritten = planSyntheticSetups(method, statement);
-                statements.add(rewritten);
-                changed |= different(rewritten, statement);
-            }
-            return changed ? block.withStatements(statements) : block;
-        }
-
-        private Statement planSyntheticSetups(MethodDefinition.Model method, Statement statement)
+        private Statement planSyntheticSetups(MethodDefinition.Model method, Statement statement, int continuationDepth)
         {
             return switch (statement) {
-                case BytecodeExpression expression -> planSyntheticSetups(method, expression);
+                case BytecodeExpression expression -> planSyntheticSetups(method, expression, continuationDepth);
                 case Statements.Expression expression -> {
-                    BytecodeExpression rewritten = planSyntheticSetups(method, expression.expression());
+                    BytecodeExpression rewritten = planSyntheticSetups(method, expression.expression(), continuationDepth);
                     yield same(rewritten, expression.expression()) ? expression : new Statements.Expression(rewritten);
                 }
                 case Statements.InitializedDeclaration declaration -> {
-                    BytecodeExpression initializer = planSyntheticSetups(method, declaration.initializer());
+                    BytecodeExpression initializer = planSyntheticSetups(method, declaration.initializer(), continuationDepth);
                     yield same(initializer, declaration.initializer()) ? declaration : new Statements.InitializedDeclaration(declaration.variable(), initializer);
                 }
-                case CodeBlock nested -> planSyntheticSetups(method, nested);
+                case CodeBlock nested -> planSyntheticSetups(method, nested, continuationDepth);
                 case DoWhileLoop loop -> loop.rewrite(
-                        planSyntheticSetups(method, loop.condition()),
-                        planSyntheticSetups(method, loop.body()));
+                        planSyntheticSetups(method, loop.condition(), continuationDepth),
+                        planSyntheticSetups(method, loop.body(), continuationDepth));
                 case ForLoop loop -> loop.rewrite(
-                        planSyntheticSetups(method, loop.initializer()),
-                        planSyntheticSetups(method, loop.condition()),
-                        planSyntheticSetups(method, loop.update()),
-                        planSyntheticSetups(method, loop.body()));
+                        planSyntheticSetups(method, loop.initializer(), continuationDepth),
+                        planSyntheticSetups(method, loop.condition(), continuationDepth),
+                        planSyntheticSetups(method, loop.update(), continuationDepth),
+                        planSyntheticSetups(method, loop.body(), continuationDepth));
                 case IfStatement ifStatement -> IfStatement.rewriteChain(
                         ifStatement,
-                        condition -> planSyntheticSetups(method, condition),
-                        nested -> planSyntheticSetups(method, nested));
+                        condition -> planSyntheticSetups(method, condition, continuationDepth),
+                        nested -> planSyntheticSetups(method, nested, continuationDepth));
                 case SwitchStatement switchStatement -> switchStatement.rewrite(
-                        planSyntheticSetups(method, switchStatement.expression()),
+                        planSyntheticSetups(method, switchStatement.expression(), continuationDepth),
                         switchStatement.cases().stream()
-                                .map(caseValue -> new SwitchStatement.Case(caseValue.key(), planSyntheticSetups(method, caseValue.body())))
+                                .map(caseValue -> new SwitchStatement.Case(caseValue.key(), planSyntheticSetups(method, caseValue.body(), continuationDepth)))
                                 .toList(),
-                        planSyntheticSetups(method, switchStatement.defaultCase()));
+                        planSyntheticSetups(method, switchStatement.defaultCase(), continuationDepth));
                 case TryCatch tryCatch -> tryCatch.rewrite(
-                        planSyntheticSetups(method, tryCatch.tryBlock()),
+                        planSyntheticSetups(method, tryCatch.tryBlock(), continuationDepth),
                         tryCatch.catches().stream()
                                 .map(catchClause -> new TryCatch.CatchClause(
                                         catchClause.exceptionType(),
                                         catchClause.variable(),
-                                        planSyntheticSetups(method, catchClause.body())))
+                                        planSyntheticSetups(method, catchClause.body(), continuationDepth)))
                                 .toList(),
-                        tryCatch.finallyBlock().map(finallyBlock -> planSyntheticSetups(method, finallyBlock)));
+                        tryCatch.finallyBlock().map(finallyBlock -> planSyntheticSetups(method, finallyBlock, continuationDepth)));
                 case WhileLoop loop -> loop.rewrite(
-                        planSyntheticSetups(method, loop.condition()),
-                        planSyntheticSetups(method, loop.body()));
+                        planSyntheticSetups(method, loop.condition(), continuationDepth),
+                        planSyntheticSetups(method, loop.body(), continuationDepth));
                 case Statements.ConstructorInvocation invocation -> {
                     List<BytecodeExpression> arguments = invocation.arguments().stream()
-                            .map(argument -> planSyntheticSetups(method, argument))
+                            .map(argument -> planSyntheticSetups(method, argument, continuationDepth))
                             .toList();
                     yield arguments.equals(invocation.arguments()) ? invocation : new Statements.ConstructorInvocation(
                             invocation.target(),
@@ -451,16 +694,16 @@ final class StatementPlanner
             };
         }
 
-        private BytecodeExpression planSyntheticSetups(MethodDefinition.Model method, BytecodeExpression expression)
+        private BytecodeExpression planSyntheticSetups(MethodDefinition.Model method, BytecodeExpression expression, int continuationDepth)
         {
             return switch (expression) {
                 case LocalValue _ -> expression;
                 case SyntheticExpression synthetic -> {
                     ExpressionPlan plan = requireNonNull(synthetic.expansion(ExpansionContext.INSTANCE), "synthetic expansion is null");
-                    CodeBlock setup = planSyntheticSetups(method, plan.setup());
-                    BytecodeExpression value = planSyntheticSetups(method, plan.value());
+                    CodeBlock setup = planSyntheticSetups(method, plan.setup(), continuationDepth);
+                    BytecodeExpression value = planSyntheticSetups(method, plan.value(), continuationDepth);
                     if (ExpressionPlanner.estimate(setup) > methodBudget) {
-                        setup = extract(copy(method, setup), ExpressionPlanner.locals(value), false);
+                        setup = extract(copy(method, setup), ExpressionPlanner.locals(value), false, continuationDepth);
                     }
                     if (same(setup, plan.setup()) && same(value, plan.value())) {
                         yield synthetic;
@@ -470,16 +713,19 @@ final class StatementPlanner
                 case CoreExpression core -> {
                     ExpressionNode node = ExpressionPlanner.rewriteChildren(
                             core.node(),
-                            child -> planSyntheticSetups(method, child));
+                            child -> planSyntheticSetups(method, child, continuationDepth));
                     yield node.equals(core.node()) ? core : new CoreExpression(node);
                 }
             };
         }
 
-        private CodeBlock extract(MethodDefinition.Model method, List<? extends LocalValue> liveAfterBody, boolean scopedBlocksOnly)
+        private CodeBlock extract(MethodDefinition.Model method, List<? extends LocalValue> liveAfterBody, boolean scopedBlocksOnly, int continuationDepth)
         {
+            if (continuationDepth >= MAX_GENERATED_CALL_DEPTH) {
+                return method.body();
+            }
             List<Statement> source = method.body().statements();
-            Optional<ContinuationExtraction> trailingContinuation = scopedBlocksOnly ? Optional.empty() : extractTrailingContinuation(method, source);
+            Optional<ContinuationExtraction> trailingContinuation = scopedBlocksOnly ? Optional.empty() : extractTrailingContinuation(method, source, continuationDepth);
             if (trailingContinuation.isPresent()) {
                 ContinuationExtraction extraction = trailingContinuation.orElseThrow();
                 ArrayList<Statement> rewritten = new ArrayList<>(source.subList(0, extraction.start()));
@@ -503,7 +749,7 @@ final class StatementPlanner
                         end++;
                     }
                     if (end - index >= 2) {
-                        Optional<Statement> continuation = extractConditions(method, source.subList(index, end), returnValue);
+                        Optional<Statement> continuation = extractConditions(method, source.subList(index, end), returnValue, continuationDepth);
                         if (continuation.isPresent()) {
                             result.add(continuation.orElseThrow());
                             changed = true;
@@ -537,7 +783,7 @@ final class StatementPlanner
                             List<CodeBlock> region = run.blocks().subList(blockIndex, blockEnd).stream()
                                     .map(ScopedBlock::block)
                                     .toList();
-                            Optional<Statement> invocation = extractBlocks(method, region, source.subList(last.sourceEnd(), source.size()), liveAfterBody);
+                            Optional<Statement> invocation = extractBlocks(method, region, source.subList(last.sourceEnd(), source.size()), liveAfterBody, continuationDepth);
                             if (invocation.isPresent()) {
                                 result.add(invocation.orElseThrow());
                                 changed = true;
@@ -583,7 +829,7 @@ final class StatementPlanner
                     continue;
                 }
                 List<Statement> region = source.subList(index, end);
-                Optional<Statement> invocation = extractRegion(method, source, index, region, writes.stream().findFirst());
+                Optional<Statement> invocation = extractRegion(method, source, index, region, writes.stream().findFirst(), continuationDepth);
                 if (invocation.isEmpty()) {
                     result.add(source.get(index++));
                     continue;
@@ -620,7 +866,7 @@ final class StatementPlanner
             return Optional.of(new ScopedBlockRun(List.copyOf(blocks), blocks.getLast().sourceEnd()));
         }
 
-        private Optional<ContinuationExtraction> extractTrailingContinuation(MethodDefinition.Model method, List<Statement> source)
+        private Optional<ContinuationExtraction> extractTrailingContinuation(MethodDefinition.Model method, List<Statement> source, int continuationDepth)
         {
             if (source.size() < 3) {
                 return Optional.empty();
@@ -678,68 +924,47 @@ final class StatementPlanner
                 return Optional.empty();
             }
 
-            List<List<CodeBlock>> regions = partitionContinuationBlocks(blocks, regionBudget);
-            if (regions.size() > MAX_CONTINUATION_DEPTH) {
-                List<List<CodeBlock>> coarsestRegions = partitionContinuationBlocks(blocks, continuationHardEstimateBudget);
-                if (regionBudget >= continuationHardEstimateBudget ||
-                        coarsestRegions.size() > MAX_CONTINUATION_DEPTH ||
-                        coarsestRegions.stream().anyMatch(region -> estimate(region) > continuationHardEstimateBudget)) {
-                    // Inferred blocks share the method scope. Let the tail planner
-                    // handle them if grouping the pairs would make the chain too deep.
-                    if (blocks.stream().anyMatch(block -> same(block.scope(), method.body().scope()))) {
-                        return Optional.empty();
-                    }
-                    throw continuationDepthException(method, regions.size());
-                }
-
-                int low = regionBudget + 1;
-                int high = continuationHardEstimateBudget;
-                while (low < high) {
-                    int budget = low + (high - low) / 2;
-                    if (partitionContinuationBlocks(blocks, budget).size() <= MAX_CONTINUATION_DEPTH) {
-                        high = budget;
-                    }
-                    else {
-                        low = budget + 1;
-                    }
-                }
-                regions = partitionContinuationBlocks(blocks, low);
+            int remainingContinuationDepth = MAX_GENERATED_CALL_DEPTH - continuationDepth - maxGeneratedCallDepth(blocks);
+            if (remainingContinuationDepth <= 0) {
+                return Optional.empty();
             }
-            if (regions.size() < 2) {
+            int[] blockEstimates = blocks.stream().mapToInt(ExpressionPlanner::estimate).toArray();
+            PartitionResult partition = partitionWithCoarsening(blockEstimates, remainingContinuationDepth);
+            if (partition.exceededLimit()) {
+                // Inferred blocks share the method scope. Let the tail planner
+                // handle them if grouping the pairs would make the chain too deep.
+                if (continuationDepth > 0 || remainingContinuationDepth < MAX_GENERATED_CALL_DEPTH ||
+                        blocks.stream().anyMatch(block -> same(block.scope(), method.body().scope()))) {
+                    return Optional.empty();
+                }
+                throw continuationDepthException(method, partition.desiredPartitions());
+            }
+            List<Integer> regionStarts = partition.starts();
+            if (regionStarts.size() < 2) {
                 return Optional.empty();
             }
 
             Continuation next = null;
-            for (int index = regions.size() - 1; index >= 0; index--) {
-                List<CodeBlock> region = regions.get(index);
+            for (int index = regionStarts.size() - 1; index >= 0; index--) {
+                int regionStart = regionStarts.get(index);
+                int regionEnd = index + 1 < regionStarts.size() ? regionStarts.get(index + 1) : blocks.size();
+                List<CodeBlock> region = blocks.subList(regionStart, regionEnd);
                 String methodName = helperName(method, "continuation");
-                ArrayList<Parameter> parameters = new ArrayList<>(locals.size());
-                IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
-                bindHelperParameters(locals, receiver, parameters, replacements);
-
-                MethodDefinition helper = new MethodDefinition(owner, methodName, method.returnType(), parameters);
-                if (receiver.isPresent()) {
-                    helper.access(PRIVATE, SYNTHETIC);
-                    replacements.put(receiver.orElseThrow(), helper.thisVariable());
-                }
-                else {
-                    helper.access(PRIVATE, STATIC, SYNTHETIC);
-                }
-                helper.comment("trailing continuation extracted from " + method.name());
+                PreparedHelper prepared = prepareHelper(
+                        methodName,
+                        method.returnType(),
+                        locals,
+                        receiver,
+                        "trailing continuation extracted from " + method.name());
+                MethodDefinition helper = prepared.definition();
+                IdentityHashMap<LocalValue, BytecodeExpression> replacements = prepared.replacements();
 
                 LinkedHashSet<Variable> regionWrites = new LinkedHashSet<>();
                 region.forEach(block -> collectWrittenVariables(block, regionWrites));
                 LinkedHashSet<Variable> regionScratch = new LinkedHashSet<>(regionWrites);
                 regionScratch.retainAll(scratch);
                 regionWrites.retainAll(writes);
-                LinkedHashMap<String, Integer> localNames = new LinkedHashMap<>();
-                for (Variable variable : regionScratch) {
-                    replacements.put(variable, helper.body().declare(variable.type(), stateName(localNames, variable)));
-                }
-                for (Variable variable : regionWrites) {
-                    Variable helperVariable = helper.body().declare(stateName(localNames, variable), replacements.get(variable));
-                    replacements.put(variable, helperVariable);
-                }
+                declareHelperLocals(helper, replacements, regionScratch, regionWrites);
                 for (CodeBlock block : region) {
                     helper.body().append(ExpressionPlanner.rewrite(block, local -> replacements.getOrDefault(local, local)));
                 }
@@ -762,48 +987,80 @@ final class StatementPlanner
                     }
                     helper.body().ret(call);
                 }
-                helpers.add(helper.build());
-                names.add(methodName);
+                registerHelper(methodName, helper.build());
                 next = new Continuation(methodName, helper.methodType());
             }
 
-            BytecodeExpression[] arguments = helperArguments(locals, receiver);
             Continuation first = requireNonNull(next, "next is null");
-            BytecodeExpression call = receiver
-                    .map(value -> value.invokeSpecial(owner, first.name(), first.methodType(), arguments))
-                    .orElseGet(() -> BytecodeExpressions.invokeStatic(owner, first.name(), first.methodType(), arguments));
+            BytecodeExpression call = invokeHelper(first.name(), first.methodType(), locals, receiver);
             return Optional.of(new ContinuationExtraction(start, new Statements.Expression(call.ret())));
         }
 
-        private static List<List<CodeBlock>> partitionContinuationBlocks(List<CodeBlock> blocks, int budget)
+        // Greedily groups consecutive items into budget-sized partitions, coarsening up to
+        // continuationHardEstimateBudget when the initial count exceeds maxPartitions.
+        PartitionResult partitionWithCoarsening(int[] itemEstimates, int maxPartitions)
         {
-            ArrayList<List<CodeBlock>> regions = new ArrayList<>();
-            for (int index = 0; index < blocks.size(); ) {
+            List<Integer> starts = partitionItemEstimates(itemEstimates, regionBudget);
+            if (starts.size() <= maxPartitions) {
+                return new PartitionResult(starts, false, starts.size());
+            }
+            List<Integer> coarsest = partitionItemEstimates(itemEstimates, continuationHardEstimateBudget);
+            if (regionBudget >= continuationHardEstimateBudget ||
+                    coarsest.size() > maxPartitions ||
+                    hasOversizedPartition(itemEstimates, coarsest, continuationHardEstimateBudget)) {
+                return new PartitionResult(starts, true, starts.size());
+            }
+
+            int low = regionBudget + 1;
+            int high = continuationHardEstimateBudget;
+            while (low < high) {
+                int budget = low + (high - low) / 2;
+                if (partitionItemEstimates(itemEstimates, budget).size() <= maxPartitions) {
+                    high = budget;
+                }
+                else {
+                    low = budget + 1;
+                }
+            }
+            return new PartitionResult(partitionItemEstimates(itemEstimates, low), false, starts.size());
+        }
+
+        private static List<Integer> partitionItemEstimates(int[] itemEstimates, int budget)
+        {
+            ArrayList<Integer> starts = new ArrayList<>();
+            int itemCount = itemEstimates.length;
+            int index = 0;
+            while (index < itemCount) {
+                starts.add(index);
+                long estimated = 0;
                 int end = index;
-                int estimated = 0;
-                while (end < blocks.size()) {
-                    int candidateEstimate = ExpressionPlanner.estimate(blocks.get(end));
-                    if (end > index && (long) estimated + candidateEstimate > budget) {
+                while (end < itemCount) {
+                    int candidate = itemEstimates[end];
+                    if (end > index && estimated + candidate > budget) {
                         break;
                     }
-                    estimated += candidateEstimate;
+                    estimated += candidate;
                     end++;
                 }
-                regions.add(blocks.subList(index, end));
                 index = end;
             }
-            return regions;
+            return starts;
         }
 
-        private static int estimate(List<CodeBlock> blocks)
+        private static boolean hasOversizedPartition(int[] itemEstimates, List<Integer> starts, int maxBudget)
         {
-            return blocks.stream().mapToInt(ExpressionPlanner::estimate).sum();
-        }
-
-        private static CompilationLimitException continuationDepthException(MethodDefinition.Model method, int desiredDepth)
-        {
-            return new CompilationLimitException("The requested target for method %s%s would create %s continuation helpers, but the compiler limits generated continuation depth to %s and cannot coarsen the helpers within the hard method limit"
-                    .formatted(method.name(), method.methodType().descriptorString(), desiredDepth, MAX_CONTINUATION_DEPTH));
+            for (int index = 0; index < starts.size(); index++) {
+                int start = starts.get(index);
+                int end = index + 1 < starts.size() ? starts.get(index + 1) : itemEstimates.length;
+                long total = 0;
+                for (int item = start; item < end; item++) {
+                    total += itemEstimates[item];
+                }
+                if (total > maxBudget) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         // Cuts the top-level body between statements, so no structured statement spans a cut. A chunk
@@ -811,10 +1068,11 @@ final class StatementPlanner
         // segment). Any other chunk becomes a tail helper that also runs everything after it and
         // returns the method's result, so loops, switches, try/catch, early returns and any writes
         // can move. Nesting therefore grows only with the chunks that need the tail form.
-        private CodeBlock extractTailContinuations(MethodDefinition.Model method, CodeBlock body)
+        private CodeBlock extractTailContinuations(MethodDefinition.Model method, CodeBlock body, int continuationDepth)
         {
+            int remainingContinuationDepth = MAX_GENERATED_CALL_DEPTH - continuationDepth - maxGeneratedCallDepth(body);
             List<Statement> statements = body.statements();
-            if (statements.isEmpty() || (hiddenClass && referencesOwner(method.returnType()))) {
+            if (remainingContinuationDepth <= 0 || statements.isEmpty() || (hiddenClass && referencesOwner(method.returnType()))) {
                 return body;
             }
             Optional<TailBodyAnalysis> analyzed = TailBodyAnalysis.analyze(method, statements, hiddenClass, regionBudget);
@@ -826,14 +1084,14 @@ final class StatementPlanner
             // Only tail helpers nest, so only they count against the depth bound. Plan the frame
             // sequence once before emitting any helpers so deep chains abort without allocating them.
             // shortcut: gives up instead of coarsening deep chains; coarsen like extractTrailingContinuation if workloads hit it
-            Optional<List<PlannedFrame>> planned = planTailFrames(method, analysis, cuts);
+            Optional<List<PlannedFrame>> planned = planTailFrames(method, analysis, cuts, remainingContinuationDepth);
             if (planned.isEmpty() || !hasPlannedHelpers(planned.orElseThrow())) {
                 return body;
             }
             return body.withStatements(emitTailFrames(method, body, analysis, cuts, planned.orElseThrow()));
         }
 
-        private Optional<List<PlannedFrame>> planTailFrames(MethodDefinition.Model method, TailBodyAnalysis analysis, List<Integer> cuts)
+        private Optional<List<PlannedFrame>> planTailFrames(MethodDefinition.Model method, TailBodyAnalysis analysis, List<Integer> cuts, int remainingContinuationDepth)
         {
             int count = analysis.statementCount();
             BitSet seenLocals = new BitSet(analysis.outerLocals.length);
@@ -857,7 +1115,9 @@ final class StatementPlanner
                 for (int index = first; index < cuts.size(); index++) {
                     int start = cuts.get(index);
                     int end = index + 1 < cuts.size() ? cuts.get(index + 1) : count;
-                    Optional<SegmentPlan> foundSegment = planSegment(method, analysis, start, end, assignedNow, seenLocals, entryLocals, seenWrites);
+                    Optional<SegmentPlan> foundSegment = frames.size() < remainingContinuationDepth
+                            ? planSegment(method, analysis, start, end, assignedNow, seenLocals, entryLocals, seenWrites)
+                            : Optional.empty();
                     // A fresh caller always takes its first call, so nesting always makes progress.
                     if (foundSegment.isPresent() && ((freshCaller && index == first) ||
                             foundSegment.orElseThrow().callEstimate() <= methodBudget - emittedEstimate)) {
@@ -877,7 +1137,7 @@ final class StatementPlanner
                         continue;
                     }
                     // Stop as soon as the chain is too deep.
-                    if (frames.size() >= MAX_CONTINUATION_DEPTH) {
+                    if (frames.size() >= remainingContinuationDepth) {
                         return Optional.empty();
                     }
                     tailStart = start;
@@ -1141,7 +1401,7 @@ final class StatementPlanner
         // reached through a tree of key comparisons. Each range helper repeats the small default, so keys
         // between cases behave as before. Applies to a switch whose cases and default all return or throw,
         // or that completes normally without returning or writing a local declared before it.
-        private CodeBlock extractSwitchRanges(MethodDefinition.Model method, CodeBlock body)
+        private CodeBlock extractSwitchRanges(MethodDefinition.Model method, CodeBlock body, int continuationDepth)
         {
             List<Statement> statements = body.statements();
             // A label or jump elsewhere in the body would be left behind in a helper, or would skip an
@@ -1154,7 +1414,8 @@ final class StatementPlanner
             boolean changed = false;
             for (Statement statement : statements) {
                 if (statement instanceof SwitchStatement value && ExpressionPlanner.estimate(value) > regionBudget) {
-                    Optional<List<Statement>> replacement = splitSwitch(method, body, result, value);
+                    int maxDepth = MAX_GENERATED_CALL_DEPTH - continuationDepth - maxGeneratedCallDepth(value);
+                    Optional<List<Statement>> replacement = splitSwitch(method, body, result, value, maxDepth);
                     if (replacement.isPresent()) {
                         result.addAll(replacement.orElseThrow());
                         changed = true;
@@ -1167,8 +1428,11 @@ final class StatementPlanner
         }
 
         // `prefix` holds the statements already emitted before the switch.
-        private Optional<List<Statement>> splitSwitch(MethodDefinition.Model method, CodeBlock body, List<Statement> prefix, SwitchStatement value)
+        private Optional<List<Statement>> splitSwitch(MethodDefinition.Model method, CodeBlock body, List<Statement> prefix, SwitchStatement value, int maxDepth)
         {
+            if (maxDepth < 1) {
+                return Optional.empty();
+            }
             // shortcut: only int selectors, and defaults that are small and declare no locals; widen when workloads need it
             LinkedHashSet<Variable> defaultDeclarations = new LinkedHashSet<>();
             collectDeclarations(value.defaultCase(), defaultDeclarations);
@@ -1244,7 +1508,12 @@ final class StatementPlanner
             int compareEstimate = ExpressionPlanner.estimate(key.lessThanOrEqual(BytecodeExpressions.constantInt(0)));
             int callEstimate = callees.stream().mapToInt(callee -> ExpressionPlanner.estimate(callee.call())).max().orElse(0) + compareEstimate;
             int groupSize = Math.max(2, Math.min(SWITCH_DISPATCH_FANOUT, regionBudget / Math.max(1, callEstimate)));
+            int switchDepth = 1;
             while (callees.size() > groupSize) {
+                if (switchDepth + 1 > maxDepth) {
+                    return rollBack(helperMark);
+                }
+                switchDepth++;
                 ArrayList<SwitchCallee> grouped = new ArrayList<>();
                 for (int start = 0; start < callees.size(); start += groupSize) {
                     List<SwitchCallee> group = callees.subList(start, Math.min(callees.size(), start + groupSize));
@@ -1266,8 +1535,20 @@ final class StatementPlanner
 
         private Optional<List<Statement>> rollBack(int helperMark)
         {
+            if (helperMark >= helpers.size()) {
+                return Optional.empty();
+            }
+            for (int index = helpers.size() - 1; index >= helperMark; index--) {
+                helperIndexByName.remove(names.get(index));
+            }
             helpers.subList(helperMark, helpers.size()).clear();
             names.subList(helperMark, names.size()).clear();
+            helperDirectCallees.subList(helperMark, helperDirectCallees.size()).clear();
+            helperHeights.subList(helperMark, helperHeights.size()).clear();
+            if (!pendingHelpers.isEmpty()) {
+                pendingHelpers.removeIf(pending -> pending.helperIndex() >= helperMark);
+            }
+            Collections.fill(helperHeights, UNCOMPUTED_HEIGHT);
             return Optional.empty();
         }
 
@@ -1318,12 +1599,6 @@ final class StatementPlanner
             return List.of(chain);
         }
 
-        // The call followed by the return of its value, or by a void return.
-        private static CodeBlock callThenReturn(BytecodeExpression call, ClassDesc returnType)
-        {
-            return returnType.equals(CD_void) ? CodeBlock.block(call, BytecodeExpressions.ret()) : CodeBlock.block(call.ret());
-        }
-
         private List<Statement> emitSegment(MethodDefinition.Model method, CodeBlock body, int start, int end, SegmentPlan plan)
         {
             ArrayList<Statement> chunk = new ArrayList<>(plan.entry().redeclared().size() + (end - start) + 1);
@@ -1347,41 +1622,33 @@ final class StatementPlanner
                 CodeBlock chunk)
         {
             String methodName = helperName(method, category);
-            ArrayList<Parameter> parameters = new ArrayList<>(entry.locals().size());
-            IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
-            bindHelperParameters(entry.locals(), entry.receiver(), parameters, replacements);
-
-            MethodDefinition helper = new MethodDefinition(owner, methodName, returnType, parameters);
-            if (entry.receiver().isPresent()) {
-                helper.access(PRIVATE, SYNTHETIC);
-                replacements.put(entry.receiver().orElseThrow(), helper.thisVariable());
-            }
-            else {
-                helper.access(PRIVATE, STATIC, SYNTHETIC);
-            }
-            helper.comment(category + " extracted from " + method.name());
+            PreparedHelper prepared = prepareHelper(
+                    methodName,
+                    returnType,
+                    entry.locals(),
+                    entry.receiver(),
+                    category + " extracted from " + method.name());
+            MethodDefinition helper = prepared.definition();
+            IdentityHashMap<LocalValue, BytecodeExpression> replacements = prepared.replacements();
 
             // Parameters are not assignable, so each carried variable the chunk writes gets a helper local.
             Set<Variable> chunkWrites = writtenVariables(chunk);
-            LinkedHashMap<String, Integer> localNames = new LinkedHashMap<>();
+            ArrayList<Variable> writableCarried = new ArrayList<>();
             for (LocalValue local : entry.locals()) {
                 if (local instanceof Variable variable && chunkWrites.contains(variable)) {
-                    replacements.put(variable, helper.body().declare(stateName(localNames, variable), replacements.get(variable)));
+                    writableCarried.add(variable);
                 }
             }
+            declareHelperLocals(helper, replacements, List.of(), writableCarried);
             // The chunk keeps the original body's scope, so its declarations stay valid.
             helper.body().append(ExpressionPlanner.rewrite(chunk, local -> replacements.getOrDefault(local, local)));
-            helpers.add(helper.build());
-            names.add(methodName);
+            registerHelper(methodName, helper.build());
             return new Continuation(methodName, helper.methodType());
         }
 
         private BytecodeExpression invokeChunk(Continuation target, ChunkEntry entry)
         {
-            BytecodeExpression[] arguments = helperArguments(entry.locals(), entry.receiver());
-            return entry.receiver()
-                    .map(receiver -> receiver.invokeSpecial(owner, target.name(), target.methodType(), arguments))
-                    .orElseGet(() -> BytecodeExpressions.invokeStatic(owner, target.name(), target.methodType(), arguments));
+            return invokeHelper(target.name(), target.methodType(), entry.locals(), entry.receiver());
         }
 
         private int estimateSegmentCall(MethodDefinition.Model method, ChunkEntry entry, Optional<Variable> output)
@@ -1448,8 +1715,12 @@ final class StatementPlanner
             return Optional.of(new ChunkEntry(List.copyOf(locals), receiver, List.copyOf(redeclared)));
         }
 
-        private Optional<Statement> extractConditions(MethodDefinition.Model method, List<Statement> region, boolean earlyReturnValue)
+        private Optional<Statement> extractConditions(MethodDefinition.Model method, List<Statement> region, boolean earlyReturnValue, int continuationDepth)
         {
+            if (continuationDepth + 1 + helpers.size() > MAX_GENERATED_CALL_DEPTH &&
+                    continuationDepth + 1 + maxGeneratedCallDepth(region) > MAX_GENERATED_CALL_DEPTH) {
+                return Optional.empty();
+            }
             LinkedHashSet<Variable> declarations = new LinkedHashSet<>();
             region.forEach(statement -> collectDeclarations(statement, declarations));
 
@@ -1481,19 +1752,14 @@ final class StatementPlanner
             }
 
             String methodName = helperName(method, "conditions");
-            ArrayList<Parameter> parameters = new ArrayList<>(locals.size());
-            IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
-            bindHelperParameters(locals, receiver, parameters, replacements);
-
-            MethodDefinition helper = new MethodDefinition(owner, methodName, ConstantDescs.CD_boolean, parameters);
-            if (receiver.isPresent()) {
-                helper.access(PRIVATE, SYNTHETIC);
-                replacements.put(receiver.orElseThrow(), helper.thisVariable());
-            }
-            else {
-                helper.access(PRIVATE, STATIC, SYNTHETIC);
-            }
-            helper.comment("ordered early-return conditions extracted from " + method.name());
+            PreparedHelper prepared = prepareHelper(
+                    methodName,
+                    ConstantDescs.CD_boolean,
+                    locals,
+                    receiver,
+                    "ordered early-return conditions extracted from " + method.name());
+            MethodDefinition helper = prepared.definition();
+            IdentityHashMap<LocalValue, BytecodeExpression> replacements = prepared.replacements();
             for (Statement statement : region) {
                 if (statement instanceof IfStatement ifStatement) {
                     helper.body().append(IfStatement.builder()
@@ -1506,13 +1772,9 @@ final class StatementPlanner
                 }
             }
             helper.body().ret(BytecodeExpressions.constantBoolean(!earlyReturnValue));
-            helpers.add(helper.build());
-            names.add(methodName);
+            registerHelper(methodName, helper.build());
 
-            BytecodeExpression[] arguments = helperArguments(locals, receiver);
-            BytecodeExpression call = receiver
-                    .map(value -> value.invokeSpecial(owner, methodName, helper.methodType(), arguments))
-                    .orElseGet(() -> BytecodeExpressions.invokeStatic(owner, methodName, helper.methodType(), arguments));
+            BytecodeExpression call = invokeHelper(methodName, helper.methodType(), locals, receiver);
             BytecodeExpression condition = earlyReturnValue ? call : call.not();
             return Optional.of(IfStatement.builder()
                     .condition(condition)
@@ -1525,8 +1787,13 @@ final class StatementPlanner
                 List<Statement> source,
                 int regionStart,
                 List<Statement> region,
-                Optional<Variable> output)
+                Optional<Variable> output,
+                int continuationDepth)
         {
+            if (continuationDepth + 1 + helpers.size() > MAX_GENERATED_CALL_DEPTH &&
+                    continuationDepth + 1 + maxGeneratedCallDepth(region) > MAX_GENERATED_CALL_DEPTH) {
+                return Optional.empty();
+            }
             LinkedHashSet<LocalValue> locals = new LinkedHashSet<>();
             Statement firstOutputMention = null;
             for (Statement statement : region) {
@@ -1560,19 +1827,14 @@ final class StatementPlanner
             }
 
             String methodName = helperName(method, "statements");
-            ArrayList<Parameter> parameters = new ArrayList<>(locals.size());
-            IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
-            bindHelperParameters(locals, receiver, parameters, replacements);
-
-            MethodDefinition helper = new MethodDefinition(owner, methodName, output.map(Variable::type).orElse(CD_void), parameters);
-            if (receiver.isPresent()) {
-                helper.access(PRIVATE, SYNTHETIC);
-                replacements.put(receiver.orElseThrow(), helper.thisVariable());
-            }
-            else {
-                helper.access(PRIVATE, STATIC, SYNTHETIC);
-            }
-            helper.comment("statements extracted from " + method.name());
+            PreparedHelper prepared = prepareHelper(
+                    methodName,
+                    output.map(Variable::type).orElse(CD_void),
+                    locals,
+                    receiver,
+                    "statements extracted from " + method.name());
+            MethodDefinition helper = prepared.definition();
+            IdentityHashMap<LocalValue, BytecodeExpression> replacements = prepared.replacements();
             output.ifPresent(variable -> {
                 Variable helperOutput = initializesOutput
                         ? helper.body().declare(variable.type(), "result")
@@ -1589,13 +1851,9 @@ final class StatementPlanner
             else {
                 helper.body().ret(replacements.get(output.orElseThrow()));
             }
-            helpers.add(helper.build());
-            names.add(methodName);
+            registerHelper(methodName, helper.build());
 
-            BytecodeExpression[] arguments = helperArguments(locals, receiver);
-            BytecodeExpression call = receiver
-                    .map(value -> value.invokeSpecial(owner, methodName, helper.methodType(), arguments))
-                    .orElseGet(() -> BytecodeExpressions.invokeStatic(owner, methodName, helper.methodType(), arguments));
+            BytecodeExpression call = invokeHelper(methodName, helper.methodType(), locals, receiver);
             return Optional.of(new Statements.Expression(output.map(variable -> variable.set(call)).orElse(call)));
         }
 
@@ -1603,8 +1861,13 @@ final class StatementPlanner
                 MethodDefinition.Model method,
                 List<CodeBlock> region,
                 List<Statement> liveAfter,
-                List<? extends LocalValue> liveAfterBody)
+                List<? extends LocalValue> liveAfterBody,
+                int continuationDepth)
         {
+            if (continuationDepth + 1 + helpers.size() > MAX_GENERATED_CALL_DEPTH &&
+                    continuationDepth + 1 + maxGeneratedCallDepth(region) > MAX_GENERATED_CALL_DEPTH) {
+                return Optional.empty();
+            }
             LinkedHashSet<Variable> declarations = new LinkedHashSet<>();
             region.forEach(block -> collectDeclarations(block, declarations));
 
@@ -1633,7 +1896,7 @@ final class StatementPlanner
             if (hasUnsupportedOwnerLocal(locals, receiver)) {
                 return Optional.empty();
             }
-            Set<Variable> liveWrites = writes.isEmpty() ? Set.of() : liveAtStart(liveAfter, liveAfterBody, writes, 2);
+            Set<Variable> liveWrites = liveAtStart(liveAfter, liveAfterBody, writes, 2);
             if (liveWrites.size() > 1) {
                 return Optional.empty();
             }
@@ -1648,34 +1911,25 @@ final class StatementPlanner
             }
 
             String methodName = helperName(method, "blocks");
-            ArrayList<Parameter> parameters = new ArrayList<>(locals.size());
-            IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
-            bindHelperParameters(locals, receiver, parameters, replacements);
-
-            MethodDefinition helper = new MethodDefinition(owner, methodName, output.map(Variable::type).orElse(CD_void), parameters);
-            if (receiver.isPresent()) {
-                helper.access(PRIVATE, SYNTHETIC);
-                replacements.put(receiver.orElseThrow(), helper.thisVariable());
-            }
-            else {
-                helper.access(PRIVATE, STATIC, SYNTHETIC);
-            }
-            helper.comment("blocks extracted from " + method.name());
+            PreparedHelper prepared = prepareHelper(
+                    methodName,
+                    output.map(Variable::type).orElse(CD_void),
+                    locals,
+                    receiver,
+                    "blocks extracted from " + method.name());
+            MethodDefinition helper = prepared.definition();
+            IdentityHashMap<LocalValue, BytecodeExpression> replacements = prepared.replacements();
             output.ifPresent(variable -> {
                 Variable helperOutput = helper.body().declare("result", replacements.get(variable));
                 replacements.put(variable, helperOutput);
             });
-            LinkedHashMap<String, Integer> localNames = new LinkedHashMap<>();
-            for (Variable variable : scratch) {
-                replacements.put(variable, helper.body().declare(variable.type(), stateName(localNames, variable)));
-            }
+            ArrayList<Variable> otherWrites = new ArrayList<>(writes.size());
             for (Variable variable : writes) {
-                if (output.filter(value -> same(value, variable)).isPresent()) {
-                    continue;
+                if (output.filter(value -> same(value, variable)).isEmpty()) {
+                    otherWrites.add(variable);
                 }
-                Variable helperLocal = helper.body().declare(stateName(localNames, variable), replacements.get(variable));
-                replacements.put(variable, helperLocal);
             }
+            declareHelperLocals(helper, replacements, scratch, otherWrites);
             for (CodeBlock block : region) {
                 helper.body().append(ExpressionPlanner.rewrite(block, local -> replacements.getOrDefault(local, local)));
             }
@@ -1685,13 +1939,9 @@ final class StatementPlanner
             else {
                 helper.body().ret(replacements.get(output.orElseThrow()));
             }
-            helpers.add(helper.build());
-            names.add(methodName);
+            registerHelper(methodName, helper.build());
 
-            BytecodeExpression[] arguments = helperArguments(locals, receiver);
-            BytecodeExpression call = receiver
-                    .map(value -> value.invokeSpecial(owner, methodName, helper.methodType(), arguments))
-                    .orElseGet(() -> BytecodeExpressions.invokeStatic(owner, methodName, helper.methodType(), arguments));
+            BytecodeExpression call = invokeHelper(methodName, helper.methodType(), locals, receiver);
             return Optional.of(new Statements.Expression(output.map(variable -> variable.set(call)).orElse(call)));
         }
 
@@ -1708,7 +1958,7 @@ final class StatementPlanner
             return false;
         }
 
-        private Optional<Variable> hiddenReceiver(MethodDefinition.Model method, Set<? extends LocalValue> locals)
+        Optional<Variable> hiddenReceiver(MethodDefinition.Model method, Set<? extends LocalValue> locals)
         {
             if (!hiddenClass || method.isStatic()) {
                 return Optional.empty();
@@ -1717,17 +1967,69 @@ final class StatementPlanner
             return locals.stream().anyMatch(local -> same(local, receiver)) ? Optional.of(receiver) : Optional.empty();
         }
 
-        private boolean hasUnsupportedOwnerLocal(Set<? extends LocalValue> locals, Optional<Variable> receiver)
+        boolean hasUnsupportedOwnerLocal(Set<? extends LocalValue> locals, Optional<Variable> receiver)
         {
             return hiddenClass && locals.stream().anyMatch(local -> referencesOwner(local.type()) && !isReceiver(local, receiver));
         }
 
-        private boolean referencesOwner(ClassDesc type)
+        boolean referencesOwner(ClassDesc type)
         {
             while (type.isArray()) {
                 type = type.componentType();
             }
             return type.equals(owner);
+        }
+
+        PreparedHelper prepareHelper(
+                String methodName,
+                ClassDesc returnType,
+                Collection<? extends LocalValue> locals,
+                Optional<Variable> receiver,
+                String comment)
+        {
+            ArrayList<Parameter> parameters = new ArrayList<>(locals.size());
+            IdentityHashMap<LocalValue, BytecodeExpression> replacements = new IdentityHashMap<>();
+            bindHelperParameters(locals, receiver, parameters, replacements);
+            MethodDefinition helper = new MethodDefinition(owner, methodName, returnType, parameters);
+            if (receiver.isPresent()) {
+                helper.access(PRIVATE, SYNTHETIC);
+                replacements.put(receiver.orElseThrow(), helper.thisVariable());
+            }
+            else {
+                helper.access(PRIVATE, STATIC, SYNTHETIC);
+            }
+            helper.comment(comment);
+            return new PreparedHelper(helper, replacements);
+        }
+
+        void declareHelperLocals(
+                MethodDefinition helper,
+                Map<LocalValue, BytecodeExpression> replacements,
+                Collection<Variable> redeclared,
+                Collection<Variable> writes)
+        {
+            LinkedHashMap<String, Integer> localNames = new LinkedHashMap<>();
+            for (Variable variable : redeclared) {
+                replacements.put(variable, helper.body().declare(variable.type(), stateName(localNames, variable)));
+            }
+            for (Variable variable : writes) {
+                if (redeclared.contains(variable)) {
+                    continue;
+                }
+                replacements.put(variable, helper.body().declare(stateName(localNames, variable), replacements.get(variable)));
+            }
+        }
+
+        BytecodeExpression invokeHelper(
+                String methodName,
+                MethodTypeDesc methodType,
+                Collection<? extends LocalValue> locals,
+                Optional<Variable> receiver)
+        {
+            BytecodeExpression[] arguments = helperArguments(locals, receiver);
+            return receiver
+                    .map(value -> value.invokeSpecial(owner, methodName, methodType, arguments))
+                    .orElseGet(() -> BytecodeExpressions.invokeStatic(owner, methodName, methodType, arguments));
         }
 
         private static boolean isReceiver(LocalValue local, Optional<Variable> receiver)
@@ -1777,10 +2079,15 @@ final class StatementPlanner
             return helperName(method.name(), category);
         }
 
-        private String helperName(String sourceName, String category)
+        String helperName(String sourceName, String category)
         {
-            return helperNames.next(sanitize(sourceName), category);
+            if (helperNames.isEmpty()) {
+                helperNames = Optional.of(new HelperNames(definition));
+            }
+            return helperNames.orElseThrow().next(sanitize(sourceName), category);
         }
+
+        private record PendingHelper(int helperIndex, int softDepthBudget) {}
 
         private record Continuation(String name, MethodTypeDesc methodType) {}
 
@@ -1814,31 +2121,18 @@ final class StatementPlanner
         private record ScopedBlock(CodeBlock block, ExpressionPlanner.Metrics metrics, int sourceEnd) {}
 
         private record ScopedBlockRun(List<ScopedBlock> blocks, int sourceEnd) {}
+    }
 
-        private record PlannedSyntheticExpression(ClassDesc type, CodeBlock setup, BytecodeExpression value, String rendering)
-                implements SyntheticExpression
-        {
-            private PlannedSyntheticExpression
-            {
-                requireNonNull(type, "type is null");
-                requireNonNull(setup, "setup is null");
-                requireNonNull(value, "value is null");
-                requireNonNull(rendering, "rendering is null");
-            }
+    static CompilationLimitException continuationDepthException(MethodDefinition.Model method, int desiredDepth)
+    {
+        return new CompilationLimitException("The requested target for method %s%s would create %s continuation helpers, but the compiler limits generated continuation depth to %s and cannot coarsen the helpers within the hard method limit"
+                .formatted(method.name(), method.methodType().descriptorString(), desiredDepth, MAX_GENERATED_CALL_DEPTH));
+    }
 
-            @Override
-            public ExpressionPlan expansion(ExpansionContext context)
-            {
-                requireNonNull(context, "context is null");
-                return new ExpressionPlan(setup, value);
-            }
-
-            @Override
-            public String toString()
-            {
-                return rendering;
-            }
-        }
+    // The call followed by the return of its value, or by a void return.
+    static CodeBlock callThenReturn(BytecodeExpression call, ClassDesc returnType)
+    {
+        return returnType.equals(CD_void) ? CodeBlock.block(call, BytecodeExpressions.ret()) : CodeBlock.block(call.ret());
     }
 
     private static MethodDefinition.Model copy(MethodDefinition.Model method, CodeBlock body)
@@ -1913,21 +2207,26 @@ final class StatementPlanner
         return true;
     }
 
-    private static boolean isExtractableBranchBlock(CodeBlock block)
+    static boolean isExtractableBranchBlock(CodeBlock block, boolean allowReturn)
     {
-        return block.statements().stream().allMatch(StatementPlanner::isExtractableBranchStatement);
+        for (Statement statement : block.statements()) {
+            if (!isExtractableBranchStatement(statement, allowReturn)) {
+                return false;
+            }
+        }
+        return true;
     }
 
-    private static boolean isExtractableBranchStatement(Statement statement)
+    static boolean isExtractableBranchStatement(Statement statement, boolean allowReturn)
     {
         return switch (statement) {
-            case BytecodeExpression expression -> isExtractableBranchExpression(expression);
-            case Statements.Expression expression -> isExtractableBranchExpression(expression.expression());
-            case Statements.InitializedDeclaration declaration -> isExtractableBranchExpression(declaration.initializer());
+            case BytecodeExpression expression -> isExtractableBranchExpression(expression, allowReturn);
+            case Statements.Expression expression -> isExtractableBranchExpression(expression.expression(), allowReturn);
+            case Statements.InitializedDeclaration declaration -> isExtractableBranchExpression(declaration.initializer(), allowReturn);
             case Statements.Declaration _,
                  Statements.Comment _ -> true;
-            case CodeBlock block -> isExtractableBranchBlock(block);
-            case IfStatement value -> isExtractableBranch(value);
+            case CodeBlock block -> isExtractableBranchBlock(block, allowReturn);
+            case IfStatement value -> isExtractableBranch(value, allowReturn);
             case DoWhileLoop _,
                  ForLoop _,
                  LoopJump _,
@@ -1940,26 +2239,46 @@ final class StatementPlanner
         };
     }
 
-    private static boolean isExtractableBranch(IfStatement value)
+    static boolean isExtractableBranch(IfStatement value, boolean allowReturn)
     {
         IfStatement current = value;
         while (true) {
-            if (!isExtractableBranchExpression(current.condition()) || !isExtractableBranchBlock(current.ifTrue())) {
+            if (!isExtractableBranchExpression(current.condition(), allowReturn) || !isExtractableBranchBlock(current.ifTrue(), allowReturn)) {
                 return false;
             }
             if (!current.hasElseIf()) {
-                return isExtractableBranchBlock(current.ifFalse());
+                return isExtractableBranchBlock(current.ifFalse(), allowReturn);
             }
             current = current.elseIf();
         }
     }
 
-    private static boolean isExtractableBranchExpression(BytecodeExpression expression)
+    private static boolean isExtractableBranchExpression(BytecodeExpression expression, boolean allowReturn)
     {
-        if (expression instanceof CoreExpression core && core.node() instanceof ExpressionNode.Adapter adapter) {
-            return adapter.keyword().equals("throw") && isExtractableExpression(adapter.value());
+        if (expression instanceof CoreExpression core) {
+            if (core.node() instanceof ExpressionNode.Adapter adapter) {
+                if (adapter.keyword().equals("throw")) {
+                    return isExtractableExpression(adapter.value());
+                }
+                if (allowReturn && adapter.keyword().equals("return")) {
+                    return isExtractableExpression(adapter.value());
+                }
+            }
+            if (allowReturn && core.node() instanceof ExpressionNode.Constant constant &&
+                    constant.type().equals(CD_void) && constant.value() == null) {
+                return true;
+            }
         }
         return isExtractableExpression(expression);
+    }
+
+    private static boolean writesReceiver(MethodDefinition.Model method)
+    {
+        if (method.isStatic()) {
+            return false;
+        }
+        Variable receiver = method.thisVariable();
+        return contains(method.body(), _ -> false, node -> node instanceof ExpressionNode.SetVariable set && same(set.variable(), receiver));
     }
 
     private static boolean isExtractableStatement(Statement statement)
@@ -2021,7 +2340,7 @@ final class StatementPlanner
         };
     }
 
-    private static void collectDeclarations(Statement statement, Set<Variable> declarations)
+    static void collectDeclarations(Statement statement, Set<Variable> declarations)
     {
         switch (statement) {
             case BytecodeExpression expression -> collectDeclarations(expression, declarations);
@@ -2276,7 +2595,7 @@ final class StatementPlanner
                 .anyMatch(declaration -> same(declaration, variable));
     }
 
-    private static void collectWrittenVariables(Statement statement, Set<Variable> writes)
+    static void collectWrittenVariables(Statement statement, Set<Variable> writes)
     {
         switch (statement) {
             case BytecodeExpression expression -> writtenVariables(expression, writes);
@@ -3049,12 +3368,12 @@ final class StatementPlanner
         }
     }
 
-    private static boolean containsRawJump(Statement statement)
+    static boolean containsRawJump(Statement statement)
     {
         return contains(statement, item -> item instanceof Statements.Jump || item instanceof Statements.LabelBinding, _ -> false);
     }
 
-    private static boolean containsReturn(Statement statement)
+    static boolean containsReturn(Statement statement)
     {
         return contains(statement, _ -> false, ModelValidator::isReturn);
     }
