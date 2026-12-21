@@ -72,7 +72,10 @@ rather than symbolic generated-class references.
 `compileUnit(...)` performs four physical-planning steps in a fixed order:
 
 1. Split large expressions into static helper methods.
-2. Split eligible top-level statement sequences into static helper methods.
+2. Split eligible large `if/else` trees, key-range `switch` statements, and
+   top-level statement sequences into helper methods (see
+   [Statement Splitting](#statement-splitting) and
+   [Large If/Else Trees](#large-ifelse-trees)).
 3. Move eligible generated helpers — and, under constant-pool pressure, eligible
    authored `private static` methods — into companion classes when helper count or
    constant usage puts pressure on the primary class.
@@ -344,11 +347,13 @@ secondary trigger is disabled for intentionally tiny policies whose sequence bud
 does not exceed twice `frequentInlineSize`. As with the other planner heuristics, the
 exact physical boundary is not a public contract.
 
-The planner scans the top-level statements in the method body. It recognizes
-sequential expression regions, ordered early-boolean-return regions, and eligible nested
+The planner scans the top-level statements in the method body. It splits eligible
+large `if/else` trees (see [Large If/Else Trees](#large-ifelse-trees)) and large
+top-level `switch` statements by key range (see
+[Large Switches](#large-switches)), and recognizes sequential
+expression regions, ordered early-boolean-return regions, and eligible nested
 `CodeBlock` regions. Other structured statements remain in place, although their
-nested expressions may already have been split by the expression pass. A large
-top-level `switch` is the exception and is split by key range. If the method
+nested expressions may already have been split by the expression pass. If the method
 is still above the budget afterwards, general continuations cut the remaining
 top-level body into helpers that are called in sequence or nested as a chain.
 
@@ -507,14 +512,16 @@ This is the structured form of the "direct" split used by the
 the continuation of Chicory), extended with sequential calls to limit nesting. A
 method whose chunks cannot return early usually needs at most one tail helper, the
 chunk holding the final `return`, because the caller has room for the segment calls
-in between. Only tail helpers nest on the call stack, so only they count against the
-256-helper bound. The planner first makes the same decisions without defining helpers.
-If more than 256 tail helpers would be needed, it leaves the method as it is, subject
-to the usual hard-limit check. Any number of segments may be called in sequence. The
-last chunk may itself end in a trailing multi-output continuation chain, which has its
-own 256-helper bound, so nesting can reach 512 across the tail chain and a trailing
-chain. Chunks are not cut after a `return` or `throw`, and a last chunk too small to
-be worth a call stays with the previous chunk.
+in between. Only nested statement-planner helpers count against the shared 256-frame
+generated call-depth bound per logical method (covering `$branches$`, chained branch
+spines, `$tail$`, `$continuation$`, `$segment$`, `$statements$`, `$blocks$`,
+`$conditions$`, and `$switch$` helpers; pre-extracted expression helpers are excluded
+from this bound and can add frames beneath statement helpers). The planner first makes
+the same decisions without defining helpers.
+If more than 256 frames would be needed, it leaves the method as it is, subject to the
+usual hard-limit check. Any number of non-nested segments may be called in sequence.
+Chunks are not cut after a `return` or `throw`, and a last chunk too small to be worth
+a call stays with the previous chunk.
 
 ### Repeated Early Boolean Returns
 
@@ -596,11 +603,41 @@ exceed 255 slots. Only top-level statements of a method body are considered. Nes
 switches, such as an outer switch over inner switches, are the likely next step;
 today only the outer switch is split.
 
+### Large If/Else Trees
+
+A large `if/else` tree or flat `else-if` chain is split when its estimated size exceeds
+the method trigger budget. The planner flattens each `else-if` chain, extracts
+individually oversized branches first while leaving small leaf branches inline, and then
+partitions any remaining oversized chain into region-sized `$branches$` helpers chained
+through the trailing `else` (coarsening chunk sizes up to the hard estimate budget when
+needed, within the 256-helper continuation limit). When a chunk contains an
+unextractable arm (such as a `try` or loop), the planner isolates any clean trailing
+slice after the blocker, keeps the blocker arm inline, and continues extracting earlier
+chunks as prefix helpers (boolean-guarded when any moved arm can complete normally, or
+`void` and run unconditionally before the remainder when every moved arm returns or
+throws) or shrinking eligible individual arms around the blocker. When the enclosing method contains explicit labels or raw jumps, branch
+extraction falls back to read-only (zero-write) extraction of eligible arms and chunks.
+
+Each extracted branch helper handles one of two shapes:
+
+- every path in the branch returns or throws; the call site returns the helper's result;
+- the branch completes normally and modifies at most one local variable read after the
+  branch; the call site assigns the helper's return value (or calls a `void` helper when
+  no modified local is live afterward). Locals written before they are read inside the
+  branch are redeclared inside the helper rather than passed in.
+
+Branch extraction leaves a tree or branch whole when the method reassigns `this`, when
+the branch contains a loop, `switch`, `try`, explicit label, raw jump, or constructor
+invocation, when a required local cannot be proven initialized before the branch, when
+captured locals exceed 255 parameter slots, or when a hidden-class helper would need to
+mention the hidden owner type in a descriptor.
+
 ### Structured Control Flow
 
-The statement planner does not extract an arbitrary `if`, loop, `switch`, `try`,
+The statement planner does not extract an arbitrary loop, `switch`, `try`,
 catch, or `finally` region from the middle of a method, except that an eligible
-top-level `switch` is split by key range. An `if` may move as part of an
+top-level `switch` is split by key range and eligible `if/else` trees are split into
+branch helpers as described above. An `if` may also move as part of an
 eligible normally completing scoped block or an ordered scoped early-boolean-return
 region. Any top-level structure may move whole into a general continuation, either
 as a segment called in sequence or as a tail helper together with everything after it.
@@ -608,8 +645,8 @@ Explicit labels and jumps prevent general continuations. Expression planning can
 reduce large conditions, selectors, updates, and values nested inside any structure.
 
 This conservative boundary avoids inventing a protocol for non-local exits or moving
-code across exception handlers. A single top-level control structure is never divided,
-except for the `switch` split above, so a method dominated by one may remain above the target and produce a warning, or may
+code across exception handlers. A single top-level loop or `try` is never divided,
+so a method dominated by one may remain above the target and produce a warning, or may
 fail if it exceeds the hard limit.
 
 ## Companion Classes
@@ -825,11 +862,10 @@ back to the caller except the method's result.
 
 Whole loops, exception regions, and switches are extracted only into general tail
 continuations, and only when they are top-level statements of the method body. Methods
-with explicit labels or jumps are not cut. An `if/else` may otherwise move only as
-part of an eligible normally completing scoped block or an ordered scoped
-early-boolean-return region. A single structure is never divided, except that an
-eligible top-level `switch` is split by key range (see Large Switches). Large
-expressions inside it can still split.
+with explicit labels or jumps are not cut. A single loop or exception region is never
+divided, whereas an eligible top-level `switch` is split by key range (see Large
+Switches) and an eligible `if/else` tree is split into branch helpers (see Large If/Else
+Trees). Large expressions inside any structure can still split.
 
 ### Class Sharding Constraints
 
@@ -890,6 +926,9 @@ The main executable splitting examples are:
 - `TestTailContinuationSplitting.testLoopsAndEarlyReturnsMoveIntoContinuations`;
 - `TestTailContinuationSplitting.testVoidInstanceMethodWithTryCatchMovesIntoContinuations`;
 - `TestSwitchRangeSplitting.testSwitchWhoseCasesReturnSplitsIntoRanges`;
+- `TestNestedBranchSplitting.testLargerSearchedCaseTreeWritingLocalSplitsAndShards`;
+- `TestNestedBranchSplitting.testSearchedCaseTreeWithEarlyReturnsSplits`;
+- `TestNestedBranchSplitting.testFlatSearchedCaseChainsSplit`;
 - `TestScopedConditionSplitting.testScopedEarlyReturnConditionsSplit`;
 - `TestHiddenClassReceiverSplitting.testScopedConditionHelperUsesHiddenReceiver`.
 

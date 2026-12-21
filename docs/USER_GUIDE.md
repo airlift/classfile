@@ -893,6 +893,8 @@ classes that were not present in the logical model. The compiler performs:
   the method's result;
 - key-range splitting of large `int` switches whose cases all return or throw, or
   that complete normally without writing earlier locals;
+- splitting of large `if/else` trees and flat `else-if` chains into branch helpers when
+  extracted branches return or throw on every path or modify at most one live local;
 - static extraction of constructor expressions both before receiver initialization
   and after it; completed-model validation prevents pre-initialization receiver capture;
 - readable helper naming derived from the logical method and descriptions;
