@@ -13,6 +13,12 @@
  */
 package io.airlift.classfile;
 
+import java.lang.classfile.Annotation;
+import java.lang.classfile.AnnotationElement;
+import java.lang.classfile.AnnotationValue;
+import java.lang.classfile.ClassSignature;
+import java.lang.classfile.MethodSignature;
+import java.lang.classfile.Signature;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDesc;
 import java.lang.constant.DirectMethodHandleDesc;
@@ -24,13 +30,16 @@ import java.lang.reflect.AccessFlag;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
+import static java.lang.constant.ConstantDescs.CD_MethodHandle;
 import static java.lang.constant.ConstantDescs.CD_Object;
 import static java.lang.reflect.AccessFlag.FINAL;
 import static java.lang.reflect.AccessFlag.PRIVATE;
@@ -44,50 +53,138 @@ import static java.util.Objects.requireNonNull;
 final class ClassSharder
 {
     private static final int MAX_HELPERS_PER_CLASS = 96;
-    private static final int MAX_CONSTANT_REFERENCES_PER_CLASS = 20_000;
+    private static final int MAX_CONSTANT_POOL_SLOTS_PER_CLASS = 32_000;
     // Linked companion calls invoke a MethodHandle, which consumes one of the 255 JVM argument slots.
     private static final int MAX_LINKED_METHOD_PARAMETER_SLOTS = 254;
 
     private ClassSharder() {}
 
-    static Result shard(ClassModel definition, Set<String> generatedMethods, LinkageContext linkage)
+    static Result shard(ClassModel definition, Set<String> generatedMethods, LinkageContext linkage, Set<ClassDesc> reservedTypes)
+    {
+        requireNonNull(reservedTypes, "reservedTypes is null");
+        return shard(definition, generatedMethods, linkage, () -> reservedTypes);
+    }
+
+    static Result shard(ClassModel definition, Set<String> generatedMethods, LinkageContext linkage, Supplier<Set<ClassDesc>> reservedTypes)
     {
         requireNonNull(generatedMethods, "generatedMethods is null");
         requireNonNull(linkage, "linkage is null");
+        requireNonNull(reservedTypes, "reservedTypes is null");
         boolean hasAnyCandidate = false;
+        boolean hasAuthoredCandidate = false;
+        int generatedCount = 0;
         for (MethodDefinition.Model method : definition.methods()) {
-            if (method.hasBody() && (generatedMethods.contains(method.name()) || isAuthoredCandidate(method))) {
+            if (!method.hasBody()) {
+                continue;
+            }
+            if (generatedMethods.contains(method.name())) {
                 hasAnyCandidate = true;
-                break;
+                generatedCount++;
+            }
+            else if (isAuthoredCandidate(method)) {
+                hasAnyCandidate = true;
+                hasAuthoredCandidate = true;
             }
         }
         if (!hasAnyCandidate) {
             return new Result(definition, List.of());
         }
 
-        LinkedHashMap<MethodKey, Integer> constantCounts = new LinkedHashMap<>();
-        int generatedCount = 0;
-        int totalConstantReferences = 0;
-        for (MethodDefinition.Model method : definition.methods()) {
-            if (!method.hasBody()) {
-                continue;
-            }
-            int methodConstants = constantReferences(method.body());
-            totalConstantReferences += methodConstants;
-            if (generatedMethods.contains(method.name())) {
-                generatedCount++;
-                constantCounts.put(MethodKey.of(method), methodConstants);
-            }
-            else if (isAuthoredCandidate(method)) {
-                constantCounts.put(MethodKey.of(method), methodConstants);
-            }
-        }
         boolean generatedCountExceeded = generatedCount > MAX_HELPERS_PER_CLASS;
-        boolean constantPressureExceeded = totalConstantReferences > MAX_CONSTANT_REFERENCES_PER_CLASS;
+        if (!generatedCountExceeded && !exceedsConstantPoolSlotUpperBound(definition, MAX_CONSTANT_POOL_SLOTS_PER_CLASS)) {
+            return new Result(definition, List.of());
+        }
+
+        Map<MethodKey, Integer> constantSlots = perMethodConstantPoolSlots(definition);
+        int totalConstantSlots = classConstantPoolSlots(definition);
+        for (int slots : constantSlots.values()) {
+            totalConstantSlots += slots;
+        }
+        boolean constantPressureExceeded = totalConstantSlots > MAX_CONSTANT_POOL_SLOTS_PER_CLASS;
         if (!generatedCountExceeded && !constantPressureExceeded) {
             return new Result(definition, List.of());
         }
 
+        if (!constantPressureExceeded || !hasAuthoredCandidate) {
+            Optional<ShardPlan> generatedOnly = planCandidates(
+                    definition,
+                    generatedMethods,
+                    linkage,
+                    reservedTypes,
+                    constantSlots,
+                    generatedCountExceeded,
+                    constantPressureExceeded,
+                    false);
+            if (generatedOnly.isEmpty()) {
+                return new Result(definition, List.of());
+            }
+            ShardPlan plan = generatedOnly.orElseThrow();
+            if (!plan.relievesHelperCount() &&
+                    classWideConstantPoolSlots(plan.primary()) >= classWideConstantPoolSlots(definition)) {
+                return new Result(definition, List.of());
+            }
+            return buildResult(definition, plan);
+        }
+
+        Optional<ShardPlan> withAuthored = planCandidates(
+                definition,
+                generatedMethods,
+                linkage,
+                reservedTypes,
+                constantSlots,
+                generatedCountExceeded,
+                true,
+                true);
+        if (withAuthored.isEmpty()) {
+            return new Result(definition, List.of());
+        }
+        ShardPlan authoredPlan = withAuthored.orElseThrow();
+        if (!authoredPlan.movedAuthored()) {
+            if (!authoredPlan.relievesHelperCount() &&
+                    classWideConstantPoolSlots(authoredPlan.primary()) >= classWideConstantPoolSlots(definition)) {
+                return new Result(definition, List.of());
+            }
+            return buildResult(definition, authoredPlan);
+        }
+
+        // Relocating authored methods is justified only when it strictly reduces primary
+        // class-wide constant-pool slots compared to keeping authored methods on primary.
+        Optional<ShardPlan> generatedOnly = authoredPlan.movedGenerated()
+                ? planCandidates(
+                definition,
+                generatedMethods,
+                linkage,
+                reservedTypes,
+                constantSlots,
+                generatedCountExceeded,
+                true,
+                false)
+                : Optional.empty();
+        int originalSlots = classWideConstantPoolSlots(definition);
+        boolean generatedOnlyAccepted = generatedOnly.isPresent() &&
+                (generatedOnly.orElseThrow().relievesHelperCount() ||
+                        classWideConstantPoolSlots(generatedOnly.orElseThrow().primary()) < originalSlots);
+        int baselineSlots = generatedOnlyAccepted
+                ? classWideConstantPoolSlots(generatedOnly.orElseThrow().primary())
+                : originalSlots;
+        if (classWideConstantPoolSlots(authoredPlan.primary()) < baselineSlots) {
+            return buildResult(definition, authoredPlan);
+        }
+        return generatedOnlyAccepted
+                ? buildResult(definition, generatedOnly.orElseThrow())
+                : new Result(definition, List.of());
+    }
+
+    private static Optional<ShardPlan> planCandidates(
+            ClassModel definition,
+            Set<String> generatedMethods,
+            LinkageContext linkage,
+            Supplier<Set<ClassDesc>> reservedTypes,
+            Map<MethodKey, Integer> constantSlots,
+            boolean generatedCountExceeded,
+            boolean constantPressureExceeded,
+            boolean includeAuthored)
+    {
         LinkedHashMap<MethodKey, MethodDefinition.Model> candidateByKey = new LinkedHashMap<>();
         boolean hasAuthoredCandidates = false;
         for (MethodDefinition.Model method : definition.methods()) {
@@ -97,10 +194,13 @@ final class ClassSharder
             if (generatedMethods.contains(method.name())) {
                 candidateByKey.put(MethodKey.of(method), method);
             }
-            else if (constantPressureExceeded && isAuthoredCandidate(method)) {
+            else if (includeAuthored && isAuthoredCandidate(method)) {
                 candidateByKey.put(MethodKey.of(method), method);
                 hasAuthoredCandidates = true;
             }
+        }
+        if (candidateByKey.isEmpty()) {
+            return Optional.empty();
         }
         if (hasAuthoredCandidates) {
             PinnedAuthoredScanner scanner = scanPinnedAuthoredMethods(definition, linkage);
@@ -116,7 +216,7 @@ final class ClassSharder
             }
         }
         if (candidateByKey.isEmpty()) {
-            return new Result(definition, List.of());
+            return Optional.empty();
         }
 
         Set<MethodKey> candidateKeys = candidateByKey.keySet();
@@ -135,12 +235,13 @@ final class ClassSharder
         // Order callees before callers so cross-class companion links are strictly acyclic;
         // pinned callees, mutual-recursion cycles, and their callers stay on the primary class.
         List<MethodKey> orderedMovable = topologicalOrder(movable, references);
-        int movedConstants = orderedMovable.stream().mapToInt(constantCounts::get).sum();
-        boolean relievesHelperCount = generatedCountExceeded &&
-                orderedMovable.stream().anyMatch(key -> generatedMethods.contains(key.name()));
+        int movedConstants = orderedMovable.stream().mapToInt(constantSlots::get).sum();
+        boolean movedAuthored = orderedMovable.stream().anyMatch(key -> !generatedMethods.contains(key.name()));
+        boolean movedGenerated = orderedMovable.stream().anyMatch(key -> generatedMethods.contains(key.name()));
+        boolean relievesHelperCount = generatedCountExceeded && movedGenerated;
         boolean relievesConstantPressure = constantPressureExceeded && movedConstants > 0;
         if (!relievesHelperCount && !relievesConstantPressure) {
-            return new Result(definition, List.of());
+            return Optional.empty();
         }
 
         LinkedHashMap<MethodKey, ClassDesc> placements = new LinkedHashMap<>();
@@ -148,8 +249,8 @@ final class ClassSharder
         ArrayList<MethodKey> group = new ArrayList<>(MAX_HELPERS_PER_CLASS);
         int groupConstants = 0;
         for (MethodKey key : orderedMovable) {
-            int methodConstants = constantCounts.get(key);
-            if (!group.isEmpty() && (group.size() == MAX_HELPERS_PER_CLASS || groupConstants + methodConstants > MAX_CONSTANT_REFERENCES_PER_CLASS)) {
+            int methodConstants = constantSlots.get(key);
+            if (!group.isEmpty() && (group.size() == MAX_HELPERS_PER_CLASS || groupConstants + methodConstants > MAX_CONSTANT_POOL_SLOTS_PER_CLASS)) {
                 groups.add(List.copyOf(group));
                 group.clear();
                 groupConstants = 0;
@@ -161,9 +262,19 @@ final class ClassSharder
             groups.add(List.copyOf(group));
         }
 
+        // reservedTypes already includes referenced $Generated types from every model in the unit.
+        Set<ClassDesc> reserved = requireNonNull(reservedTypes.get(), "reservedTypes is null");
+        ArrayList<ClassDesc> groupOwners = new ArrayList<>(groups.size());
+        int nextAuxiliaryIndex = 1;
         for (int index = 0; index < groups.size(); index++) {
-            ClassDesc owner = auxiliaryType(definition.type(), index + 1);
-            groups.get(index).forEach(key -> placements.put(key, owner));
+            ClassDesc owner;
+            do {
+                owner = auxiliaryType(definition.type(), nextAuxiliaryIndex++);
+            }
+            while (reserved.contains(owner));
+            groupOwners.add(owner);
+            ClassDesc assignedOwner = owner;
+            groups.get(index).forEach(key -> placements.put(key, assignedOwner));
         }
 
         List<MethodDefinition.Model> primaryMethods = definition.methods().stream()
@@ -171,13 +282,25 @@ final class ClassSharder
                 .map(method -> rewrite(method, definition.type(), definition.type(), placements, method.access()))
                 .toList();
         ClassModel primary = copy(definition, definition.type(), definition.access(), primaryMethods);
+        return Optional.of(new ShardPlan(
+                primary,
+                groups,
+                groupOwners,
+                candidateByKey,
+                placements,
+                relievesHelperCount,
+                movedAuthored,
+                movedGenerated));
+    }
 
-        ArrayList<ClassModel> auxiliaries = new ArrayList<>(groups.size());
-        for (int index = 0; index < groups.size(); index++) {
-            ClassDesc owner = auxiliaryType(definition.type(), index + 1);
-            List<MethodDefinition.Model> methods = groups.get(index).stream()
-                    .map(candidateByKey::get)
-                    .map(method -> rewrite(method, definition.type(), owner, placements, Set.of(PUBLIC, STATIC, SYNTHETIC)))
+    private static Result buildResult(ClassModel definition, ShardPlan plan)
+    {
+        ArrayList<ClassModel> auxiliaries = new ArrayList<>(plan.groups().size());
+        for (int index = 0; index < plan.groups().size(); index++) {
+            ClassDesc owner = plan.groupOwners().get(index);
+            List<MethodDefinition.Model> methods = plan.groups().get(index).stream()
+                    .map(plan.candidateByKey()::get)
+                    .map(method -> rewrite(method, definition.type(), owner, plan.placements(), Set.of(PUBLIC, STATIC, SYNTHETIC)))
                     .toList();
             auxiliaries.add(new ClassModel(
                     Set.of(PUBLIC, FINAL, SUPER, SYNTHETIC),
@@ -193,8 +316,18 @@ final class ClassSharder
                     List.of(),
                     List.of()));
         }
-        return new Result(primary, auxiliaries);
+        return new Result(plan.primary(), auxiliaries);
     }
+
+    private record ShardPlan(
+            ClassModel primary,
+            List<List<MethodKey>> groups,
+            List<ClassDesc> groupOwners,
+            Map<MethodKey, MethodDefinition.Model> candidateByKey,
+            Map<MethodKey, ClassDesc> placements,
+            boolean relievesHelperCount,
+            boolean movedAuthored,
+            boolean movedGenerated) {}
 
     record Result(ClassModel primary, List<ClassModel> auxiliaries) {}
 
@@ -757,8 +890,8 @@ final class ClassSharder
         if (constant instanceof DirectMethodHandleDesc handle) {
             return referencesLogicalType(handle.owner(), logicalOwner) || referencesLogicalType(handle.invocationType(), logicalOwner);
         }
-        if (constant instanceof MethodHandleDesc handle) {
-            return referencesLogicalType(handle.invocationType(), logicalOwner);
+        if (constant instanceof MethodHandleDesc handle && referencesLogicalType(handle.invocationType(), logicalOwner)) {
+            return true;
         }
         if (constant instanceof DynamicConstantDesc<?> dynamic) {
             return referencesLogicalType(dynamic.constantType(), logicalOwner) ||
@@ -798,72 +931,681 @@ final class ClassSharder
                 source.invisibleAnnotations());
     }
 
-    private static int constantReferences(List<? extends Statement> statements)
+    private static int classConstantPoolSlots(ClassModel definition)
     {
-        int count = 0;
-        for (int index = 0; index < statements.size(); index++) {
-            count += constantReferences(statements.get(index));
-        }
-        return count;
-    }
-
-    private static int constantReferences(Statement statement)
-    {
-        return switch (statement) {
-            case BytecodeExpression expression -> constantReferences(expression);
-            case Statements.Expression value -> constantReferences(value.expression());
-            case Statements.InitializedDeclaration value -> constantReferences(value.initializer());
-            case Statements.ConstructorInvocation value -> constantReferences(value.arguments());
-            case CodeBlock value -> constantReferences(value.statements());
-            case IfStatement value -> constantReferences(value.condition()) + constantReferences(value.ifTrue()) + constantReferences(value.ifFalse());
-            case ForLoop value -> constantReferences(value.initializer()) + constantReferences(value.condition()) + constantReferences(value.update()) + constantReferences(value.body());
-            case WhileLoop value -> constantReferences(value.condition()) + constantReferences(value.body());
-            case DoWhileLoop value -> constantReferences(value.body()) + constantReferences(value.condition());
-            case SwitchStatement value -> constantReferences(value.expression()) + value.cases().stream().mapToInt(caseValue -> constantReferences(caseValue.body())).sum() + constantReferences(value.defaultCase());
-            case TryCatch value -> constantReferences(value.tryBlock()) + value.catches().stream().mapToInt(catchClause -> constantReferences(catchClause.body())).sum() + value.finallyBlock().map(ClassSharder::constantReferences).orElse(0);
-            case LoopJump _,
-                 Statements.Comment _,
-                 Statements.Declaration _,
-                 Statements.Jump _,
-                 Statements.LabelBinding _ -> 0;
-        };
-    }
-
-    private static int constantReferences(BytecodeExpression expression)
-    {
-        return switch (expression) {
-            case LocalValue _ -> 0;
-            case SyntheticExpression synthetic -> {
-                ExpressionPlan expansion = synthetic.expansion(ExpansionContext.INSTANCE);
-                yield constantReferences(expansion.setup()) + constantReferences(expansion.value());
+        int slots = 0;
+        for (FieldDefinition field : definition.fields()) {
+            slots += 1;
+            if (field.constantValue().isPresent()) {
+                slots += constantValueSlots(field.constantValue().orElseThrow());
             }
-            case CoreExpression core -> (switch (core.node()) {
-                case ExpressionNode.Constant _,
-                     ExpressionNode.DynamicConstant _,
-                     ExpressionNode.BoundConstant _,
-                     ExpressionNode.PlaceholderConstant _,
-                     ExpressionNode.BoundMethodHandleInvocation _,
-                     ExpressionNode.PlaceholderHandleInvocation _ -> 1;
-                case ExpressionNode.Binary _,
-                     ExpressionNode.Unary _,
-                     ExpressionNode.Cast _,
-                     ExpressionNode.InstanceOf _,
-                     ExpressionNode.InlineIf _,
-                     ExpressionNode.ArrayLength _,
-                     ExpressionNode.ArrayGet _,
-                     ExpressionNode.ArraySet _,
-                     ExpressionNode.NewArray _,
-                     ExpressionNode.FieldGet _,
-                     ExpressionNode.FieldSet _,
-                     ExpressionNode.Invoke _,
-                     ExpressionNode.NewInstance _,
-                     ExpressionNode.LinkedMethodInvocation _,
-                     ExpressionNode.InvokeDynamic _,
-                     ExpressionNode.SetVariable _,
-                     ExpressionNode.Increment _,
-                     ExpressionNode.Adapter _ -> 0;
-            }) + constantReferences(core.children());
+            if (field.signature().isPresent()) {
+                slots += 1;
+            }
+        }
+        for (MethodDefinition.Model method : definition.methods()) {
+            if (!method.hasBody()) {
+                slots += methodDeclarationSlots(method);
+            }
+        }
+        return slots;
+    }
+
+    private static int methodDeclarationSlots(MethodDefinition.Model method)
+    {
+        return 1 + (method.signature().isPresent() ? 1 : 0);
+    }
+
+    private static int constantValueSlots(Object value)
+    {
+        return switch (value) {
+            case Long _,
+                 Double _,
+                 String _ -> 2;
+            default -> 1;
         };
+    }
+
+    private static boolean exceedsConstantPoolSlotUpperBound(ClassModel definition, int limit)
+    {
+        SlotUpperBoundCounter counter = new SlotUpperBoundCounter(limit, classConstantPoolSlots(definition));
+        if (counter.exceeded()) {
+            return true;
+        }
+        for (MethodDefinition.Model method : definition.methods()) {
+            if (!method.hasBody()) {
+                continue;
+            }
+            counter.add(methodDeclarationSlots(method));
+            if (counter.exceeded()) {
+                return true;
+            }
+            counter.visit(method.body());
+            if (counter.exceeded()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Map<MethodKey, Integer> perMethodConstantPoolSlots(ClassModel definition)
+    {
+        LinkedHashMap<MethodKey, Integer> perMethodSlots = new LinkedHashMap<>();
+        ConstantPoolSlotCounter counter = new ConstantPoolSlotCounter(definition);
+        for (MethodDefinition.Model method : definition.methods()) {
+            if (method.hasBody()) {
+                counter.reset();
+                counter.visit(method.body());
+                int methodSlots = methodDeclarationSlots(method) + counter.slots;
+                perMethodSlots.put(MethodKey.of(method), methodSlots);
+            }
+        }
+        return perMethodSlots;
+    }
+
+    private static int classWideConstantPoolSlots(ClassModel definition)
+    {
+        int slots = classConstantPoolSlots(definition);
+        ConstantPoolSlotCounter counter = new ConstantPoolSlotCounter(definition);
+        for (MethodDefinition.Model method : definition.methods()) {
+            if (method.hasBody()) {
+                slots += methodDeclarationSlots(method);
+                counter.visit(method.body());
+            }
+        }
+        return slots + counter.slots;
+    }
+
+    private static final class SlotUpperBoundCounter
+    {
+        private final long limit;
+        private long slots;
+
+        private SlotUpperBoundCounter(int limit, int initialSlots)
+        {
+            this.limit = limit;
+            this.slots = initialSlots;
+        }
+
+        private boolean exceeded()
+        {
+            return slots > limit;
+        }
+
+        private void add(int weight)
+        {
+            slots += weight;
+        }
+
+        private void visit(List<? extends Statement> statements)
+        {
+            for (int index = 0; index < statements.size() && slots <= limit; index++) {
+                visit(statements.get(index));
+            }
+        }
+
+        private void visit(Statement statement)
+        {
+            if (slots > limit) {
+                return;
+            }
+            switch (statement) {
+                case BytecodeExpression expression -> visit(expression);
+                case Statements.Expression value -> visit(value.expression());
+                case Statements.InitializedDeclaration value -> visit(value.initializer());
+                case Statements.ConstructorInvocation value -> {
+                    slots += 3;
+                    visit(value.arguments());
+                }
+                case CodeBlock value -> visit(value.statements());
+                case IfStatement value -> {
+                    visit(value.condition());
+                    visit(value.ifTrue());
+                    visit(value.ifFalse());
+                }
+                case ForLoop value -> {
+                    visit(value.initializer());
+                    visit(value.condition());
+                    visit(value.update());
+                    visit(value.body());
+                }
+                case WhileLoop value -> {
+                    visit(value.condition());
+                    visit(value.body());
+                }
+                case DoWhileLoop value -> {
+                    visit(value.body());
+                    visit(value.condition());
+                }
+                case SwitchStatement value -> {
+                    visit(value.expression());
+                    for (SwitchStatement.Case caseValue : value.cases()) {
+                        if (slots > limit) {
+                            return;
+                        }
+                        visit(caseValue.body());
+                    }
+                    visit(value.defaultCase());
+                }
+                case TryCatch value -> {
+                    visit(value.tryBlock());
+                    for (TryCatch.CatchClause catchClause : value.catches()) {
+                        if (slots > limit) {
+                            return;
+                        }
+                        slots += 2;
+                        visit(catchClause.body());
+                    }
+                    if (slots <= limit && value.finallyBlock().isPresent()) {
+                        visit(value.finallyBlock().orElseThrow());
+                    }
+                }
+                case LoopJump _,
+                     Statements.Comment _,
+                     Statements.Declaration _,
+                     Statements.Jump _,
+                     Statements.LabelBinding _ -> {}
+            }
+        }
+
+        private void visit(BytecodeExpression expression)
+        {
+            if (slots > limit) {
+                return;
+            }
+            switch (expression) {
+                case LocalValue _ -> {}
+                case SyntheticExpression synthetic -> {
+                    ExpressionPlan expansion = synthetic.expansion(ExpansionContext.INSTANCE);
+                    visit(expansion.setup());
+                    visit(expansion.value());
+                }
+                case CoreExpression core -> {
+                    switch (core.node()) {
+                        case ExpressionNode.Constant constant -> slots += ConstantPoolSlotCounter.loadableConstantSlots(constant.value());
+                        case ExpressionNode.DynamicConstant _,
+                             ExpressionNode.BoundConstant _,
+                             ExpressionNode.PlaceholderConstant _,
+                             ExpressionNode.BoundMethodHandleInvocation _,
+                             ExpressionNode.PlaceholderHandleInvocation _,
+                             ExpressionNode.InvokeDynamic _ -> slots += 2;
+                        case ExpressionNode.LinkedMethodInvocation _ -> slots += 5;
+                        case ExpressionNode.FieldGet _,
+                             ExpressionNode.FieldSet _,
+                             ExpressionNode.Invoke _,
+                             ExpressionNode.NewInstance _ -> slots += 3;
+                        case ExpressionNode.Cast cast -> {
+                            if (!cast.type().isPrimitive()) {
+                                slots += 2;
+                            }
+                        }
+                        case ExpressionNode.InstanceOf _ -> slots += 2;
+                        case ExpressionNode.NewArray newArray -> {
+                            if (!newArray.type().componentType().isPrimitive()) {
+                                slots += 2;
+                            }
+                        }
+                        case ExpressionNode.Binary _,
+                             ExpressionNode.Unary _,
+                             ExpressionNode.InlineIf _,
+                             ExpressionNode.ArrayLength _,
+                             ExpressionNode.ArrayGet _,
+                             ExpressionNode.ArraySet _,
+                             ExpressionNode.SetVariable _,
+                             ExpressionNode.Increment _,
+                             ExpressionNode.Adapter _ -> {}
+                    }
+                    visit(core.children());
+                }
+            }
+        }
+    }
+
+    private static final class ConstantPoolSlotCounter
+    {
+        private final ClassModel definition;
+        private final Set<Object> distinctConstants = new HashSet<>();
+        private final Set<MemberKey> distinctMembers = new HashSet<>();
+        private final Set<CompiledUnit.LinkedMethod> distinctLinkedMethods = new HashSet<>();
+        private int slots;
+
+        private ConstantPoolSlotCounter(ClassModel definition)
+        {
+            this.definition = definition;
+        }
+
+        private void reset()
+        {
+            distinctConstants.clear();
+            distinctMembers.clear();
+            distinctLinkedMethods.clear();
+            slots = 0;
+        }
+
+        private void visit(List<? extends Statement> statements)
+        {
+            for (int index = 0; index < statements.size(); index++) {
+                visit(statements.get(index));
+            }
+        }
+
+        private void visit(Statement statement)
+        {
+            switch (statement) {
+                case BytecodeExpression expression -> visit(expression);
+                case Statements.Expression value -> visit(value.expression());
+                case Statements.InitializedDeclaration value -> visit(value.initializer());
+                case Statements.ConstructorInvocation value -> {
+                    ClassDesc owner = value.declaredOwner() != null
+                            ? value.declaredOwner()
+                            : (value.target() == Statements.ConstructorTarget.THIS ? definition.type() : definition.superClass());
+                    recordMember(owner, "<init>", value.constructorType());
+                    visit(value.arguments());
+                }
+                case CodeBlock value -> visit(value.statements());
+                case IfStatement value -> {
+                    visit(value.condition());
+                    visit(value.ifTrue());
+                    visit(value.ifFalse());
+                }
+                case ForLoop value -> {
+                    visit(value.initializer());
+                    visit(value.condition());
+                    visit(value.update());
+                    visit(value.body());
+                }
+                case WhileLoop value -> {
+                    visit(value.condition());
+                    visit(value.body());
+                }
+                case DoWhileLoop value -> {
+                    visit(value.body());
+                    visit(value.condition());
+                }
+                case SwitchStatement value -> {
+                    visit(value.expression());
+                    value.cases().forEach(caseValue -> visit(caseValue.body()));
+                    visit(value.defaultCase());
+                }
+                case TryCatch value -> {
+                    visit(value.tryBlock());
+                    value.catches().forEach(catchClause -> {
+                        recordConstant(catchClause.exceptionType());
+                        visit(catchClause.body());
+                    });
+                    value.finallyBlock().ifPresent(this::visit);
+                }
+                case LoopJump _,
+                     Statements.Comment _,
+                     Statements.Declaration _,
+                     Statements.Jump _,
+                     Statements.LabelBinding _ -> {}
+            }
+        }
+
+        private void visit(BytecodeExpression expression)
+        {
+            switch (expression) {
+                case LocalValue _ -> {}
+                case SyntheticExpression synthetic -> {
+                    ExpressionPlan expansion = synthetic.expansion(ExpansionContext.INSTANCE);
+                    visit(expansion.setup());
+                    visit(expansion.value());
+                }
+                case CoreExpression core -> {
+                    switch (core.node()) {
+                        case ExpressionNode.Constant constant -> recordConstant(constant.value());
+                        case ExpressionNode.DynamicConstant _,
+                             ExpressionNode.BoundConstant _,
+                             ExpressionNode.PlaceholderConstant _,
+                             ExpressionNode.BoundMethodHandleInvocation _,
+                             ExpressionNode.PlaceholderHandleInvocation _,
+                             ExpressionNode.InvokeDynamic _ -> slots += 2;
+                        case ExpressionNode.LinkedMethodInvocation linked -> {
+                            if (distinctLinkedMethods.add(linked.method())) {
+                                slots += 2;
+                            }
+                            recordMember(CD_MethodHandle, "invokeExact", linked.method().type());
+                        }
+                        case ExpressionNode.FieldGet field -> recordMember(field.owner(), field.name(), field.type());
+                        case ExpressionNode.FieldSet field -> recordMember(field.owner(), field.name(), field.fieldType());
+                        case ExpressionNode.Invoke invoke -> recordMember(invoke.owner(), invoke.name(), invoke.methodType());
+                        case ExpressionNode.NewInstance instance -> recordMember(instance.type(), "<init>", instance.constructorType());
+                        case ExpressionNode.Cast cast -> {
+                            if (!cast.type().isPrimitive()) {
+                                recordConstant(cast.type());
+                            }
+                        }
+                        case ExpressionNode.InstanceOf instanceOf -> recordConstant(instanceOf.testType());
+                        case ExpressionNode.NewArray newArray -> {
+                            ClassDesc componentType = newArray.type().componentType();
+                            if (!componentType.isPrimitive()) {
+                                recordConstant(componentType);
+                            }
+                        }
+                        case ExpressionNode.Binary _,
+                             ExpressionNode.Unary _,
+                             ExpressionNode.InlineIf _,
+                             ExpressionNode.ArrayLength _,
+                             ExpressionNode.ArrayGet _,
+                             ExpressionNode.ArraySet _,
+                             ExpressionNode.SetVariable _,
+                             ExpressionNode.Increment _,
+                             ExpressionNode.Adapter _ -> {}
+                    }
+                    visit(core.children());
+                }
+            }
+        }
+
+        private void recordConstant(Object value)
+        {
+            int weight = loadableConstantSlots(value);
+            if (weight <= 0) {
+                return;
+            }
+            // The JDK constant pool does not deduplicate Float/Double NaN entries.
+            if ((value instanceof Float floatValue && Float.isNaN(floatValue)) ||
+                    (value instanceof Double doubleValue && Double.isNaN(doubleValue)) ||
+                    distinctConstants.add(value)) {
+                slots += weight;
+            }
+        }
+
+        private void recordMember(ClassDesc owner, String name, Object descriptor)
+        {
+            if (distinctMembers.add(new MemberKey(owner, name, descriptor))) {
+                slots += 3;
+            }
+        }
+
+        private static int loadableConstantSlots(Object value)
+        {
+            return switch (value) {
+                case null -> 0;
+                case Boolean _ -> 0;
+                case Integer intValue -> (intValue >= Short.MIN_VALUE && intValue <= Short.MAX_VALUE) ? 0 : 1;
+                case Float floatValue -> (Float.floatToRawIntBits(floatValue) == 0 || floatValue == 1.0f || floatValue == 2.0f) ? 0 : 1;
+                case Long longValue -> (longValue == 0L || longValue == 1L) ? 0 : 2;
+                case Double doubleValue -> (Double.doubleToRawLongBits(doubleValue) == 0L || doubleValue == 1.0d) ? 0 : 2;
+                // Strings, ClassDescs, and other loadable constants occupy two entries (e.g. String + Utf8).
+                default -> 2;
+            };
+        }
+    }
+
+    private record MemberKey(ClassDesc owner, String name, Object descriptor) {}
+
+    static void collectReferencedGeneratedTypes(ClassModel definition, Set<ClassDesc> target)
+    {
+        ReservedTypeScanner scanner = new ReservedTypeScanner(target);
+        scanner.visit(definition);
+    }
+
+    private static final class ReservedTypeScanner
+    {
+        private final Set<ClassDesc> reserved;
+
+        private ReservedTypeScanner(Set<ClassDesc> reserved)
+        {
+            this.reserved = reserved;
+        }
+
+        private void visit(ClassModel definition)
+        {
+            recordType(definition.superClass());
+            definition.interfaces().forEach(this::recordType);
+            definition.signature().ifPresent(this::visitClassSignature);
+            definition.visibleAnnotations().forEach(this::visitAnnotation);
+            definition.invisibleAnnotations().forEach(this::visitAnnotation);
+            for (FieldDefinition field : definition.fields()) {
+                recordType(field.type());
+                field.signature().ifPresent(this::visitSignature);
+                field.visibleAnnotations().forEach(this::visitAnnotation);
+                field.invisibleAnnotations().forEach(this::visitAnnotation);
+            }
+            for (RecordComponentDefinition component : definition.recordComponents()) {
+                recordType(component.type());
+                component.signature().ifPresent(this::visitSignature);
+                component.visibleAnnotations().forEach(this::visitAnnotation);
+                component.invisibleAnnotations().forEach(this::visitAnnotation);
+            }
+            for (MethodDefinition.Model method : definition.methods()) {
+                recordMethodType(method.methodType());
+                method.exceptions().forEach(this::recordType);
+                method.signature().ifPresent(this::visitMethodSignature);
+                method.visibleAnnotations().forEach(this::visitAnnotation);
+                method.invisibleAnnotations().forEach(this::visitAnnotation);
+                method.parameterMetadata().forEach(parameter -> {
+                    parameter.visibleAnnotations().forEach(this::visitAnnotation);
+                    parameter.invisibleAnnotations().forEach(this::visitAnnotation);
+                });
+                if (method.hasBody()) {
+                    visit(method.body());
+                }
+            }
+        }
+
+        private void visit(CodeBlock block)
+        {
+            block.statements().forEach(this::visit);
+        }
+
+        private void visit(Statement statement)
+        {
+            switch (statement) {
+                case BytecodeExpression expression -> visit(expression);
+                case Statements.Expression value -> visit(value.expression());
+                case Statements.Declaration value -> recordType(value.variable().type());
+                case Statements.InitializedDeclaration value -> {
+                    recordType(value.variable().type());
+                    visit(value.initializer());
+                }
+                case Statements.ConstructorInvocation value -> {
+                    if (value.declaredOwner() != null) {
+                        recordType(value.declaredOwner());
+                    }
+                    recordMethodType(value.constructorType());
+                    value.arguments().forEach(this::visit);
+                }
+                case CodeBlock value -> visit(value);
+                case IfStatement value -> {
+                    visit(value.condition());
+                    visit(value.ifTrue());
+                    visit(value.ifFalse());
+                }
+                case ForLoop value -> {
+                    visit(value.initializer());
+                    visit(value.condition());
+                    visit(value.update());
+                    visit(value.body());
+                }
+                case WhileLoop value -> {
+                    visit(value.condition());
+                    visit(value.body());
+                }
+                case DoWhileLoop value -> {
+                    visit(value.body());
+                    visit(value.condition());
+                }
+                case SwitchStatement value -> {
+                    visit(value.expression());
+                    value.cases().forEach(caseValue -> visit(caseValue.body()));
+                    visit(value.defaultCase());
+                }
+                case TryCatch value -> {
+                    visit(value.tryBlock());
+                    value.catches().forEach(catchClause -> {
+                        recordType(catchClause.exceptionType());
+                        visit(catchClause.body());
+                    });
+                    value.finallyBlock().ifPresent(this::visit);
+                }
+                case LoopJump _,
+                     Statements.Comment _,
+                     Statements.Jump _,
+                     Statements.LabelBinding _ -> {}
+            }
+        }
+
+        private void visit(BytecodeExpression expression)
+        {
+            switch (expression) {
+                case LocalValue local -> recordType(local.type());
+                case SyntheticExpression synthetic -> {
+                    ExpressionPlan expansion = synthetic.expansion(ExpansionContext.INSTANCE);
+                    visit(expansion.setup());
+                    visit(expansion.value());
+                }
+                case CoreExpression core -> {
+                    ExpressionNode node = core.node();
+                    recordType(node.type());
+                    switch (node) {
+                        case ExpressionNode.Constant value -> {
+                            if (value.value() instanceof ConstantDesc constant) {
+                                recordConstant(constant);
+                            }
+                        }
+                        case ExpressionNode.InstanceOf value -> recordType(value.testType());
+                        case ExpressionNode.FieldGet value -> recordType(value.owner());
+                        case ExpressionNode.FieldSet value -> {
+                            recordType(value.owner());
+                            recordType(value.fieldType());
+                        }
+                        case ExpressionNode.Invoke value -> {
+                            recordType(value.owner());
+                            recordMethodType(value.methodType());
+                        }
+                        case ExpressionNode.NewInstance value -> recordMethodType(value.constructorType());
+                        case ExpressionNode.DynamicConstant value -> recordConstant(value.constant());
+                        case ExpressionNode.BoundMethodHandleInvocation value -> recordMethodType(value.methodType());
+                        case ExpressionNode.PlaceholderHandleInvocation value -> recordMethodType(value.methodType());
+                        case ExpressionNode.LinkedMethodInvocation value -> {
+                            recordType(value.method().owner());
+                            recordMethodType(value.method().type());
+                        }
+                        case ExpressionNode.InvokeDynamic value -> {
+                            recordMethodType(value.callSite().invocationType());
+                            recordConstant(value.callSite().bootstrapMethod());
+                            Arrays.stream(value.callSite().bootstrapArgs()).forEach(this::recordConstant);
+                        }
+                        case ExpressionNode.Binary _,
+                             ExpressionNode.Unary _,
+                             ExpressionNode.Cast _,
+                             ExpressionNode.InlineIf _,
+                             ExpressionNode.ArrayLength _,
+                             ExpressionNode.ArrayGet _,
+                             ExpressionNode.ArraySet _,
+                             ExpressionNode.NewArray _,
+                             ExpressionNode.BoundConstant _,
+                             ExpressionNode.PlaceholderConstant _,
+                             ExpressionNode.SetVariable _,
+                             ExpressionNode.Increment _,
+                             ExpressionNode.Adapter _ -> {}
+                    }
+                    core.children().forEach(this::visit);
+                }
+            }
+        }
+
+        private void visitClassSignature(ClassSignature signature)
+        {
+            signature.typeParameters().forEach(this::visitTypeParam);
+            visitSignature(signature.superclassSignature());
+            signature.superinterfaceSignatures().forEach(this::visitSignature);
+        }
+
+        private void visitMethodSignature(MethodSignature signature)
+        {
+            signature.typeParameters().forEach(this::visitTypeParam);
+            signature.arguments().forEach(this::visitSignature);
+            visitSignature(signature.result());
+            signature.throwableSignatures().forEach(this::visitSignature);
+        }
+
+        private void visitTypeParam(Signature.TypeParam param)
+        {
+            param.classBound().ifPresent(this::visitSignature);
+            param.interfaceBounds().forEach(this::visitSignature);
+        }
+
+        private void visitSignature(Signature signature)
+        {
+            switch (signature) {
+                case Signature.ClassTypeSig classType -> {
+                    recordType(classType.classDesc());
+                    classType.outerType().ifPresent(this::visitSignature);
+                    for (Signature.TypeArg typeArg : classType.typeArgs()) {
+                        switch (typeArg) {
+                            case Signature.TypeArg.Bounded bounded -> visitSignature(bounded.boundType());
+                            case Signature.TypeArg.Unbounded _ -> {}
+                        }
+                    }
+                }
+                case Signature.ArrayTypeSig arrayType -> visitSignature(arrayType.componentSignature());
+                case Signature.BaseTypeSig _,
+                     Signature.TypeVarSig _ -> {}
+            }
+        }
+
+        private void visitAnnotation(Annotation annotation)
+        {
+            recordType(annotation.classSymbol());
+            for (AnnotationElement element : annotation.elements()) {
+                visitAnnotationValue(element.value());
+            }
+        }
+
+        private void visitAnnotationValue(AnnotationValue value)
+        {
+            switch (value) {
+                case AnnotationValue.OfClass ofClass -> recordType(ofClass.classSymbol());
+                case AnnotationValue.OfEnum ofEnum -> recordType(ofEnum.classSymbol());
+                case AnnotationValue.OfAnnotation ofAnnotation -> visitAnnotation(ofAnnotation.annotation());
+                case AnnotationValue.OfArray ofArray -> ofArray.values().forEach(this::visitAnnotationValue);
+                case AnnotationValue.OfConstant _ -> {}
+            }
+        }
+
+        private void recordConstant(ConstantDesc constant)
+        {
+            if (constant instanceof ClassDesc type) {
+                recordType(type);
+            }
+            else if (constant instanceof MethodTypeDesc type) {
+                recordMethodType(type);
+            }
+            else if (constant instanceof DirectMethodHandleDesc handle) {
+                recordType(handle.owner());
+                recordMethodType(handle.invocationType());
+            }
+            else if (constant instanceof MethodHandleDesc handle) {
+                recordMethodType(handle.invocationType());
+            }
+            // AsTypeMethodHandleDesc implements both MethodHandleDesc and DynamicConstantDesc,
+            // so inspect DynamicConstantDesc independently to reach the adapted target handle.
+            if (constant instanceof DynamicConstantDesc<?> dynamic) {
+                recordType(dynamic.constantType());
+                recordConstant(dynamic.bootstrapMethod());
+                dynamic.bootstrapArgsList().forEach(this::recordConstant);
+            }
+        }
+
+        private void recordMethodType(MethodTypeDesc type)
+        {
+            recordType(type.returnType());
+            type.parameterList().forEach(this::recordType);
+        }
+
+        private void recordType(ClassDesc type)
+        {
+            while (type.isArray()) {
+                type = type.componentType();
+            }
+            if (!type.isPrimitive() && type.displayName().contains("$Generated")) {
+                reserved.add(type);
+            }
+        }
     }
 
     private static ClassDesc auxiliaryType(ClassDesc primary, int index)

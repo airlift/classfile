@@ -55,6 +55,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static io.airlift.classfile.Identity.different;
@@ -166,24 +167,95 @@ public final class ClassCompiler
     {
         requireNonNull(primary, "primary is null");
         auxiliaryClasses = List.copyOf(requireNonNull(auxiliaryClasses, "auxiliaryClasses is null"));
-        ArrayList<ClassModel> definitions = new ArrayList<>(auxiliaryClasses.size() + 1);
-        definitions.addAll(auxiliaryClasses);
-        definitions.add(primary);
+        List<ClassModel> definitions;
+        if (auxiliaryClasses.isEmpty()) {
+            definitions = List.of(primary);
+        }
+        else {
+            ArrayList<ClassModel> combined = new ArrayList<>(auxiliaryClasses.size() + 1);
+            combined.addAll(auxiliaryClasses);
+            combined.add(primary);
+            definitions = combined;
+        }
 
-        List<PlannedDefinition> plannedDefinitions = definitions.stream()
-                .map(this::plan)
-                .toList();
-        Map<ClassDesc, Set<HiddenClassLinkage.MethodReference>> lambdaImplementations = plannedDefinitions.stream()
-                .collect(Collectors.toMap(
-                        definition -> definition.model().type(),
-                        PlannedDefinition::lambdaImplementations));
-        LinkageContext planningLinkage = new LinkageContext(target, plannedDefinitions.stream().map(PlannedDefinition::model).toList());
+        ArrayList<PlannedDefinition> plannedDefinitions = new ArrayList<>(definitions.size());
+        for (ClassModel definition : definitions) {
+            plannedDefinitions.add(plan(definition));
+        }
+
+        if (plannedDefinitions.size() == 1) {
+            PlannedDefinition only = plannedDefinitions.getFirst();
+            LinkageContext planningLinkage = new LinkageContext(target, List.of(only.model()));
+            LazyReservedTypes reservedTypes = new LazyReservedTypes(plannedDefinitions);
+            ClassSharder.Result sharded = ClassSharder.shard(only.model(), only.generatedMethods(), planningLinkage, reservedTypes);
+            if (sharded.auxiliaries().isEmpty() && same(sharded.primary(), only.model())) {
+                ClassFile classFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(planningLinkage.hierarchyResolver()));
+                BindingCollector bindings = new BindingCollector();
+                EmittedClass emitted = emitClassfile(
+                        only.model(),
+                        bindings,
+                        classFile,
+                        planningLinkage,
+                        only.lambdaImplementations());
+                if (hasLowerHardMethodLimit()) {
+                    enforceHardMethodLimit(emitted.classInfo().orElseThrow());
+                }
+                CompiledUnit.Artifact artifact = new CompiledUnit.Artifact(
+                        only.model().type(),
+                        emitted.classfile(),
+                        classData,
+                        bindings.bindings(),
+                        emitted.classDataTypes(),
+                        emitted.lambdaFactoryRequired(),
+                        emitted.classInfo());
+                return new CompiledUnit(target, primary.type(), List.of(artifact), policy);
+            }
+            ArrayList<ClassModel> physicalDefinitions = new ArrayList<>(sharded.auxiliaries().size() + 1);
+            sharded.auxiliaries().forEach(auxiliary -> reservedTypes.add(auxiliary.type()));
+            physicalDefinitions.addAll(sharded.auxiliaries());
+            physicalDefinitions.add(sharded.primary());
+            LinkageContext linkage = new LinkageContext(target, physicalDefinitions);
+            ClassFile classFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(linkage.hierarchyResolver()));
+            ArrayList<CompiledUnit.Artifact> artifacts = new ArrayList<>(physicalDefinitions.size());
+            for (ClassModel definition : physicalDefinitions) {
+                BindingCollector bindings = new BindingCollector();
+                Set<HiddenClassLinkage.MethodReference> lambdas = definition.type().equals(only.model().type())
+                        ? only.lambdaImplementations()
+                        : Set.of();
+                EmittedClass emitted = emitClassfile(definition, bindings, classFile, linkage, lambdas);
+                artifacts.add(new CompiledUnit.Artifact(
+                        definition.type(),
+                        emitted.classfile(),
+                        classData,
+                        bindings.bindings(),
+                        emitted.classDataTypes(),
+                        emitted.lambdaFactoryRequired(),
+                        emitted.classInfo()));
+            }
+            if (hasLowerHardMethodLimit()) {
+                for (CompiledUnit.Artifact artifact : artifacts) {
+                    enforceHardMethodLimit(artifact.classInfo().orElseThrow());
+                }
+            }
+            return new CompiledUnit(target, primary.type(), artifacts, policy);
+        }
+
+        Map<ClassDesc, Set<HiddenClassLinkage.MethodReference>> lambdaImplementations = HashMap.newHashMap(plannedDefinitions.size());
+        ArrayList<ClassModel> plannedModels = new ArrayList<>(plannedDefinitions.size());
+        for (PlannedDefinition definition : plannedDefinitions) {
+            ClassModel model = definition.model();
+            lambdaImplementations.put(model.type(), definition.lambdaImplementations());
+            plannedModels.add(model);
+        }
+        LinkageContext planningLinkage = new LinkageContext(target, plannedModels);
 
         ArrayList<ClassModel> physicalDefinitions = new ArrayList<>(definitions.size());
+        LazyReservedTypes reservedTypes = new LazyReservedTypes(plannedDefinitions);
         boolean layoutChanged = false;
         for (PlannedDefinition definition : plannedDefinitions) {
-            ClassSharder.Result sharded = ClassSharder.shard(definition.model(), definition.generatedMethods(), planningLinkage);
+            ClassSharder.Result sharded = ClassSharder.shard(definition.model(), definition.generatedMethods(), planningLinkage, reservedTypes);
             layoutChanged |= !sharded.auxiliaries().isEmpty() || different(sharded.primary(), definition.model());
+            sharded.auxiliaries().forEach(auxiliary -> reservedTypes.add(auxiliary.type()));
             physicalDefinitions.addAll(sharded.auxiliaries());
             physicalDefinitions.add(sharded.primary());
         }
@@ -220,16 +292,64 @@ public final class ClassCompiler
     private PlannedDefinition plan(ClassModel definition)
     {
         ExpressionPlanner.Result expressions = ExpressionPlanner.plan(definition, policy, target.hiddenClass());
-        StatementPlanner.Result statements = StatementPlanner.plan(expressions.model(), policy, Set.copyOf(expressions.generatedMethods()), target.hiddenClass());
-        LinkedHashSet<String> generatedMethods = new LinkedHashSet<>(expressions.generatedMethods());
-        generatedMethods.addAll(statements.generatedMethods());
-        return new PlannedDefinition(statements.model(), Set.copyOf(generatedMethods), expressions.lambdaImplementations());
+        Set<String> expressionGenerated = expressions.generatedMethods().isEmpty()
+                ? Set.of()
+                : Set.copyOf(expressions.generatedMethods());
+        StatementPlanner.Result statements = StatementPlanner.plan(expressions.model(), policy, expressionGenerated, target.hiddenClass());
+        Set<String> generatedMethods;
+        if (statements.generatedMethods().isEmpty()) {
+            generatedMethods = expressionGenerated;
+        }
+        else if (expressionGenerated.isEmpty()) {
+            generatedMethods = Set.copyOf(statements.generatedMethods());
+        }
+        else {
+            LinkedHashSet<String> combined = new LinkedHashSet<>(expressionGenerated);
+            combined.addAll(statements.generatedMethods());
+            generatedMethods = Set.copyOf(combined);
+        }
+        return new PlannedDefinition(statements.model(), generatedMethods, expressions.lambdaImplementations());
     }
 
     private record PlannedDefinition(
             ClassModel model,
             Set<String> generatedMethods,
             Set<HiddenClassLinkage.MethodReference> lambdaImplementations) {}
+
+    private static final class LazyReservedTypes
+            implements Supplier<Set<ClassDesc>>
+    {
+        private final List<PlannedDefinition> definitions;
+        private Set<ClassDesc> reserved = Set.of();
+        private boolean initialized;
+
+        private LazyReservedTypes(List<PlannedDefinition> definitions)
+        {
+            this.definitions = definitions;
+        }
+
+        @Override
+        public Set<ClassDesc> get()
+        {
+            if (!initialized) {
+                initialized = true;
+                LinkedHashSet<ClassDesc> types = new LinkedHashSet<>();
+                for (PlannedDefinition definition : definitions) {
+                    types.add(definition.model().type());
+                    ClassSharder.collectReferencedGeneratedTypes(definition.model(), types);
+                }
+                reserved = types;
+            }
+            return reserved;
+        }
+
+        private void add(ClassDesc type)
+        {
+            if (initialized) {
+                reserved.add(type);
+            }
+        }
+    }
 
     /// Compiles explicitly authored nominal classes with shared runtime bindings.
     ///

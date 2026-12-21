@@ -619,21 +619,32 @@ eligible methods into synthetic companion classes when either of these planning
 thresholds is exceeded:
 
 - more than 96 generated helpers in one class (moves movable generated helpers);
-- more than 20,000 estimated constant references across the class (moves movable
-  generated helpers and eligible authored `private static` methods).
+- more than 32,000 estimated constant-pool slots across the class, counting class-level
+  field declarations alongside per-method declaration slots, per-method distinct loadable
+  constants summed across methods (two slots for `long` and `double`, with `NaN` charged
+  per occurrence because the JDK pool does not deduplicate it; two entries for `String`,
+  `ClassDesc`, and `instanceof`/cast/reference-array/catch type operands; one for
+  non-inlined `int` and `float`; and zero for inlined small constants), per-method
+  distinct member references, and dynamic/bound runtime sites (moves movable generated
+  helpers and eligible authored `private static` methods when sharding reduces primary
+  constant-pool pressure; annotation strings and stack-map frame reference types are
+  outside this estimate).
 
 Authored `private static` methods are not counted toward the 96-helper limit and become
-sharding candidates only when constant references exceed the 20,000-reference threshold,
-so classes without constant-pool pressure are not split because of authored methods.
-When an eligible authored `private static` method moves into a companion, it is no
-longer present on the primary class and cannot be looked up by name on that class (for
+sharding candidates only when estimated constant-pool slots exceed the 32,000-slot
+threshold, so classes without constant-pool pressure are not split because of authored
+methods. When an eligible authored `private static` method moves into a companion, it is
+no longer present on the primary class and cannot be looked up by name on that class (for
 example, via reflection or a `MethodHandles.Lookup`).
 
 Movable candidates are ordered topologically (callees before callers) and grouped into
-companions containing at most 96 methods and at most 20,000 estimated constant
-references, except a single larger method. Companion types use a readable
-source-derived name such as `GeneratedStrategy$Generated1`, and moved methods become
-`public static` synthetic methods on their companion.
+companions containing at most 96 methods and at most 32,000 estimated constant-pool
+slots, except a single larger method. Companion types use a readable source-derived name
+such as `GeneratedStrategy$Generated1` (skipping `$Generated` names referenced by any
+model in the unit, including generic signatures and `asType` handles, or occupied by
+other classes in the unit), and moved methods become `public static` synthetic methods on
+their companion. Preloaded classes already defined in the target loader that are not
+referenced by any model in the unit are not probed during companion naming.
 
 These thresholds are conservative planning values, not JVM limits and not public
 binary compatibility promises.
@@ -827,7 +838,10 @@ calls them remain on the primary class so cross-class companion links stay stric
 acyclic. All other movable candidates — including forward dependencies and
 self-recursive methods — can shard into companions. If the remaining primary class still
 exceeds a classfile structural limit, classfile emission fails rather than changing
-visibility or inventing cyclic runtime linkage.
+visibility or inventing cyclic runtime linkage. Rewriting a direct call to a linked
+companion call replaces `invokestatic` with `ldc` or `ldc_w` of the bound
+`MethodHandle` plus `invokevirtual MethodHandle.invokeExact`, growing each call site by
+2 or 3 bytes, and does not trigger re-planning of the caller.
 
 ### Exact Size Is Known After Emission
 
