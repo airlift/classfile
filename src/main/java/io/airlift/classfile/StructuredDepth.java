@@ -100,15 +100,21 @@ final class StructuredDepth
                     }
                 }
                 case IfStatement statement -> {
-                    if (queued) {
-                        visit(statement.condition(), depth, recursion + 1, true, pending);
-                        visit(statement.ifTrue(), depth + 1, recursion + 1, true, pending);
-                        visit(statement.ifFalse(), depth + 1, recursion + 1, true, pending);
-                    }
-                    else {
-                        visit(statement.ifFalse(), depth + 1, recursion + 1, false, pending);
-                        visit(statement.ifTrue(), depth + 1, recursion + 1, false, pending);
-                        visit(statement.condition(), depth, recursion + 1, false, pending);
+                    IfStatement current = statement;
+                    while (true) {
+                        if (queued) {
+                            visit(current.condition(), depth, recursion + 1, true, pending);
+                            visit(current.ifTrue(), depth + 1, recursion + 1, true, pending);
+                        }
+                        else {
+                            visit(current.ifTrue(), depth + 1, recursion + 1, false, pending);
+                            visit(current.condition(), depth, recursion + 1, false, pending);
+                        }
+                        if (!current.hasElseIf()) {
+                            visit(current.ifFalse(), depth + 1, recursion + 1, queued, pending);
+                            break;
+                        }
+                        current = current.elseIf();
                     }
                 }
                 case ForLoop statement -> {

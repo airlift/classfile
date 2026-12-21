@@ -184,9 +184,7 @@ public final class CompactConstructorDefinition
                     containsReturn(loop.condition(), activeExpressions) ||
                     containsReturn(loop.update(), activeExpressions) ||
                     containsReturn(loop.body(), activeExpressions);
-            case IfStatement ifStatement -> containsReturn(ifStatement.condition(), activeExpressions) ||
-                    containsReturn(ifStatement.ifTrue(), activeExpressions) ||
-                    containsReturn(ifStatement.ifFalse(), activeExpressions);
+            case IfStatement ifStatement -> containsReturn(ifStatement, activeExpressions);
             case LoopJump _,
                  Statements.Comment _,
                  Statements.ConstructorInvocation _,
@@ -203,6 +201,20 @@ public final class CompactConstructorDefinition
             case Statements.Expression expression -> containsReturn(expression.expression(), activeExpressions);
             case Statements.InitializedDeclaration declaration -> containsReturn(declaration.initializer(), activeExpressions);
         };
+    }
+
+    private static boolean containsReturn(IfStatement ifStatement, Set<SyntheticExpression> activeExpressions)
+    {
+        IfStatement current = ifStatement;
+        while (true) {
+            if (containsReturn(current.condition(), activeExpressions) || containsReturn(current.ifTrue(), activeExpressions)) {
+                return true;
+            }
+            if (!current.hasElseIf()) {
+                return containsReturn(current.ifFalse(), activeExpressions);
+            }
+            current = current.elseIf();
+        }
     }
 
     private static boolean containsReturn(BytecodeExpression expression, Set<SyntheticExpression> activeExpressions)

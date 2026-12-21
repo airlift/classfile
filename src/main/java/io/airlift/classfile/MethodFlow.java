@@ -288,11 +288,30 @@ final class MethodFlow
 
     private void analyzeIf(IfStatement ifStatement, boolean valueBlocks)
     {
-        branch(ifStatement.condition());
-        analyzeBlock(ifStatement.ifTrue(), valueBlocks);
-        swapState();
-        analyzeBlock(ifStatement.ifFalse(), valueBlocks);
-        meetPopState();
+        if (!ifStatement.hasElseIf()) {
+            branch(ifStatement.condition());
+            analyzeBlock(ifStatement.ifTrue(), valueBlocks);
+            swapState();
+            analyzeBlock(ifStatement.ifFalse(), valueBlocks);
+            meetPopState();
+            return;
+        }
+        int exit = stateCount;
+        pushUnreachable();
+        IfStatement current = ifStatement;
+        while (true) {
+            branch(current.condition());
+            analyzeBlock(current.ifTrue(), valueBlocks);
+            meetInto(states, exit);
+            popState();
+            if (!current.hasElseIf()) {
+                analyzeBlock(current.ifFalse(), valueBlocks);
+                break;
+            }
+            current = current.elseIf();
+        }
+        meet(states, exit);
+        stateCount = exit;
     }
 
     private void analyzeTryCatch(TryCatch statement)

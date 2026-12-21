@@ -147,7 +147,7 @@ final class ExpressionPlanner
                      Statements.Comment _,
                      Statements.LabelBinding _ -> true;
                 case CodeBlock block -> fits(block.statements());
-                case IfStatement value -> consume(12) && fits(value.condition()) && fits(value.ifTrue()) && fits(value.ifFalse());
+                case IfStatement value -> fits(value);
                 case ForLoop value -> consume(16) && fits(value.initializer()) && fits(value.condition()) && fits(value.update()) && fits(value.body());
                 case WhileLoop value -> consume(12) && fits(value.condition()) && fits(value.body());
                 case DoWhileLoop value -> consume(12) && fits(value.condition()) && fits(value.body());
@@ -177,6 +177,20 @@ final class ExpressionPlanner
                      Statements.Jump _ -> consume(8);
                 case Statements.ConstructorInvocation invocation -> consume(8) && fits(invocation.arguments());
             };
+        }
+
+        private boolean fits(IfStatement value)
+        {
+            IfStatement current = value;
+            while (true) {
+                if (!consume(12) || !fits(current.condition()) || !fits(current.ifTrue())) {
+                    return false;
+                }
+                if (!current.hasElseIf()) {
+                    return fits(current.ifFalse());
+                }
+                current = current.elseIf();
+            }
         }
 
         private boolean fits(List<? extends Statement> statements)
@@ -242,10 +256,10 @@ final class ExpressionPlanner
                 case CodeBlock nested -> block(nested);
                 case DoWhileLoop loop -> loop.rewrite(expression(loop.condition(), false), block(loop.body()));
                 case ForLoop loop -> loop.rewrite(block(loop.initializer()), expression(loop.condition(), false), block(loop.update()), block(loop.body()));
-                case IfStatement ifStatement -> ifStatement.rewrite(
-                        expression(ifStatement.condition(), false),
-                        block(ifStatement.ifTrue()),
-                        block(ifStatement.ifFalse()));
+                case IfStatement ifStatement -> IfStatement.rewriteChain(
+                        ifStatement,
+                        condition -> expression(condition, false),
+                        this::block);
                 case LoopJump jump -> jump;
                 case SwitchStatement switchStatement -> switchStatement.rewrite(
                         expression(switchStatement.expression(), false),
@@ -595,6 +609,19 @@ final class ExpressionPlanner
         return estimate;
     }
 
+    private static int estimate(IfStatement value)
+    {
+        int total = 0;
+        IfStatement current = value;
+        while (true) {
+            total += 12 + estimate(current.condition()) + estimate(current.ifTrue());
+            if (!current.hasElseIf()) {
+                return total + estimate(current.ifFalse());
+            }
+            current = current.elseIf();
+        }
+    }
+
     static int estimate(Statement statement)
     {
         return switch (statement) {
@@ -605,7 +632,7 @@ final class ExpressionPlanner
                  Statements.Comment _,
                  Statements.LabelBinding _ -> 0;
             case CodeBlock block -> estimate(block);
-            case IfStatement value -> 12 + estimate(value.condition()) + estimate(value.ifTrue()) + estimate(value.ifFalse());
+            case IfStatement value -> estimate(value);
             case ForLoop value -> 16 + estimate(value.initializer()) + estimate(value.condition()) + estimate(value.update()) + estimate(value.body());
             case WhileLoop value -> 12 + estimate(value.condition()) + estimate(value.body());
             case DoWhileLoop value -> 12 + estimate(value.condition()) + estimate(value.body());
@@ -641,10 +668,17 @@ final class ExpressionPlanner
                  Statements.LabelBinding _ -> {}
             case CodeBlock block -> block.statements().forEach(child -> collectMetrics(child, counter));
             case IfStatement value -> {
-                counter.estimate += 12;
-                collectMetrics(value.condition(), counter);
-                collectMetrics(value.ifTrue(), counter);
-                collectMetrics(value.ifFalse(), counter);
+                IfStatement current = value;
+                while (true) {
+                    counter.estimate += 12;
+                    collectMetrics(current.condition(), counter);
+                    collectMetrics(current.ifTrue(), counter);
+                    if (!current.hasElseIf()) {
+                        collectMetrics(current.ifFalse(), counter);
+                        break;
+                    }
+                    current = current.elseIf();
+                }
             }
             case ForLoop value -> {
                 counter.estimate += 16;
@@ -816,9 +850,16 @@ final class ExpressionPlanner
                  Statements.LabelBinding _ -> {}
             case CodeBlock block -> block.statements().forEach(item -> collectLocals(item, locals, active));
             case IfStatement value -> {
-                collectLocals(value.condition(), locals, active);
-                collectLocals(value.ifTrue(), locals, active);
-                collectLocals(value.ifFalse(), locals, active);
+                IfStatement current = value;
+                while (true) {
+                    collectLocals(current.condition(), locals, active);
+                    collectLocals(current.ifTrue(), locals, active);
+                    if (!current.hasElseIf()) {
+                        collectLocals(current.ifFalse(), locals, active);
+                        break;
+                    }
+                    current = current.elseIf();
+                }
             }
             case ForLoop value -> {
                 collectLocals(value.initializer(), locals, active);
@@ -882,10 +923,10 @@ final class ExpressionPlanner
             case Statements.Expression expression -> new Statements.Expression(rewriteBlockExpression(expression.expression(), replacements));
             case Statements.InitializedDeclaration declaration -> new Statements.InitializedDeclaration(declaration.variable(), rewriteBlockExpression(declaration.initializer(), replacements));
             case CodeBlock block -> rewrite(block, replacements);
-            case IfStatement value -> value.rewrite(
-                    rewriteBlockExpression(value.condition(), replacements),
-                    rewrite(value.ifTrue(), replacements),
-                    rewrite(value.ifFalse(), replacements));
+            case IfStatement value -> IfStatement.rewriteChain(
+                    value,
+                    condition -> rewriteBlockExpression(condition, replacements),
+                    block -> rewrite(block, replacements));
             case ForLoop value -> value.rewrite(
                     rewrite(value.initializer(), replacements),
                     rewriteBlockExpression(value.condition(), replacements),

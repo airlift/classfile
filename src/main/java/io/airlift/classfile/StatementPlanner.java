@@ -16,6 +16,7 @@ package io.airlift.classfile;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.constant.MethodTypeDesc;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -308,14 +309,10 @@ final class StatementPlanner
                 return statement;
             }
 
-            CodeBlock ifTrue = extractBranch(method, ifStatement.ifTrue())
-                    .orElseGet(() -> extractBranches(method, ifStatement.ifTrue(), triggerBudget));
-            CodeBlock ifFalse = extractBranch(method, ifStatement.ifFalse())
-                    .orElseGet(() -> extractBranches(method, ifStatement.ifFalse(), triggerBudget));
-            if (same(ifTrue, ifStatement.ifTrue()) && same(ifFalse, ifStatement.ifFalse())) {
-                return statement;
-            }
-            return ifStatement.rewrite(ifStatement.condition(), ifTrue, ifFalse);
+            return IfStatement.rewriteChain(
+                    ifStatement,
+                    condition -> condition,
+                    branch -> extractBranch(method, branch).orElseGet(() -> extractBranches(method, branch, triggerBudget)));
         }
 
         private Optional<CodeBlock> extractBranch(MethodDefinition.Model method, CodeBlock branch)
@@ -410,10 +407,10 @@ final class StatementPlanner
                         planSyntheticSetups(method, loop.condition()),
                         planSyntheticSetups(method, loop.update()),
                         planSyntheticSetups(method, loop.body()));
-                case IfStatement ifStatement -> ifStatement.rewrite(
-                        planSyntheticSetups(method, ifStatement.condition()),
-                        planSyntheticSetups(method, ifStatement.ifTrue()),
-                        planSyntheticSetups(method, ifStatement.ifFalse()));
+                case IfStatement ifStatement -> IfStatement.rewriteChain(
+                        ifStatement,
+                        condition -> planSyntheticSetups(method, condition),
+                        nested -> planSyntheticSetups(method, nested));
                 case SwitchStatement switchStatement -> switchStatement.rewrite(
                         planSyntheticSetups(method, switchStatement.expression()),
                         switchStatement.cases().stream()
@@ -1893,9 +1890,7 @@ final class StatementPlanner
             case Statements.Declaration _,
                  Statements.Comment _ -> true;
             case CodeBlock block -> isExtractableBranchBlock(block);
-            case IfStatement value -> isExtractableBranchExpression(value.condition()) &&
-                    isExtractableBranchBlock(value.ifTrue()) &&
-                    isExtractableBranchBlock(value.ifFalse());
+            case IfStatement value -> isExtractableBranch(value);
             case DoWhileLoop _,
                  ForLoop _,
                  LoopJump _,
@@ -1906,6 +1901,20 @@ final class StatementPlanner
                  Statements.Jump _,
                  Statements.LabelBinding _ -> false;
         };
+    }
+
+    private static boolean isExtractableBranch(IfStatement value)
+    {
+        IfStatement current = value;
+        while (true) {
+            if (!isExtractableBranchExpression(current.condition()) || !isExtractableBranchBlock(current.ifTrue())) {
+                return false;
+            }
+            if (!current.hasElseIf()) {
+                return isExtractableBranchBlock(current.ifFalse());
+            }
+            current = current.elseIf();
+        }
     }
 
     private static boolean isExtractableBranchExpression(BytecodeExpression expression)
@@ -1925,9 +1934,7 @@ final class StatementPlanner
             case Statements.Declaration _,
                  Statements.Comment _ -> true;
             case CodeBlock block -> isExtractableBlock(block);
-            case IfStatement value -> isExtractableExpression(value.condition()) &&
-                    isExtractableBlock(value.ifTrue()) &&
-                    isExtractableBlock(value.ifFalse());
+            case IfStatement value -> isExtractable(value);
             case DoWhileLoop _,
                  ForLoop _,
                  LoopJump _,
@@ -1938,6 +1945,20 @@ final class StatementPlanner
                  Statements.Jump _,
                  Statements.LabelBinding _ -> false;
         };
+    }
+
+    private static boolean isExtractable(IfStatement value)
+    {
+        IfStatement current = value;
+        while (true) {
+            if (!isExtractableExpression(current.condition()) || !isExtractableBlock(current.ifTrue())) {
+                return false;
+            }
+            if (!current.hasElseIf()) {
+                return isExtractableBlock(current.ifFalse());
+            }
+            current = current.elseIf();
+        }
     }
 
     private static boolean isExtractableExpression(BytecodeExpression expression)
@@ -1975,9 +1996,16 @@ final class StatementPlanner
             }
             case CodeBlock block -> block.statements().forEach(item -> collectDeclarations(item, declarations));
             case IfStatement value -> {
-                collectDeclarations(value.condition(), declarations);
-                collectDeclarations(value.ifTrue(), declarations);
-                collectDeclarations(value.ifFalse(), declarations);
+                IfStatement current = value;
+                while (true) {
+                    collectDeclarations(current.condition(), declarations);
+                    collectDeclarations(current.ifTrue(), declarations);
+                    if (!current.hasElseIf()) {
+                        collectDeclarations(current.ifFalse(), declarations);
+                        break;
+                    }
+                    current = current.elseIf();
+                }
             }
             case DoWhileLoop _,
                  ForLoop _,
@@ -2036,9 +2064,7 @@ final class StatementPlanner
             case Statements.Declaration _,
                  Statements.Comment _ -> true;
             case CodeBlock block -> isExtractableConditionBlock(block);
-            case IfStatement value -> isExtractableExpression(value.condition()) &&
-                    isExtractableConditionBlock(value.ifTrue()) &&
-                    isExtractableConditionBlock(value.ifFalse());
+            case IfStatement value -> isExtractableCondition(value);
             case DoWhileLoop _,
                  ForLoop _,
                  LoopJump _,
@@ -2049,6 +2075,20 @@ final class StatementPlanner
                  Statements.Jump _,
                  Statements.LabelBinding _ -> false;
         };
+    }
+
+    private static boolean isExtractableCondition(IfStatement value)
+    {
+        IfStatement current = value;
+        while (true) {
+            if (!isExtractableExpression(current.condition()) || !isExtractableConditionBlock(current.ifTrue())) {
+                return false;
+            }
+            if (!current.hasElseIf()) {
+                return isExtractableConditionBlock(current.ifFalse());
+            }
+            current = current.elseIf();
+        }
     }
 
     private static boolean isExtractableConditionExpression(BytecodeExpression expression)
@@ -2069,8 +2109,15 @@ final class StatementPlanner
             case Statements.Expression expression -> booleanReturnValue(expression.expression()).ifPresent(returnValues::add);
             case CodeBlock block -> block.statements().forEach(value -> collectBooleanReturnValues(value, returnValues));
             case IfStatement value -> {
-                collectBooleanReturnValues(value.ifTrue(), returnValues);
-                collectBooleanReturnValues(value.ifFalse(), returnValues);
+                IfStatement current = value;
+                while (true) {
+                    collectBooleanReturnValues(current.ifTrue(), returnValues);
+                    if (!current.hasElseIf()) {
+                        collectBooleanReturnValues(current.ifFalse(), returnValues);
+                        break;
+                    }
+                    current = current.elseIf();
+                }
             }
             case Statements.InitializedDeclaration _,
                  Statements.Declaration _,
@@ -2210,9 +2257,16 @@ final class StatementPlanner
             case Statements.InitializedDeclaration declaration -> writtenVariables(declaration.initializer(), writes);
             case CodeBlock block -> block.statements().forEach(item -> collectWrittenVariables(item, writes));
             case IfStatement value -> {
-                writtenVariables(value.condition(), writes);
-                collectWrittenVariables(value.ifTrue(), writes);
-                collectWrittenVariables(value.ifFalse(), writes);
+                IfStatement current = value;
+                while (true) {
+                    writtenVariables(current.condition(), writes);
+                    collectWrittenVariables(current.ifTrue(), writes);
+                    if (!current.hasElseIf()) {
+                        collectWrittenVariables(current.ifFalse(), writes);
+                        break;
+                    }
+                    current = current.elseIf();
+                }
             }
             case Statements.ConstructorInvocation invocation -> invocation.arguments().forEach(argument -> writtenVariables(argument, writes));
             case ForLoop value -> {
@@ -2285,7 +2339,7 @@ final class StatementPlanner
     {
         return switch (statement) {
             case CodeBlock block -> block.statements().stream().anyMatch(StatementPlanner::endsAbruptly);
-            case IfStatement value -> endsAbruptly(value.ifTrue()) && endsAbruptly(value.ifFalse());
+            case IfStatement value -> endsAbruptly(value);
             case SwitchStatement value -> value.cases().stream().allMatch(item -> endsAbruptly(item.body())) && endsAbruptly(value.defaultCase());
             case TryCatch value -> value.finallyBlock().map(StatementPlanner::endsAbruptly).orElse(false) ||
                     (endsAbruptly(value.tryBlock()) && value.catches().stream().allMatch(item -> endsAbruptly(item.body())));
@@ -2294,6 +2348,20 @@ final class StatementPlanner
                     (core.node() instanceof ExpressionNode.Adapter adapter && adapter.keyword().equals("throw"));
             default -> false;
         };
+    }
+
+    private static boolean endsAbruptly(IfStatement value)
+    {
+        IfStatement current = value;
+        while (true) {
+            if (!endsAbruptly(current.ifTrue())) {
+                return false;
+            }
+            if (!current.hasElseIf()) {
+                return endsAbruptly(current.ifFalse());
+            }
+            current = current.elseIf();
+        }
     }
 
     private static boolean readsBeforeWrite(CodeBlock block, Variable variable)
@@ -2380,9 +2448,19 @@ final class StatementPlanner
                      Statements.LabelBinding _ -> hasRawJump = true;
                 case CodeBlock block -> block.statements().forEach(this::visitStatement);
                 case IfStatement value -> {
-                    visitExpression(value.condition());
-                    visitStatement(value.ifTrue());
-                    visitStatement(value.ifFalse());
+                    IfStatement current = value;
+                    while (true) {
+                        visitExpression(current.condition());
+                        visitStatement(current.ifTrue());
+                        if (hasRawJump) {
+                            return;
+                        }
+                        if (!current.hasElseIf()) {
+                            visitStatement(current.ifFalse());
+                            break;
+                        }
+                        current = current.elseIf();
+                    }
                 }
                 case ForLoop value -> {
                     visitStatement(value.initializer());
@@ -2865,48 +2943,108 @@ final class StatementPlanner
         return contains(statement, _ -> false, ModelValidator::isReturn);
     }
 
-    private static boolean contains(Statement statement, Predicate<Statement> statementTest, Predicate<ExpressionNode> nodeTest)
+    private static boolean contains(Statement root, Predicate<Statement> statementTest, Predicate<ExpressionNode> nodeTest)
     {
-        if (statementTest.test(statement)) {
-            return true;
-        }
-        Predicate<Statement> nested = item -> contains(item, statementTest, nodeTest);
-        Predicate<BytecodeExpression> expression = item -> contains(item, statementTest, nodeTest);
-        return switch (statement) {
-            case BytecodeExpression value -> expression.test(value);
-            case Statements.Expression value -> expression.test(value.expression());
-            case Statements.InitializedDeclaration value -> expression.test(value.initializer());
-            case Statements.ConstructorInvocation value -> value.arguments().stream().anyMatch(expression);
-            case CodeBlock block -> block.statements().stream().anyMatch(nested);
-            case IfStatement value -> expression.test(value.condition()) || nested.test(value.ifTrue()) || nested.test(value.ifFalse());
-            case ForLoop value -> nested.test(value.initializer()) || expression.test(value.condition()) || nested.test(value.update()) || nested.test(value.body());
-            case WhileLoop value -> expression.test(value.condition()) || nested.test(value.body());
-            case DoWhileLoop value -> nested.test(value.body()) || expression.test(value.condition());
-            case SwitchStatement value -> expression.test(value.expression()) ||
-                    value.cases().stream().anyMatch(item -> nested.test(item.body())) ||
-                    nested.test(value.defaultCase());
-            case TryCatch value -> nested.test(value.tryBlock()) ||
-                    value.catches().stream().anyMatch(item -> nested.test(item.body())) ||
-                    value.finallyBlock().map(nested::test).orElse(false);
-            case Statements.Declaration _,
-                 Statements.Comment _,
-                 Statements.Jump _,
-                 Statements.LabelBinding _,
-                 LoopJump _ -> false;
-        };
-    }
-
-    private static boolean contains(BytecodeExpression expression, Predicate<Statement> statementTest, Predicate<ExpressionNode> nodeTest)
-    {
-        return switch (expression) {
-            case LocalValue _ -> false;
-            case SyntheticExpression synthetic -> {
-                ExpressionPlan plan = requireNonNull(synthetic.expansion(ExpansionContext.INSTANCE), "synthetic expansion is null");
-                yield contains(plan.setup(), statementTest, nodeTest) || contains(plan.value(), statementTest, nodeTest);
+        ArrayDeque<Statement> statements = new ArrayDeque<>();
+        ArrayDeque<BytecodeExpression> expressions = new ArrayDeque<>();
+        statements.push(root);
+        while (!statements.isEmpty() || !expressions.isEmpty()) {
+            while (!expressions.isEmpty()) {
+                switch (expressions.pop()) {
+                    case LocalValue _ -> {}
+                    case SyntheticExpression synthetic -> {
+                        ExpressionPlan plan = requireNonNull(synthetic.expansion(ExpansionContext.INSTANCE), "synthetic expansion is null");
+                        statements.push(plan.setup());
+                        expressions.push(plan.value());
+                    }
+                    case CoreExpression core -> {
+                        if (nodeTest.test(core.node())) {
+                            return true;
+                        }
+                        List<BytecodeExpression> children = core.children();
+                        for (int index = children.size() - 1; index >= 0; index--) {
+                            expressions.push(children.get(index));
+                        }
+                    }
+                }
             }
-            case CoreExpression core -> nodeTest.test(core.node()) ||
-                    core.children().stream().anyMatch(child -> contains(child, statementTest, nodeTest));
-        };
+            if (statements.isEmpty()) {
+                break;
+            }
+            Statement statement = statements.pop();
+            if (statementTest.test(statement)) {
+                return true;
+            }
+            switch (statement) {
+                case BytecodeExpression value -> expressions.push(value);
+                case Statements.Expression value -> expressions.push(value.expression());
+                case Statements.InitializedDeclaration value -> expressions.push(value.initializer());
+                case Statements.ConstructorInvocation value -> {
+                    List<BytecodeExpression> arguments = value.arguments();
+                    for (int index = arguments.size() - 1; index >= 0; index--) {
+                        expressions.push(arguments.get(index));
+                    }
+                }
+                case CodeBlock block -> {
+                    List<Statement> items = block.statements();
+                    for (int index = items.size() - 1; index >= 0; index--) {
+                        statements.push(items.get(index));
+                    }
+                }
+                case IfStatement value -> {
+                    if (!value.hasElseIf()) {
+                        statements.push(value.ifFalse());
+                        statements.push(value.ifTrue());
+                        expressions.push(value.condition());
+                    }
+                    else {
+                        List<IfStatement> clauses = value.clauses();
+                        statements.push(clauses.getLast().ifFalse());
+                        for (int index = clauses.size() - 1; index >= 0; index--) {
+                            IfStatement clause = clauses.get(index);
+                            statements.push(clause.ifTrue());
+                            expressions.push(clause.condition());
+                        }
+                    }
+                }
+                case ForLoop value -> {
+                    statements.push(value.body());
+                    statements.push(value.update());
+                    expressions.push(value.condition());
+                    statements.push(value.initializer());
+                }
+                case WhileLoop value -> {
+                    statements.push(value.body());
+                    expressions.push(value.condition());
+                }
+                case DoWhileLoop value -> {
+                    expressions.push(value.condition());
+                    statements.push(value.body());
+                }
+                case SwitchStatement value -> {
+                    statements.push(value.defaultCase());
+                    List<SwitchStatement.Case> cases = value.cases();
+                    for (int index = cases.size() - 1; index >= 0; index--) {
+                        statements.push(cases.get(index).body());
+                    }
+                    expressions.push(value.expression());
+                }
+                case TryCatch value -> {
+                    value.finallyBlock().ifPresent(statements::push);
+                    List<TryCatch.CatchClause> catches = value.catches();
+                    for (int index = catches.size() - 1; index >= 0; index--) {
+                        statements.push(catches.get(index).body());
+                    }
+                    statements.push(value.tryBlock());
+                }
+                case Statements.Declaration _,
+                     Statements.Comment _,
+                     Statements.Jump _,
+                     Statements.LabelBinding _,
+                     LoopJump _ -> {}
+            }
+        }
+        return false;
     }
 
     private static boolean isLiveAtStart(
@@ -2935,12 +3073,7 @@ final class StatementPlanner
             case Statements.Expression expression -> firstAccess(expression.expression(), variable);
             case Statements.InitializedDeclaration declaration -> firstAccess(declaration.initializer(), variable);
             case CodeBlock block -> firstAccessStatements(block.statements(), variable);
-            case IfStatement value -> {
-                FirstAccess condition = firstAccess(value.condition(), variable);
-                yield condition != FirstAccess.NONE ? condition : merge(
-                        firstAccess(value.ifTrue(), variable),
-                        firstAccess(value.ifFalse(), variable));
-            }
+            case IfStatement value -> firstAccess(value, variable);
             case DoWhileLoop value -> {
                 FirstAccess body = firstAccess(value.body(), variable);
                 yield body != FirstAccess.NONE ? body : firstAccess(value.condition(), variable);
@@ -2957,6 +3090,27 @@ final class StatementPlanner
                  Statements.Declaration _,
                  Statements.LabelBinding _ -> FirstAccess.NONE;
         };
+    }
+
+    private static FirstAccess firstAccess(IfStatement value, Variable variable)
+    {
+        FirstAccess merged = null;
+        IfStatement current = value;
+        while (true) {
+            FirstAccess condition = firstAccess(current.condition(), variable);
+            if (condition != FirstAccess.NONE) {
+                return merged == null ? condition : merge(merged, condition);
+            }
+            FirstAccess ifTrue = firstAccess(current.ifTrue(), variable);
+            merged = merged == null ? ifTrue : merge(merged, ifTrue);
+            if (merged == FirstAccess.READ) {
+                return FirstAccess.READ;
+            }
+            if (!current.hasElseIf()) {
+                return merge(merged, firstAccess(current.ifFalse(), variable));
+            }
+            current = current.elseIf();
+        }
     }
 
     private static FirstAccess firstAccess(BytecodeExpression expression, Variable variable)
