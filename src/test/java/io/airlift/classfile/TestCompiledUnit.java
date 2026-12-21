@@ -16,6 +16,7 @@ package io.airlift.classfile;
 import org.junit.jupiter.api.Test;
 
 import java.lang.classfile.ClassFile;
+import java.lang.classfile.Signature;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.DirectMethodHandleDesc;
@@ -36,6 +37,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -699,6 +701,533 @@ class TestCompiledUnit
                 .isInstanceOf(CompilationLimitException.class)
                 .hasMessage(expectedMessage)
                 .hasCauseInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testWideConstantPoolPressureCreatesCompanionClasses()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedWideConstants" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        MethodDefinition touch = definition.method("touch", void.class).access(PUBLIC, STATIC);
+        // 18,000 distinct longs take 36,000 constant-pool slots, above the 32,000-slot threshold.
+        for (int index = 0; index < 18_000; index++) {
+            touch.body().append(constantLong(100_000L + index).pop());
+        }
+        touch.body().ret();
+
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget())
+                .compileUnit(definition.build());
+        assertThat(unit.types()).hasSizeGreaterThan(1);
+        assertThat(unit.report().classes())
+                .allSatisfy(classInfo -> assertThat(classInfo.constantPoolCount()).isLessThan(65_535));
+
+        Class<?> generated = definer.defineUnit(unit).primaryClass();
+        generated.getMethod("touch").invoke(null);
+    }
+
+    @Test
+    void testFieldAndIntConstantPressureCreatesCompanionClasses()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedFieldsAndInts" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        FieldDefinition[] fields = new FieldDefinition[15_000];
+        for (int index = 0; index < fields.length; index++) {
+            fields[index] = definition.field("f" + index, int.class)
+                    .access(PRIVATE, STATIC, FINAL)
+                    .constantValue(100_000 + index)
+                    .build();
+        }
+        MethodDefinition touch = definition.method("touch", int.class).access(PUBLIC, STATIC);
+        Variable sum = touch.body().declare("sum", constantInt(0));
+        for (FieldDefinition field : fields) {
+            touch.body().append(sum.set(sum.add(getStatic(field))));
+        }
+        for (int index = 0; index < 21_000; index++) {
+            touch.body().append(sum.set(sum.add(constantInt(200_000 + index))));
+        }
+        touch.body().ret(sum);
+
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget())
+                .compileUnit(definition.build());
+        assertThat(unit.types()).hasSizeGreaterThan(1);
+        assertThat(unit.report().classes())
+                .allSatisfy(classInfo -> assertThat(classInfo.constantPoolCount()).isLessThan(65_535));
+
+        Class<?> generated = definer.defineUnit(unit).primaryClass();
+        int expected = 0;
+        for (int index = 0; index < fields.length; index++) {
+            expected += 100_000 + index;
+        }
+        for (int index = 0; index < 21_000; index++) {
+            expected += 200_000 + index;
+        }
+        assertThat(generated.getMethod("touch").invoke(null)).isEqualTo(expected);
+    }
+
+    @Test
+    void testFieldDominatedClassShardsZeroConstantMovableMethods()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedFieldDominated" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        for (int index = 0; index < 16_500; index++) {
+            definition.field("f" + index, int.class)
+                    .access(PRIVATE, STATIC, FINAL)
+                    .constantValue(100_000 + index)
+                    .build();
+        }
+        MethodDefinition[] helpers = new MethodDefinition[10];
+        for (int index = 0; index < helpers.length; index++) {
+            Parameter value = arg("value", int.class);
+            MethodDefinition helper = definition.method("step_" + index, int.class, value)
+                    .access(PRIVATE, STATIC);
+            helper.body().ret(value.add(constantInt(1)));
+            helpers[index] = helper;
+        }
+        Parameter input = arg("input", int.class);
+        MethodDefinition evaluate = definition.method("evaluate", int.class, input).access(PUBLIC, STATIC);
+        Variable current = evaluate.body().declare("current", input);
+        for (MethodDefinition helper : helpers) {
+            evaluate.body().append(current.set(invokeStatic(helper, current)));
+        }
+        evaluate.body().ret(current);
+
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(definition.build());
+        assertThat(unit.types()).hasSizeGreaterThan(1);
+        assertThat(unit.report().classes())
+                .allSatisfy(classInfo -> assertThat(classInfo.constantPoolCount()).isLessThan(65_535));
+
+        Class<?> generated = definer.defineUnit(unit).primaryClass();
+        assertThat(generated.getMethod("evaluate", int.class).invoke(null, 5)).isEqualTo(15);
+    }
+
+    @Test
+    void testFieldDominatedClassDoesNotWorsenPrimaryPoolForDistinctDescriptorHelpers()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedDistinctDescriptorHelpers" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        for (int index = 0; index < 18_800; index++) {
+            definition.field("f" + index, String.class)
+                    .access(PRIVATE, STATIC, FINAL)
+                    .constantValue("value_" + index)
+                    .build();
+        }
+        Class<?>[] primitiveTypes = {boolean.class, int.class, long.class, float.class, double.class};
+        BytecodeExpression[] defaultValues = {
+                BytecodeExpressions.constantFalse(),
+                constantInt(0),
+                BytecodeExpressions.constantLong(0L),
+                BytecodeExpressions.constantFloat(0.0f),
+                BytecodeExpressions.constantDouble(0.0d),
+        };
+        int helperCount = 2_000;
+        MethodDefinition[] helpers = new MethodDefinition[helperCount];
+        BytecodeExpression[][] helperArgs = new BytecodeExpression[helperCount][];
+        for (int index = 0; index < helperCount; index++) {
+            int value = index;
+            int p0 = value % 5;
+            value /= 5;
+            int p1 = value % 5;
+            value /= 5;
+            int p2 = value % 5;
+            value /= 5;
+            int p3 = value % 5;
+            value /= 5;
+            int p4 = value % 5;
+            MethodDefinition helper = definition.method(
+                            "step_" + index,
+                            int.class,
+                            arg("a", primitiveTypes[p0]),
+                            arg("b", primitiveTypes[p1]),
+                            arg("c", primitiveTypes[p2]),
+                            arg("d", primitiveTypes[p3]),
+                            arg("e", primitiveTypes[p4]))
+                    .access(PRIVATE, STATIC);
+            helper.body().ret(constantInt(1));
+            helpers[index] = helper;
+            helperArgs[index] = new BytecodeExpression[] {defaultValues[p0], defaultValues[p1], defaultValues[p2], defaultValues[p3], defaultValues[p4]};
+        }
+        for (int group = 0; group < 20; group++) {
+            MethodDefinition caller = definition.method("callGroup_" + group, int.class).access(PUBLIC, STATIC);
+            Variable sum = caller.body().declare("sum", constantInt(0));
+            for (int offset = 0; offset < 100; offset++) {
+                int index = group * 100 + offset;
+                caller.body().append(sum.set(sum.add(invokeStatic(helpers[index], helperArgs[index]))));
+            }
+            caller.body().ret(sum);
+        }
+
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(definition.build());
+        // Moving 2,000 zero-constant helpers with distinct descriptors would add more linked-call
+        // constant-pool entries to the primary than it removes, overflowing 65,535 entries.
+        assertThat(unit.types()).hasSize(1);
+        assertThat(unit.report().classes())
+                .allSatisfy(classInfo -> assertThat(classInfo.constantPoolCount()).isLessThan(65_535));
+
+        Class<?> generated = definer.defineUnit(unit).primaryClass();
+        assertThat(generated.getMethod("callGroup_0").invoke(null)).isEqualTo(100);
+        assertThat(generated.getMethod("callGroup_19").invoke(null)).isEqualTo(100);
+    }
+
+    @Test
+    void testRepeatedNanConstantsShardCompanionClasses()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedNanConstants" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+        int helperCount = 96;
+        MethodDefinition[] helpers = new MethodDefinition[helperCount];
+        for (int helperIndex = 0; helperIndex < helperCount; helperIndex++) {
+            MethodDefinition helper = definition.method("nan_" + helperIndex, double.class).access(PRIVATE, STATIC);
+            Variable sum = helper.body().declare("sum", BytecodeExpressions.constantDouble(0.0d));
+            for (int step = 0; step < 200; step++) {
+                helper.body().append(sum.set(sum.add(BytecodeExpressions.constantDouble(Double.NaN))));
+            }
+            helper.body().ret(sum);
+            helpers[helperIndex] = helper;
+        }
+        MethodDefinition evaluate = definition.method("evaluate", boolean.class).access(PUBLIC, STATIC);
+        Variable total = evaluate.body().declare("total", BytecodeExpressions.constantDouble(0.0d));
+        for (MethodDefinition helper : helpers) {
+            evaluate.body().append(total.set(total.add(invokeStatic(helper))));
+        }
+        evaluate.body().ret(total.notEqual(total));
+
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(definition.build());
+        assertThat(unit.types()).hasSizeGreaterThan(2);
+        assertThat(unit.report().classes())
+                .allSatisfy(classInfo -> assertThat(classInfo.constantPoolCount()).isLessThan(65_535));
+
+        Class<?> generated = definer.defineUnit(unit).primaryClass();
+        assertThat(generated.getMethod("evaluate").invoke(null)).isEqualTo(true);
+    }
+
+    @Test
+    @SuppressWarnings("BanClassLoader") // Lazily defines synthetic RuntimeException subclasses for distinct constant-pool types.
+    void testTypeOperandPressureShardsCompanionClassesPerKind()
+            throws Exception
+    {
+        long id = NEXT_ID.incrementAndGet();
+        String packageName = TestCompiledUnit.class.getPackageName();
+        String typePrefix = packageName + ".SyntheticTypeOperand" + id + "_";
+        int helperCount = 96;
+        int typesPerHelper = 180;
+        ClassDesc runtimeExceptionType = ClassDesc.of("java.lang.RuntimeException");
+        ClassLoader syntheticTypeLoader = new ClassLoader(getClass().getClassLoader())
+        {
+            @Override
+            protected Class<?> findClass(String name)
+                    throws ClassNotFoundException
+            {
+                if (!name.startsWith(typePrefix)) {
+                    throw new ClassNotFoundException(name);
+                }
+                ClassDesc classDesc = ClassDesc.of(name);
+                byte[] bytes = ClassFile.of().build(classDesc, classBuilder -> classBuilder
+                        .withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL | ClassFile.ACC_SUPER)
+                        .withSuperclass(runtimeExceptionType));
+                return defineClass(name, bytes, 0, bytes.length);
+            }
+        };
+
+        // 96 helpers * 180 distinct types each = 17,280 distinct classes (~34,560 real pool entries > 32,000),
+        // exercising actual class-wide constant-pool pressure for every type-operand kind.
+        ClassDesc[][] helperTypes = new ClassDesc[helperCount][typesPerHelper];
+        int nextType = 0;
+        for (int helperIndex = 0; helperIndex < helperCount; helperIndex++) {
+            for (int typeIndex = 0; typeIndex < typesPerHelper; typeIndex++) {
+                helperTypes[helperIndex][typeIndex] = ClassDesc.of(typePrefix + nextType++);
+            }
+        }
+
+        for (String kind : new String[] {"InstanceOf", "Cast", "NewArray", "TryCatch"}) {
+            ClassDesc type = ClassDesc.of(packageName + ".GeneratedTypeOperands" + kind + id);
+            ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+            MethodDefinition[] helpers = new MethodDefinition[helperCount];
+            for (int helperIndex = 0; helperIndex < helperCount; helperIndex++) {
+                Parameter value = arg("value", Object.class);
+                MethodDefinition helper = definition.method("check_" + helperIndex, boolean.class, value)
+                        .access(PRIVATE, STATIC);
+                Variable matched = helper.body().declare("matched", BytecodeExpressions.constantFalse());
+                ClassDesc[] types = helperTypes[helperIndex];
+                switch (kind) {
+                    case "InstanceOf" -> {
+                        for (int typeIndex = 0; typeIndex < typesPerHelper; typeIndex++) {
+                            helper.body().append(matched.set(matched.or(value.instanceOf(types[typeIndex]))));
+                        }
+                    }
+                    case "Cast" -> {
+                        for (int typeIndex = 0; typeIndex < typesPerHelper; typeIndex++) {
+                            helper.body().append(constantNull(Object.class).cast(types[typeIndex]).pop());
+                        }
+                    }
+                    case "NewArray" -> {
+                        for (int typeIndex = 0; typeIndex < typesPerHelper; typeIndex++) {
+                            helper.body().append(newArray(types[typeIndex].arrayType(), 0).pop());
+                        }
+                    }
+                    case "TryCatch" -> {
+                        TryCatch.Builder tryCatch = TryCatch.builder().tryBlock(matched.set(matched));
+                        for (int typeIndex = 0; typeIndex < typesPerHelper; typeIndex++) {
+                            tryCatch.catching(types[typeIndex], "ignored", (catchBody, _) -> catchBody.append(matched.set(BytecodeExpressions.constantTrue())));
+                        }
+                        helper.body().append(tryCatch.build());
+                    }
+                    default -> throw new AssertionError(kind);
+                }
+                helper.body().ret(matched);
+                helpers[helperIndex] = helper;
+            }
+            Parameter input = arg("input", Object.class);
+            MethodDefinition evaluate = definition.method("evaluate", boolean.class, input).access(PUBLIC, STATIC);
+            Variable result = evaluate.body().declare("result", BytecodeExpressions.constantFalse());
+            for (MethodDefinition helper : helpers) {
+                evaluate.body().append(result.set(result.or(invokeStatic(helper, input))));
+            }
+            evaluate.body().ret(result);
+
+            StandardClassDefiner definer = StandardClassDefiner.builder(syntheticTypeLoader).build();
+            CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(definition.build());
+            assertThat(unit.types()).as("sharded unit types for %s", kind).hasSizeGreaterThan(2);
+            assertThat(unit.report().classes())
+                    .allSatisfy(classInfo -> assertThat(classInfo.constantPoolCount()).isLessThan(65_535));
+
+            Class<?> generated = definer.defineUnit(unit).primaryClass();
+            assertThat(generated.getMethod("evaluate", Object.class).invoke(null, new Object[] {null})).isEqualTo(false);
+        }
+    }
+
+    @Test
+    void testHelperCountShardingDoesNotMoveAuthoredMethodWhenPrimaryPoolGrows()
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedAuthoredPoolGuard" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+
+        // One tiny authored private static method with its own descriptor called from many pinned
+        // entry points: moving it out of primary adds a new MethodHandle.invokeExact descriptor
+        // and linked-method entry, growing primary's class-wide constant pool compared to moving
+        // only the generated helpers.
+        Parameter stepInput = arg("x", long.class);
+        MethodDefinition step = definition.method("step", long.class, stepInput).access(PRIVATE, STATIC);
+        step.body().ret(stepInput.add(constantLong(1)));
+
+        // > 96 generated helpers with (I)I and few constants, while public callers hold > 32,000
+        // slots and each calls step(long).
+        Set<String> generatedNames = new LinkedHashSet<>();
+        MethodDefinition[] generatedHelpers = new MethodDefinition[100];
+        for (int index = 0; index < generatedHelpers.length; index++) {
+            String name = "helper$statements$" + index;
+            generatedNames.add(name);
+            Parameter helperInput = arg("x", int.class);
+            MethodDefinition helper = definition.method(name, int.class, helperInput).access(PRIVATE, STATIC);
+            helper.body().ret(helperInput.add(constantInt(index)));
+            generatedHelpers[index] = helper;
+        }
+        // Keep primary over 32,000 slots via public methods that call step() and use distinct longs.
+        int nextConstant = 0;
+        for (int callerIndex = 0; callerIndex < 200; callerIndex++) {
+            Parameter callerInput = arg("x", int.class);
+            MethodDefinition caller = definition.method("caller" + callerIndex, long.class, callerInput).access(PUBLIC, STATIC);
+            Variable acc = caller.body().declare("acc", invokeStatic(step, callerInput.cast(long.class)));
+            for (int c = 0; c < 90; c++) {
+                caller.body().append(acc.set(acc.add(constantLong(100_000L + nextConstant++))));
+            }
+            if (callerIndex < generatedHelpers.length) {
+                caller.body().append(acc.set(acc.add(invokeStatic(generatedHelpers[callerIndex], callerInput).cast(long.class))));
+            }
+            caller.body().ret(acc);
+        }
+
+        ClassModel model = definition.build();
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        ClassSharder.Result sharded = ClassSharder.shard(
+                model,
+                generatedNames,
+                new LinkageContext(definer.compilationTarget(), List.of(model)),
+                Set.of());
+        assertThat(sharded.auxiliaries()).isNotEmpty();
+        // Generated helpers sharded to relieve helper count, while authored `step` stayed on primary.
+        assertThat(sharded.primary().methods().stream().map(MethodDefinition.Model::name))
+                .contains("step")
+                .doesNotContain("helper$statements$0");
+    }
+
+    @Test
+    void testAuthoredMethodWithManyCallersMovesWhenRelievingPoolPressure()
+            throws Exception
+    {
+        ClassDesc type = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedAuthoredManyCallers" + NEXT_ID.incrementAndGet());
+        ClassDefinition definition = ClassDefinition.define(type).access(PUBLIC, FINAL);
+
+        // One authored private static method with its own descriptor and 700 distinct longs, called
+        // from 800 entry points. Emission binds the linked method once per class, so moving `step`
+        // shrinks the primary constant pool below 65,535 even though per-method counting would
+        // overcharge invokeExact across all 800 callers.
+        Parameter stepInput = arg("x", long.class);
+        MethodDefinition step = definition.method("step", long.class, stepInput).access(PRIVATE, STATIC);
+        Variable stepAcc = step.body().declare("acc", stepInput);
+        long expectedStepDelta = 0;
+        for (int index = 0; index < 700; index++) {
+            long value = 1_000_000L + index;
+            expectedStepDelta += value;
+            step.body().append(stepAcc.set(stepAcc.add(constantLong(value))));
+        }
+        step.body().ret(stepAcc);
+
+        // Also include > 96 generated helpers so moving `step` relieves both helper count and pool pressure.
+        Set<String> generatedNames = new LinkedHashSet<>();
+        MethodDefinition[] generatedHelpers = new MethodDefinition[100];
+        for (int index = 0; index < generatedHelpers.length; index++) {
+            String name = "helper$statements$" + index;
+            generatedNames.add(name);
+            Parameter helperInput = arg("x", int.class);
+            MethodDefinition helper = definition.method(name, int.class, helperInput).access(PRIVATE, STATIC);
+            helper.body().ret(helperInput.add(constantInt(index)));
+            generatedHelpers[index] = helper;
+        }
+
+        // 800 callers with 40 distinct longs each (~64,000 long slots + ~800 method names): keeping
+        // `step`'s 1,400 slots overflows primary's 65,535 constant-pool limit, while moving `step` fits.
+        int nextConstant = 0;
+        long expectedCaller0Delta = 0;
+        for (int callerIndex = 0; callerIndex < 800; callerIndex++) {
+            Parameter callerInput = arg("x", int.class);
+            MethodDefinition caller = definition.method("caller" + callerIndex, long.class, callerInput).access(PUBLIC, STATIC);
+            Variable acc = caller.body().declare("acc", invokeStatic(step, callerInput.cast(long.class)));
+            for (int c = 0; c < 40; c++) {
+                long value = 10_000_000L + nextConstant++;
+                if (callerIndex == 0) {
+                    expectedCaller0Delta += value;
+                }
+                caller.body().append(acc.set(acc.add(constantLong(value))));
+            }
+            if (callerIndex < generatedHelpers.length) {
+                caller.body().append(acc.set(acc.add(invokeStatic(generatedHelpers[callerIndex], callerInput).cast(long.class))));
+            }
+            caller.body().ret(acc);
+        }
+
+        ClassModel model = definition.build();
+        StandardClassDefiner definer = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        ClassSharder.Result sharded = ClassSharder.shard(
+                model,
+                generatedNames,
+                new LinkageContext(definer.compilationTarget(), List.of(model)),
+                Set.of());
+        assertThat(sharded.auxiliaries()).isNotEmpty();
+        assertThat(sharded.primary().methods().stream().map(MethodDefinition.Model::name))
+                .doesNotContain("step")
+                .doesNotContain("helper$statements$0");
+
+        // Full unit compilation also moves `step` and keeps every class within the JVM constant-pool limit.
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget()).compileUnit(model);
+        assertThat(unit.report().classes())
+                .hasSizeGreaterThan(1)
+                .allSatisfy(classInfo -> assertThat(classInfo.constantPoolCount()).isLessThan(65_535));
+        Class<?> generated = definer.defineUnit(unit).primaryClass();
+        assertThat(generated.getMethod("caller0", int.class).invoke(null, 5))
+                .isEqualTo(5L + expectedStepDelta + expectedCaller0Delta + 5L);
+    }
+
+    @Test
+    void testCompanionNamingSkipsSignatureAsTypeAndPeerReferences()
+            throws Exception
+    {
+        long id = NEXT_ID.incrementAndGet();
+        String packageName = TestCompiledUnit.class.getPackageName();
+        ClassDesc primaryType = ClassDesc.of(packageName + ".GeneratedSigCollision" + id);
+        ClassDesc peerType = ClassDesc.of(packageName + ".GeneratedSigPeer" + id);
+        ClassDesc sigCollision = ClassDesc.of(packageName + ".GeneratedSigCollision" + id + "$Generated1");
+        ClassDesc asTypeCollision = ClassDesc.of(packageName + ".GeneratedSigCollision" + id + "$Generated2");
+        ClassDesc peerCollision = ClassDesc.of(packageName + ".GeneratedSigCollision" + id + "$Generated3");
+        ClassDesc expectedCompanion = ClassDesc.of(packageName + ".GeneratedSigCollision" + id + "$Generated4");
+
+        ClassDefinition sigDefinition = ClassDefinition.define(sigCollision).access(PUBLIC, FINAL);
+        ClassDefinition asTypeDefinition = ClassDefinition.define(asTypeCollision).access(PUBLIC, FINAL);
+        asTypeDefinition.method("target", String.class).access(PUBLIC, STATIC).body().ret(constantString("ok"));
+        ClassDefinition peerCollisionDefinition = ClassDefinition.define(peerCollision).access(PUBLIC, FINAL);
+        StandardClassDefiner existingDefiner = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        Class<?> existingAnchor = existingDefiner.defineUnit(
+                        ClassCompiler.forTarget(existingDefiner.compilationTarget())
+                                .compileUnit(sigDefinition.build(), List.of(asTypeDefinition.build(), peerCollisionDefinition.build())))
+                .primaryClass();
+
+        ClassDefinition primaryDefinition = ClassDefinition.define(primaryType).access(PUBLIC, FINAL);
+        primaryDefinition.field("sigField", Object.class)
+                .access(PRIVATE, STATIC)
+                .signature(Signature.ClassTypeSig.of(
+                        classDesc(List.class),
+                        Signature.TypeArg.of(Signature.ClassTypeSig.of(sigCollision))))
+                .build();
+        MethodHandleDesc adaptedHandle = MethodHandleDesc.ofMethod(
+                        DirectMethodHandleDesc.Kind.STATIC,
+                        asTypeCollision,
+                        "target",
+                        MethodTypeDesc.of(CD_String))
+                .asType(MethodTypeDesc.of(CD_Object));
+        assertThat(adaptedHandle).isNotInstanceOf(DirectMethodHandleDesc.class);
+        MethodDefinition evaluate = primaryDefinition.method("evaluate", int.class).access(PUBLIC, STATIC);
+        for (int index = 0; index < 18_000; index++) {
+            evaluate.body().append(constantLong(100_000L + index).pop());
+        }
+        evaluate.body()
+                .append(constantDynamic((DynamicConstantDesc<?>) adaptedHandle).pop())
+                .ret(constantInt(7));
+
+        ClassDefinition peerDefinition = ClassDefinition.define(peerType).access(PUBLIC, FINAL);
+        peerDefinition.field("peerRef", peerCollision).access(PRIVATE, STATIC).build();
+
+        StandardClassDefiner definer = StandardClassDefiner.builder(existingAnchor.getClassLoader()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget())
+                .compileUnit(primaryDefinition.build(), List.of(peerDefinition.build()));
+        assertThat(unit.types())
+                .contains(primaryType, peerType, expectedCompanion)
+                .doesNotContain(sigCollision, asTypeCollision, peerCollision);
+
+        Class<?> generated = definer.defineUnit(unit).primaryClass();
+        assertThat(generated.getMethod("evaluate").invoke(null)).isEqualTo(7);
+    }
+
+    @Test
+    void testCompanionNamingSkipsReferencedGeneratedType()
+            throws Exception
+    {
+        long id = NEXT_ID.incrementAndGet();
+        ClassDesc primaryType = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedCompanionCollision" + id);
+        ClassDesc existingCompanion = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedCompanionCollision" + id + "$Generated1");
+        ClassDesc expectedCompanion = ClassDesc.of(TestCompiledUnit.class.getPackageName() + ".GeneratedCompanionCollision" + id + "$Generated2");
+
+        ClassDefinition existingDefinition = ClassDefinition.define(existingCompanion).access(PUBLIC, FINAL);
+        existingDefinition.method("value", int.class).access(PUBLIC, STATIC).body().ret(constantInt(42));
+        StandardClassDefiner existingDefiner = StandardClassDefiner.builder(getClass().getClassLoader()).build();
+        Class<?> existingClass = existingDefiner.defineUnit(
+                        ClassCompiler.forTarget(existingDefiner.compilationTarget()).compileUnit(existingDefinition.build()))
+                .primaryClass();
+
+        ClassDefinition primaryDefinition = ClassDefinition.define(primaryType).access(PUBLIC, FINAL);
+        MethodDefinition evaluate = primaryDefinition.method("evaluate", int.class).access(PUBLIC, STATIC);
+        for (int index = 0; index < 18_000; index++) {
+            evaluate.body().append(constantLong(100_000L + index).pop());
+        }
+        evaluate.body().ret(invokeStatic(existingCompanion, "value", CD_int));
+
+        StandardClassDefiner definer = StandardClassDefiner.builder(existingClass.getClassLoader()).build();
+        CompiledUnit unit = ClassCompiler.forTarget(definer.compilationTarget())
+                .compileUnit(primaryDefinition.build());
+        assertThat(unit.types())
+                .contains(primaryType, expectedCompanion)
+                .doesNotContain(existingCompanion);
+
+        Class<?> generated = definer.defineUnit(unit).primaryClass();
+        assertThat(generated.getMethod("evaluate").invoke(null)).isEqualTo(42);
     }
 
     @Test
@@ -1615,7 +2144,8 @@ class TestCompiledUnit
         ClassSharder.Result sharded = ClassSharder.shard(
                 generatedCallerModel,
                 generatedMethodNames,
-                new LinkageContext(definer.compilationTarget(), List.of(generatedCallerModel, generatedPeerModel)));
+                new LinkageContext(definer.compilationTarget(), List.of(generatedCallerModel, generatedPeerModel)),
+                Set.of());
         assertThat(sharded.auxiliaries()).hasSize(2);
         assertThat(sharded.primary().methods().stream().map(MethodDefinition.Model::name)).doesNotContain("helper$expression$0", "helper$expression$5");
     }
@@ -2159,7 +2689,8 @@ class TestCompiledUnit
         ClassSharder.Result sharded = ClassSharder.shard(
                 model,
                 generatedMethods,
-                new LinkageContext(target, List.of(model)));
+                new LinkageContext(target, List.of(model)),
+                Set.of());
         return compiler.compileUnit(sharded.primary(), sharded.auxiliaries());
     }
 
