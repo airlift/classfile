@@ -579,7 +579,7 @@ final class StatementPlanner
                     continue;
                 }
                 List<Statement> region = source.subList(index, end);
-                Optional<Statement> invocation = extractRegion(method, region, writes.stream().findFirst());
+                Optional<Statement> invocation = extractRegion(method, source, index, region, writes.stream().findFirst());
                 if (invocation.isEmpty()) {
                     result.add(source.get(index++));
                     continue;
@@ -1359,11 +1359,10 @@ final class StatementPlanner
 
             // Parameters are not assignable, so each carried variable the chunk writes gets a helper local.
             Set<Variable> chunkWrites = writtenVariables(chunk);
-            HashSet<String> usedLocalNames = new HashSet<>();
+            LinkedHashMap<String, Integer> localNames = new LinkedHashMap<>();
             for (LocalValue local : entry.locals()) {
                 if (local instanceof Variable variable && chunkWrites.contains(variable)) {
-                    String base = sanitize(variable.name()) + "State";
-                    replacements.put(variable, helper.body().declare(uniqueName(usedLocalNames, base), replacements.get(variable)));
+                    replacements.put(variable, helper.body().declare(stateName(localNames, variable), replacements.get(variable)));
                 }
             }
             // The chunk keeps the original body's scope, so its declarations stay valid.
@@ -1508,7 +1507,12 @@ final class StatementPlanner
                     .build());
         }
 
-        private Optional<Statement> extractRegion(MethodDefinition.Model method, List<Statement> region, Optional<Variable> output)
+        private Optional<Statement> extractRegion(
+                MethodDefinition.Model method,
+                List<Statement> source,
+                int regionStart,
+                List<Statement> region,
+                Optional<Variable> output)
         {
             LinkedHashSet<LocalValue> locals = new LinkedHashSet<>();
             Statement firstOutputMention = null;
@@ -1523,6 +1527,15 @@ final class StatementPlanner
             boolean initializesOutput = firstOutputMention != null && initializesOutput(firstOutputMention, output.orElseThrow());
             if (initializesOutput) {
                 locals.remove(output.orElseThrow());
+            }
+            else if (output.isPresent()) {
+                Variable outputVariable = output.orElseThrow();
+                // Passing an uninitialized local into the helper would read an unassigned slot when
+                // the region only writes it conditionally (for example in one arm of an inline if).
+                if (hasUninitializedDeclaration(method.body(), outputVariable) &&
+                        !isDefinitelyAssignedBefore(method.body(), source, regionStart, outputVariable)) {
+                    return Optional.empty();
+                }
             }
             Optional<Variable> receiver = hiddenReceiver(method, locals);
             if (hasUnsupportedOwnerLocal(locals, receiver) || output.map(Variable::type).filter(this::referencesOwner).isPresent()) {
@@ -1669,6 +1682,19 @@ final class StatementPlanner
                     .map(value -> value.invokeSpecial(owner, methodName, helper.methodType(), arguments))
                     .orElseGet(() -> BytecodeExpressions.invokeStatic(owner, methodName, helper.methodType(), arguments));
             return Optional.of(new Statements.Expression(output.map(variable -> variable.set(call)).orElse(call)));
+        }
+
+        private static boolean isDefinitelyAssignedBefore(CodeBlock body, List<Statement> source, int regionStart, Variable variable)
+        {
+            if (containsRawJump(body)) {
+                return false;
+            }
+            for (int index = 0; index < regionStart; index++) {
+                if (firstAccess(source.get(index), variable) == FirstAccess.WRITE) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private Optional<Variable> hiddenReceiver(MethodDefinition.Model method, Set<? extends LocalValue> locals)
@@ -2223,12 +2249,7 @@ final class StatementPlanner
 
     private static boolean initializesOutput(Statement statement, Variable output)
     {
-        if (!(statement instanceof Statements.Expression(CoreExpression core)) ||
-                !(core.node() instanceof ExpressionNode.SetVariable set) ||
-                different(set.variable(), output)) {
-            return false;
-        }
-        return ExpressionPlanner.locals(set.value()).stream().noneMatch(local -> same(local, output));
+        return firstAccess(statement, output) == FirstAccess.WRITE;
     }
 
     private static boolean hasInitializer(CodeBlock body, Variable variable)
@@ -2371,7 +2392,8 @@ final class StatementPlanner
 
     private static String stateName(Map<String, Integer> names, Variable variable)
     {
-        String base = sanitize(variable.name()) + "State";
+        String sanitized = sanitize(variable.name());
+        String base = sanitized.endsWith("State") ? sanitized : sanitized + "State";
         int occurrence = names.merge(base, 1, Integer::sum);
         return occurrence == 1 ? base : base + occurrence;
     }
