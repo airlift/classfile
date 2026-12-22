@@ -710,8 +710,9 @@ Automatic splitting does not make every possible classfile valid. Important reta
 limits are:
 
 - method parameters are not packed to evade the JVM parameter-slot limit;
-- a statement region with several live outputs is not automatically converted into
-  a state carrier;
+- a general statement region with several live outputs is not automatically converted
+  into a state carrier (multi-output `if/else` trees inside hoistable loops are the
+  exception, using loop-hoisted 1-element typed array carriers);
 - complex exception regions, loops, non-local control transfers, receiver-sensitive
   constructor code, and caller-sensitive operations may pin a region in the middle of
   a method, although in ordinary methods a continuation can move a whole loop or

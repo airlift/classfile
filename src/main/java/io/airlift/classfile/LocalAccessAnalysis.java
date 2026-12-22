@@ -30,6 +30,8 @@ import static java.util.Objects.requireNonNull;
 // incoming-value checks in single-variable or batched multi-variable passes over an AST.
 final class LocalAccessAnalysis
 {
+    private static final int[] EMPTY_INTS = new int[0];
+
     // Abrupt-aware summary of how a statement or block accesses a variable's incoming value:
     // NONE   - completes normally on at least one path without reading or definitely writing it
     // READ   - may read the incoming value before writing it on some path
@@ -217,6 +219,45 @@ final class LocalAccessAnalysis
         if (topLevelDeclarationId >= 0) {
             live.clear(topLevelDeclarationId);
         }
+    }
+
+    // Returns the subset of candidate local IDs written by statement on every continuing path.
+    static int[] definitelyAssigned(
+            Statement statement,
+            int[] candidateIds,
+            int candidateCount,
+            LocalValue[] outerLocals)
+    {
+        if (candidateCount == 0) {
+            return EMPTY_INTS;
+        }
+        if (candidateCount == 1) {
+            byte access = access(statement, (Variable) outerLocals[candidateIds[0]]);
+            return (access == WRITE || access == ABRUPT) ? new int[] {candidateIds[0]} : EMPTY_INTS;
+        }
+        IdentityHashMap<Variable, Integer> varIds = new IdentityHashMap<>(candidateCount * 2);
+        for (int index = 0; index < candidateCount; index++) {
+            varIds.put((Variable) outerLocals[candidateIds[index]], index);
+        }
+        byte[] state = new byte[candidateCount];
+        analyzeStatement(statement, varIds, state);
+        int assignedCount = 0;
+        for (int index = 0; index < candidateCount; index++) {
+            if (state[index] == WRITE || state[index] == ABRUPT) {
+                assignedCount++;
+            }
+        }
+        if (assignedCount == 0) {
+            return EMPTY_INTS;
+        }
+        int[] result = new int[assignedCount];
+        int out = 0;
+        for (int index = 0; index < candidateCount; index++) {
+            if (state[index] == WRITE || state[index] == ABRUPT) {
+                result[out++] = candidateIds[index];
+            }
+        }
+        return result;
     }
 
     private static byte access(Statement statement, Variable variable)

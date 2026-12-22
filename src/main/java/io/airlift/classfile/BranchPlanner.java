@@ -14,14 +14,19 @@
 package io.airlift.classfile;
 
 import java.lang.constant.ClassDesc;
+import java.lang.constant.ConstantDescs;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
+import static io.airlift.classfile.HelperNames.sanitize;
 import static io.airlift.classfile.Identity.different;
 import static io.airlift.classfile.Identity.same;
 import static io.airlift.classfile.LocalAccessAnalysis.liveAtStart;
@@ -34,17 +39,27 @@ import static io.airlift.classfile.StatementPlanner.callThenReturn;
 import static io.airlift.classfile.StatementPlanner.collectDeclarations;
 import static io.airlift.classfile.StatementPlanner.collectWrittenVariables;
 import static io.airlift.classfile.StatementPlanner.containsRawJump;
+import static io.airlift.classfile.StatementPlanner.containsReturn;
 import static io.airlift.classfile.StatementPlanner.endsAbruptly;
+import static io.airlift.classfile.StatementPlanner.hasOversizedBranchStatement;
 import static io.airlift.classfile.StatementPlanner.isExtractableBranch;
 import static io.airlift.classfile.StatementPlanner.isExtractableBranchBlock;
+import static io.airlift.classfile.StatementPlanner.isExtractableBranchStatement;
+import static io.airlift.classfile.StatementPlanner.isInlineableTail;
 import static java.lang.constant.ConstantDescs.CD_boolean;
 import static java.lang.constant.ConstantDescs.CD_void;
 import static java.util.Objects.requireNonNull;
 
-// Splits oversized single-output and returning if/else trees and flat else-if chains across helper methods.
+// Splits oversized if/else trees and flat else-if chains across helper methods.
+//
+// Top-level multi-output and mixed-return trees leverage an inlineable abrupt suffix (either tiny
+// statements or a direct $tail$ continuation call emitted by StatementPlanner.extractTailContinuations).
+// Normally completing multi-output trees inside hoistable loops without raw jumps keep one primary
+// output as the helper return value and hoist 1-element typed out-array carriers outside the loop.
 final class BranchPlanner
 {
     private final StatementPlanner.Planner planner;
+    private int nextOutCarrier;
 
     BranchPlanner(StatementPlanner.Planner planner)
     {
@@ -66,8 +81,8 @@ final class BranchPlanner
         return extractBranches(method, body, context);
     }
 
-    // Walks straight-line blocks forward, tracking outer declarations and definite assignments
-    // in place without per-statement set copies.
+    // Walks straight-line blocks and loop bodies forward, tracking outer declarations and
+    // definite assignments in place without per-statement set copies.
     private CodeBlock extractBranches(MethodDefinition.Model method, CodeBlock block, BranchContext context)
     {
         if (ExpressionPlanner.estimate(block) <= context.triggerBudget() ||
@@ -75,6 +90,7 @@ final class BranchPlanner
             return block;
         }
         List<Statement> source = block.statements();
+        int loopBudget = Math.min(context.triggerBudget(), planner.regionBudget());
         HashSet<Variable> blockDeclared = new HashSet<>(context.declaredOuter());
         HashSet<Variable> blockAssigned = new HashSet<>(context.assignedBefore());
         boolean changed = false;
@@ -88,17 +104,94 @@ final class BranchPlanner
                         break;
                     }
                     BranchContext statementContext = statementContext(source, index, context, blockDeclared, blockAssigned);
-                    CodeBlock rewritten = extractBranches(method, nested, statementContext);
+                    CodeBlock rewritten = extractBranches(method, nested, statementContext.withoutTail());
                     statements.add(rewritten);
                     changed |= different(rewritten, nested);
                 }
+                case ForLoop loop -> changed |= extractLoopStatement(
+                        method,
+                        block.scope(),
+                        loopBudget,
+                        loop,
+                        loop.body(),
+                        loop.initializer().statements(),
+                        List.of(loop.update(), loop.condition(), loop.body()),
+                        source,
+                        index,
+                        context,
+                        blockDeclared,
+                        blockAssigned,
+                        statements,
+                        body -> loop.rewrite(loop.initializer(), loop.condition(), loop.update(), body));
+                case WhileLoop loop -> changed |= extractLoopStatement(
+                        method,
+                        block.scope(),
+                        loopBudget,
+                        loop,
+                        loop.body(),
+                        List.of(),
+                        List.of(loop.condition(), loop.body()),
+                        source,
+                        index,
+                        context,
+                        blockDeclared,
+                        blockAssigned,
+                        statements,
+                        body -> loop.rewrite(loop.condition(), body));
+                case DoWhileLoop loop -> changed |= extractLoopStatement(
+                        method,
+                        block.scope(),
+                        loopBudget,
+                        loop,
+                        loop.body(),
+                        List.of(),
+                        List.of(loop.condition(), loop.body()),
+                        source,
+                        index,
+                        context,
+                        blockDeclared,
+                        blockAssigned,
+                        statements,
+                        body -> loop.rewrite(loop.condition(), body));
                 case IfStatement ifStatement -> {
                     if (ExpressionPlanner.estimate(ifStatement) <= context.triggerBudget()) {
                         statements.add(ifStatement);
                         break;
                     }
-                    BranchContext statementContext = statementContext(source, index, context, blockDeclared, blockAssigned);
-                    Statement rewritten = splitIfStatement(method, ifStatement, statementContext);
+                    List<Statement> localRemaining = index + 1 < source.size() ? source.subList(index + 1, source.size()) : List.of();
+                    List<Statement> nextLiveAfter = combineLiveAfter(localRemaining, context.liveAfter());
+                    BranchContext statementContext = context.withBlockState(nextLiveAfter, blockDeclared, blockAssigned);
+                    // Multi-output or mixed-return top-level trees inline a tiny abrupt suffix or a
+                    // direct $tail$ call produced by extractTailContinuations with zero allocations.
+                    if (context.tailEligible() &&
+                            !localRemaining.isEmpty() &&
+                            !endsAbruptly(ifStatement) &&
+                            isExtractableBranchStatement(ifStatement, true) &&
+                            !isUnsupportedHiddenType(method.returnType()) &&
+                            (containsReturn(ifStatement) || hasAtLeastTwoLiveOuterWrites(ifStatement, nextLiveAfter, context.liveAfterBody())) &&
+                            isInlineableTail(localRemaining)) {
+                        Optional<List<Statement>> tailed = splitWithInlineTail(method, ifStatement, localRemaining, statementContext);
+                        if (tailed.isPresent()) {
+                            statements.addAll(tailed.orElseThrow());
+                            return block.withStatements(statements);
+                        }
+                    }
+                    // Out-array carriers are limited to hoistable loops so allocation stays O(1) per carrier per call.
+                    if (planner.allowLoopCarriers() &&
+                            !endsAbruptly(ifStatement) &&
+                            context.hoistSink().isPresent() &&
+                            isExtractableBranchStatement(ifStatement, false)) {
+                        Set<Variable> ifLiveWrites = liveOuterWrites(ifStatement, nextLiveAfter, context.liveAfterBody());
+                        if (ifLiveWrites.size() >= 2) {
+                            Optional<List<Statement>> carried = splitMultiOutputWithCarriers(method, ifStatement, ifLiveWrites, statementContext);
+                            if (carried.isPresent()) {
+                                statements.addAll(carried.orElseThrow());
+                                changed = true;
+                                break;
+                            }
+                        }
+                    }
+                    Statement rewritten = splitIfStatement(method, ifStatement, statementContext, Optional.empty());
                     statements.add(rewritten);
                     changed |= different(rewritten, statement);
                 }
@@ -110,9 +203,6 @@ final class BranchPlanner
                      Statements.Comment _,
                      Statements.Jump _,
                      Statements.LabelBinding _,
-                     ForLoop _,
-                     WhileLoop _,
-                     DoWhileLoop _,
                      LoopJump _,
                      SwitchStatement _,
                      TryCatch _ -> statements.add(statement);
@@ -130,8 +220,177 @@ final class BranchPlanner
             Set<Variable> blockAssigned)
     {
         List<Statement> localRemaining = index + 1 < source.size() ? source.subList(index + 1, source.size()) : List.of();
-        List<Statement> nextLiveAfter = combineLiveAfter(localRemaining, context.liveAfter());
-        return context.withBlockState(nextLiveAfter, blockDeclared, blockAssigned);
+        return context.withBlockState(combineLiveAfter(localRemaining, context.liveAfter()), blockDeclared, blockAssigned);
+    }
+
+    // Appends an already-inlineable abrupt suffix (tiny statements or a direct $tail$ call) to
+    // branches of a multi-output or mixed-return if statement, sharing depth fairly across any
+    // downstream pending helpers reachable through the tail call.
+    private Optional<List<Statement>> splitWithInlineTail(
+            MethodDefinition.Model method,
+            IfStatement ifStatement,
+            List<Statement> tailSuffix,
+            BranchContext context)
+    {
+        CodeBlock tailCallBlock = CodeBlock.block(tailSuffix.toArray(Statement[]::new));
+        int tailCallHeight = planner.maxGeneratedCallDepth(tailCallBlock);
+        int hardBranchBudget = context.hardDepthWithTail(tailCallHeight);
+        if (hardBranchBudget <= 0) {
+            return Optional.empty();
+        }
+        int downstreamPending = planner.downstreamPendingCount(tailCallBlock);
+        int softBranchBudget = downstreamPending == 0
+                ? Math.min(hardBranchBudget, Math.max(0, context.softDepth() - tailCallHeight))
+                : Math.max(1, hardBranchBudget / (1 + downstreamPending));
+
+        int branchMark = planner.helperCount();
+        BranchContext tailContext = context.forTail(tailSuffix, tailCallHeight, softBranchBudget);
+        Statement rewrittenIf = splitIfStatement(method, ifStatement, tailContext, Optional.of(tailCallBlock));
+        if (planner.helperCount() == branchMark) {
+            return Optional.empty();
+        }
+        if (endsAbruptly(rewrittenIf)) {
+            return Optional.of(List.of(rewrittenIf));
+        }
+        ArrayList<Statement> combined = new ArrayList<>(1 + tailCallBlock.statements().size());
+        combined.add(rewrittenIf);
+        combined.addAll(tailCallBlock.statements());
+        return Optional.of(combined);
+    }
+
+    // Keeps one primary live output as the helper return value and demotes additional live
+    // outputs into 1-element typed array carriers hoisted outside the enclosing loop.
+    private Optional<List<Statement>> splitMultiOutputWithCarriers(
+            MethodDefinition.Model method,
+            IfStatement ifStatement,
+            Set<Variable> ifLiveWrites,
+            BranchContext context)
+    {
+        HoistSink hoistSink = context.hoistSink().orElseThrow();
+        Optional<Variable> primaryOutput = ifLiveWrites.stream()
+                .filter(variable -> !isUnsupportedHiddenType(variable.type()))
+                .filter(variable -> !variable.type().equals(ConstantDescs.CD_boolean))
+                .findFirst()
+                .or(() -> ifLiveWrites.stream()
+                        .filter(variable -> !isUnsupportedHiddenType(variable.type()))
+                        .findFirst());
+
+        LinkedHashMap<Variable, Variable> carriers = new LinkedHashMap<>();
+        LinkedHashMap<Variable, Boolean> overwrites = new LinkedHashMap<>();
+        for (Variable variable : ifLiveWrites) {
+            if (primaryOutput.filter(primary -> same(primary, variable)).isPresent()) {
+                continue;
+            }
+            boolean variableOverwrites = writesOrExitsBeforeRead(ifStatement, variable);
+            if (!variableOverwrites && !context.assignedBefore().contains(variable)) {
+                return Optional.empty();
+            }
+            ClassDesc carrierType = variable.type().isPrimitive()
+                    ? variable.type().arrayType()
+                    : ConstantDescs.CD_Object.arrayType();
+            Variable carrier = new Variable(sanitize(variable.name()) + "$out$" + ++nextOutCarrier, carrierType, hoistSink.scope());
+            carriers.put(variable, carrier);
+            overwrites.put(variable, variableOverwrites);
+        }
+
+        int originalEstimate = ExpressionPlanner.estimate(ifStatement);
+        IfStatement rewrittenIf = rewriteOutCarriers(ifStatement, carriers);
+        HashSet<Variable> splitDeclared = new HashSet<>(context.declaredOuter());
+        splitDeclared.addAll(carriers.values());
+        HashSet<Variable> splitAssigned = new HashSet<>(context.assignedBefore());
+        splitAssigned.addAll(carriers.values());
+
+        int helperMark = planner.helperCount();
+        Statement splitIf = splitIfStatement(
+                method,
+                rewrittenIf,
+                context.withoutTail(splitDeclared, splitAssigned),
+                Optional.empty());
+        int createdHelpers = planner.helperCount() - helperMark;
+        if (createdHelpers == 0) {
+            return Optional.empty();
+        }
+        // If carrier rewriting moved a single monolithic arm into one helper that cannot split
+        // further and is at least as large as the original if, drop carriers to avoid code bloat.
+        if (createdHelpers == 1) {
+            CodeBlock helperBody = planner.helperBody(helperMark);
+            if (!hasOversizedBranchStatement(helperBody, planner.regionBudget()) &&
+                    ExpressionPlanner.estimate(helperBody) >= originalEstimate) {
+                planner.rollBack(helperMark);
+                return Optional.empty();
+            }
+        }
+
+        planner.markUsedLoopCarriers();
+        for (Variable carrier : carriers.values()) {
+            hoistSink.declarations().add(new Statements.InitializedDeclaration(carrier, BytecodeExpressions.newArray(carrier.type(), 1)));
+        }
+        ArrayList<Statement> replacement = new ArrayList<>();
+        for (Map.Entry<Variable, Variable> entry : carriers.entrySet()) {
+            Variable variable = entry.getKey();
+            if (!overwrites.get(variable)) {
+                replacement.add(new Statements.Expression(entry.getValue().setElement(0, variable)));
+            }
+        }
+        replacement.add(splitIf);
+        for (Map.Entry<Variable, Variable> entry : carriers.entrySet()) {
+            Variable variable = entry.getKey();
+            replacement.add(new Statements.Expression(variable.set(readCarrier(entry.getValue(), variable.type()))));
+        }
+        return Optional.of(replacement);
+    }
+
+    // Rewrites oversized if/else trees inside a loop body, enabling loop-hoisted out-array
+    // carriers when the method has no raw jumps.
+    private boolean extractLoopStatement(
+            MethodDefinition.Model method,
+            Object blockScope,
+            int loopBudget,
+            Statement loop,
+            CodeBlock loopBody,
+            List<Statement> initializerStatements,
+            List<Statement> nextIteration,
+            List<Statement> source,
+            int index,
+            BranchContext context,
+            Set<Variable> blockDeclared,
+            Set<Variable> blockAssigned,
+            List<Statement> statements,
+            Function<CodeBlock, Statement> rebuildLoop)
+    {
+        if (ExpressionPlanner.estimate(loopBody) <= loopBudget) {
+            statements.add(loop);
+            return false;
+        }
+        BranchContext statementContext = statementContext(source, index, context, blockDeclared, blockAssigned);
+        Set<Variable> loopDeclared = statementContext.declaredOuter();
+        Set<Variable> loopAssigned = statementContext.assignedBefore();
+        if (!initializerStatements.isEmpty()) {
+            HashSet<Variable> declared = new HashSet<>(loopDeclared);
+            HashSet<Variable> assigned = new HashSet<>(loopAssigned);
+            for (Statement initStatement : initializerStatements) {
+                recordAssignments(initStatement, declared, assigned, statementContext.hasRawJumps());
+            }
+            loopDeclared = declared;
+            loopAssigned = assigned;
+        }
+        List<LocalValue> loopLiveAfterBody = loopLiveAfterBody(
+                statementContext.declaredOuter(),
+                loopDeclared,
+                statementContext.liveAfter(),
+                statementContext.liveAfterBody(),
+                nextIteration);
+        Optional<HoistSink> activeSink = statementContext.hasRawJumps()
+                ? Optional.empty()
+                : Optional.of(statementContext.hoistSink().orElseGet(() -> new HoistSink(blockScope, new ArrayList<>())));
+        boolean ownsSink = statementContext.hoistSink().isEmpty() && activeSink.isPresent();
+        BranchContext loopContext = statementContext.forLoop(loopBudget, loopLiveAfterBody, loopDeclared, loopAssigned, activeSink);
+        CodeBlock rewrittenBody = extractBranches(method, loopBody, loopContext);
+        Statement rewrittenLoop = rebuildLoop.apply(rewrittenBody);
+        List<Statement> hoisted = ownsSink ? activeSink.orElseThrow().declarations() : List.of();
+        statements.addAll(hoisted);
+        statements.add(rewrittenLoop);
+        return !hoisted.isEmpty() || different(rewrittenLoop, loop);
     }
 
     // Flattens an oversized if/else-if chain, shrinks individually large branches first, and
@@ -139,7 +398,8 @@ final class BranchPlanner
     private Statement splitIfStatement(
             MethodDefinition.Model method,
             IfStatement ifStatement,
-            BranchContext context)
+            BranchContext context,
+            Optional<CodeBlock> tailContinuation)
     {
         if (context.hardDepth() <= 0) {
             return ifStatement;
@@ -155,14 +415,15 @@ final class BranchPlanner
         CodeBlock[] rewrittenTrues = new CodeBlock[clauseCount];
         boolean[] armAttempted = new boolean[clauseCount];
         boolean branchesChanged = false;
+        BranchContext nestedContext = context.withoutTail();
         for (int index = 0; index < clauseCount; index++) {
             CodeBlock branch = clauses.get(index).ifTrue();
             int branchEstimate = ExpressionPlanner.estimate(branch);
             CodeBlock rewritten = branch;
             if (branchEstimate > branchBudget || (singleClauseWithoutElse && branchEstimate > TINY_BRANCH_ESTIMATE)) {
                 armAttempted[index] = true;
-                rewritten = extractBranch(method, branch, context, true)
-                        .orElseGet(() -> extractBranches(method, branch, context));
+                rewritten = extractBranch(method, branch, context, true, tailContinuation)
+                        .orElseGet(() -> extractBranches(method, branch, nestedContext));
             }
             rewrittenTrues[index] = rewritten;
             branchesChanged |= different(rewritten, branch);
@@ -170,13 +431,13 @@ final class BranchPlanner
         CodeBlock rewrittenElse = originalElse;
         ElseStatus elseStatus = ElseStatus.UNTRIED;
         if (!originalElse.isEmpty() && ExpressionPlanner.estimate(originalElse) > branchBudget) {
-            Optional<CodeBlock> extractedElse = extractBranch(method, originalElse, context, true);
+            Optional<CodeBlock> extractedElse = extractBranch(method, originalElse, context, true, tailContinuation);
             if (extractedElse.isPresent()) {
                 rewrittenElse = extractedElse.orElseThrow();
                 elseStatus = ElseStatus.EXTRACTED;
             }
             else {
-                rewrittenElse = extractBranches(method, originalElse, context);
+                rewrittenElse = extractBranches(method, originalElse, nestedContext);
                 elseStatus = ElseStatus.FAILED;
             }
             branchesChanged |= different(rewrittenElse, originalElse);
@@ -206,13 +467,21 @@ final class BranchPlanner
                     armAttempted,
                     elseStatus,
                     itemEstimates,
-                    context);
+                    context,
+                    tailContinuation);
             if (chunked.isPresent()) {
                 return chunked.orElseThrow();
             }
-            branchesChanged |= shrinkInlineBranches(method, rewrittenTrues, armAttempted, 0, clauseCount, context);
+            branchesChanged |= shrinkInlineBranches(
+                    method,
+                    rewrittenTrues,
+                    armAttempted,
+                    0,
+                    clauseCount,
+                    context,
+                    tailContinuation);
             if (elseStatus == ElseStatus.UNTRIED && !rewrittenElse.isEmpty() && ExpressionPlanner.estimate(rewrittenElse) > TINY_BRANCH_ESTIMATE) {
-                Optional<CodeBlock> shrunkElse = extractBranch(method, rewrittenElse, context, true);
+                Optional<CodeBlock> shrunkElse = extractBranch(method, rewrittenElse, context, true, tailContinuation);
                 if (shrunkElse.isPresent()) {
                     rewrittenElse = shrunkElse.orElseThrow();
                     branchesChanged = true;
@@ -236,17 +505,19 @@ final class BranchPlanner
             boolean[] armAttempted,
             ElseStatus elseStatus,
             int[] itemEstimates,
-            BranchContext context)
+            BranchContext context,
+            Optional<CodeBlock> tailContinuation)
     {
         int maxArmDepth = planner.maxGeneratedCallDepth(rewrittenElse);
         for (CodeBlock arm : rewrittenTrues) {
             maxArmDepth = Math.max(maxArmDepth, planner.maxGeneratedCallDepth(arm));
         }
-        int hardMaxChunks = context.hardDepth() - maxArmDepth;
+        int extraArmDepth = Math.max(0, maxArmDepth - context.tailCallHeight());
+        int hardMaxChunks = context.hardDepth() - extraArmDepth;
         if (hardMaxChunks <= 0) {
             return Optional.empty();
         }
-        int remainingSoftChunks = context.softDepth() - maxArmDepth;
+        int remainingSoftChunks = context.softDepth() - extraArmDepth;
         if (remainingSoftChunks <= 0) {
             long remainingEstimate = 0;
             for (int estimate : itemEstimates) {
@@ -262,7 +533,7 @@ final class BranchPlanner
             partition = planner.partitionWithCoarsening(itemEstimates, hardMaxChunks + 1);
         }
         if (partition.exceededLimit()) {
-            if (context.continuationDepth() == 0 && maxArmDepth == 0 && hardMaxChunks == MAX_GENERATED_CALL_DEPTH) {
+            if (context.continuationDepth() == 0 && maxArmDepth == 0 && context.tailCallHeight() == 0 && hardMaxChunks == MAX_GENERATED_CALL_DEPTH) {
                 throw StatementPlanner.continuationDepthException(method, partition.desiredPartitions() - 1);
             }
             return Optional.empty();
@@ -287,7 +558,7 @@ final class BranchPlanner
                     case EXTRACTED -> {}
                     case FAILED -> tailClean = false;
                     case UNTRIED -> {
-                        Optional<CodeBlock> extracted = extractBranch(method, rewrittenElse, context, false);
+                        Optional<CodeBlock> extracted = extractBranch(method, rewrittenElse, context, false, tailContinuation);
                         if (extracted.isPresent()) {
                             continuation = extracted.orElseThrow();
                             extractedAny = true;
@@ -302,7 +573,7 @@ final class BranchPlanner
             int clauseEnd = Math.min(end, clauseCount);
             if (tailClean) {
                 CodeBlock chunkBody = CodeBlock.block(rebuildIfChain(clauses, rewrittenTrues, start, clauseEnd, continuation));
-                Optional<BranchPlan> plan = planBranch(method, chunkBody, context);
+                Optional<BranchPlan> plan = planBranch(method, chunkBody, context, tailContinuation);
                 if (plan.isPresent()) {
                     continuation = emitBranchHelper(method, plan.orElseThrow(), false, 0);
                     extractedAny = true;
@@ -317,7 +588,7 @@ final class BranchPlanner
                 while (lo < hi) {
                     int mid = (lo + hi) >>> 1;
                     CodeBlock suffixBody = CodeBlock.block(rebuildIfChain(clauses, rewrittenTrues, mid, clauseEnd, continuation));
-                    Optional<BranchPlan> candidatePlan = planBranch(method, suffixBody, context);
+                    Optional<BranchPlan> candidatePlan = planBranch(method, suffixBody, context, tailContinuation);
                     if (candidatePlan.isPresent()) {
                         trailingPlan = candidatePlan.orElseThrow();
                         split = mid;
@@ -335,7 +606,7 @@ final class BranchPlanner
                     split = clauseEnd;
                 }
 
-                if (split - start >= 3) {
+                if (tailContinuation.isEmpty() && split - start >= 3) {
                     CodeBlock blockerChain = CodeBlock.block(rebuildIfChain(clauses, rewrittenTrues, split - 1, split, continuation));
                     Optional<PrefixChunk> prefixed = extractPrefixChunk(
                             method,
@@ -346,7 +617,7 @@ final class BranchPlanner
                             blockerChain,
                             context);
                     if (prefixed.isPresent()) {
-                        CodeBlock remainder = shrinkInlineBranches(method, rewrittenTrues, armAttempted, split - 1, split, context)
+                        CodeBlock remainder = shrinkInlineBranches(method, rewrittenTrues, armAttempted, split - 1, split, context, tailContinuation)
                                 ? CodeBlock.block(rebuildIfChain(clauses, rewrittenTrues, split - 1, split, continuation))
                                 : blockerChain;
                         continuation = prefixed.orElseThrow().wrap(remainder);
@@ -355,19 +626,35 @@ final class BranchPlanner
                         continue;
                     }
                 }
-                extractedAny |= shrinkInlineBranches(method, rewrittenTrues, armAttempted, start, split, context);
+                extractedAny |= shrinkInlineBranches(
+                        method,
+                        rewrittenTrues,
+                        armAttempted,
+                        start,
+                        split,
+                        context,
+                        tailContinuation);
                 continuation = CodeBlock.block(rebuildIfChain(clauses, rewrittenTrues, start, split, continuation));
                 tailClean = false;
                 continue;
             }
 
-            Optional<PrefixChunk> prefixed = extractPrefixChunk(method, clauses, rewrittenTrues, start, clauseEnd, continuation, context);
+            Optional<PrefixChunk> prefixed = tailContinuation.isEmpty()
+                    ? extractPrefixChunk(method, clauses, rewrittenTrues, start, clauseEnd, continuation, context)
+                    : Optional.empty();
             if (prefixed.isPresent()) {
                 continuation = prefixed.orElseThrow().wrap(continuation);
                 extractedAny = true;
             }
             else {
-                extractedAny |= shrinkInlineBranches(method, rewrittenTrues, armAttempted, start, clauseEnd, context);
+                extractedAny |= shrinkInlineBranches(
+                        method,
+                        rewrittenTrues,
+                        armAttempted,
+                        start,
+                        clauseEnd,
+                        context,
+                        tailContinuation);
                 continuation = CodeBlock.block(rebuildIfChain(clauses, rewrittenTrues, start, clauseEnd, continuation));
             }
         }
@@ -376,7 +663,14 @@ final class BranchPlanner
         if (!tailClean) {
             IfStatement preliminary = rebuildIfChain(clauses, rewrittenTrues, 0, headEnd, continuation);
             if (ExpressionPlanner.estimate(preliminary) > planner.regionBudget()) {
-                extractedAny |= shrinkInlineBranches(method, rewrittenTrues, armAttempted, 0, headEnd, context);
+                extractedAny |= shrinkInlineBranches(
+                        method,
+                        rewrittenTrues,
+                        armAttempted,
+                        0,
+                        headEnd,
+                        context,
+                        tailContinuation);
             }
         }
         if (!extractedAny) {
@@ -391,7 +685,8 @@ final class BranchPlanner
             boolean[] armAttempted,
             int start,
             int end,
-            BranchContext context)
+            BranchContext context,
+            Optional<CodeBlock> tailContinuation)
     {
         boolean changed = false;
         for (int index = start; index < end; index++) {
@@ -403,7 +698,7 @@ final class BranchPlanner
                 continue;
             }
             armAttempted[index] = true;
-            Optional<CodeBlock> rewritten = extractBranch(method, branch, context, true);
+            Optional<CodeBlock> rewritten = extractBranch(method, branch, context, true, tailContinuation);
             if (rewritten.isPresent()) {
                 rewrittenTrues[index] = rewritten.orElseThrow();
                 changed = true;
@@ -467,12 +762,12 @@ final class BranchPlanner
         // never reach the caller at all.
         if (!conditionWrites.isEmpty()) {
             List<Statement> liveAfterConditions = combineLiveAfter(remaining.statements(), context.liveAfter());
-            if (!liveAtStart(liveAfterConditions, List.of(), conditionWrites, 1).isEmpty()) {
+            if (!liveAtStart(liveAfterConditions, context.liveAfterBody(), conditionWrites, 1).isEmpty()) {
                 return Optional.empty();
             }
         }
         if (!normalArmWrites.isEmpty() &&
-                !liveAtStart(context.liveAfter(), List.of(), normalArmWrites, 1).isEmpty()) {
+                !liveAtStart(context.liveAfter(), context.liveAfterBody(), normalArmWrites, 1).isEmpty()) {
             return Optional.empty();
         }
 
@@ -536,33 +831,44 @@ final class BranchPlanner
         return rest.withStatements(statements);
     }
 
-    // Extracts a single eligible branch block into a helper when it ends abruptly or modifies
-    // at most one live outer local.
+    // Extracts a single eligible branch block (optionally followed by tailContinuation) into a
+    // helper when it ends abruptly or modifies at most one live outer local.
     private Optional<CodeBlock> extractBranch(
             MethodDefinition.Model method,
             CodeBlock branch,
             BranchContext context,
-            boolean planRecursively)
+            boolean planRecursively,
+            Optional<CodeBlock> tailContinuation)
     {
-        return planBranch(method, branch, context)
+        return planBranch(method, branch, context, tailContinuation)
                 .map(plan -> emitBranchHelper(method, plan, planRecursively, context.softDepth()));
     }
 
     private Optional<BranchPlan> planBranch(
             MethodDefinition.Model method,
             CodeBlock branch,
-            BranchContext context)
+            BranchContext context,
+            Optional<CodeBlock> tailContinuation)
     {
         if (branch.isEmpty()) {
             return Optional.empty();
         }
 
-        boolean abrupt = endsAbruptly(branch);
-        if (context.continuationDepth() + 1 + planner.maxGeneratedCallDepth(branch) > MAX_GENERATED_CALL_DEPTH) {
+        boolean alreadyAbrupt = endsAbruptly(branch);
+        boolean appendsTail = !alreadyAbrupt && tailContinuation.isPresent();
+        boolean abrupt = alreadyAbrupt || tailContinuation.isPresent();
+        CodeBlock effectiveBranch = appendsTail
+                ? appendBlock(branch, tailContinuation.orElseThrow())
+                : branch;
+        int childDepth = planner.maxGeneratedCallDepth(effectiveBranch);
+        if (appendsTail) {
+            childDepth = Math.max(childDepth, context.tailCallHeight());
+        }
+        if (context.continuationDepth() + 1 + childDepth > MAX_GENERATED_CALL_DEPTH) {
             return Optional.empty();
         }
 
-        if (!isExtractableBranchBlock(branch, abrupt)) {
+        if (!isExtractableBranchBlock(effectiveBranch, abrupt)) {
             return Optional.empty();
         }
         if (abrupt && isUnsupportedHiddenType(method.returnType())) {
@@ -570,14 +876,14 @@ final class BranchPlanner
         }
 
         LinkedHashSet<Variable> declarations = new LinkedHashSet<>();
-        collectDeclarations(branch, declarations);
+        collectDeclarations(effectiveBranch, declarations);
         LinkedHashSet<Variable> writes = new LinkedHashSet<>();
-        collectWrittenVariables(branch, writes);
+        collectWrittenVariables(effectiveBranch, writes);
         writes.removeAll(declarations);
 
         Optional<Variable> output = Optional.empty();
         if (!abrupt && !writes.isEmpty()) {
-            Set<Variable> liveWrites = liveAtStart(context.liveAfter(), List.of(), writes, 2);
+            Set<Variable> liveWrites = liveAtStart(context.liveAfter(), context.liveAfterBody(), writes, 2);
             if (liveWrites.size() > 1) {
                 return Optional.empty();
             }
@@ -587,12 +893,12 @@ final class BranchPlanner
             }
         }
 
-        Optional<BranchLocals> branchLocals = analyzeBranchLocals(method, branch, declarations, writes, output, context);
+        Optional<BranchLocals> branchLocals = analyzeBranchLocals(method, effectiveBranch, declarations, writes, abrupt ? Optional.empty() : output, context);
         if (branchLocals.isEmpty()) {
             return Optional.empty();
         }
         BranchLocals resolved = branchLocals.orElseThrow();
-        return Optional.of(new BranchPlan(branch, abrupt, output, resolved.locals(), writes, resolved.redeclared(), resolved.receiver()));
+        return Optional.of(new BranchPlan(effectiveBranch, abrupt, output, resolved.locals(), writes, resolved.redeclared(), resolved.receiver()));
     }
 
     private Optional<BranchLocals> analyzeBranchLocals(
@@ -708,6 +1014,55 @@ final class BranchPlanner
         return combined;
     }
 
+    private static List<LocalValue> loopLiveAfterBody(
+            Set<Variable> outerDeclared,
+            Set<Variable> loopDeclared,
+            List<Statement> afterLoop,
+            List<? extends LocalValue> liveAfterOuter,
+            List<Statement> nextIteration)
+    {
+        LinkedHashSet<LocalValue> live = new LinkedHashSet<>(liveAfterOuter);
+        Set<Variable> liveAfterLoop = liveAtStart(afterLoop, liveAfterOuter, outerDeclared, Integer.MAX_VALUE);
+        Set<Variable> liveNextIteration = liveAtStart(nextIteration, List.of(), loopDeclared, Integer.MAX_VALUE);
+        for (Variable variable : loopDeclared) {
+            if (liveAfterLoop.contains(variable) || liveNextIteration.contains(variable)) {
+                live.add(variable);
+            }
+        }
+        return List.copyOf(live);
+    }
+
+    private static Set<Variable> liveOuterWrites(
+            Statement statement,
+            List<Statement> liveAfter,
+            List<? extends LocalValue> liveAfterBody)
+    {
+        Set<Variable> writes = outerWrites(statement);
+        return liveAtStart(liveAfter, liveAfterBody, writes, Integer.MAX_VALUE);
+    }
+
+    private static boolean hasAtLeastTwoLiveOuterWrites(
+            Statement statement,
+            List<Statement> liveAfter,
+            List<? extends LocalValue> liveAfterBody)
+    {
+        Set<Variable> writes = outerWrites(statement);
+        if (writes.size() < 2) {
+            return false;
+        }
+        return liveAtStart(liveAfter, liveAfterBody, writes, 2).size() >= 2;
+    }
+
+    private static Set<Variable> outerWrites(Statement statement)
+    {
+        LinkedHashSet<Variable> declarations = new LinkedHashSet<>();
+        collectDeclarations(statement, declarations);
+        LinkedHashSet<Variable> writes = new LinkedHashSet<>();
+        collectWrittenVariables(statement, writes);
+        writes.removeAll(declarations);
+        return writes;
+    }
+
     private static void recordAssignments(
             Statement statement,
             Set<Variable> declaredOuter,
@@ -776,7 +1131,153 @@ final class BranchPlanner
     private static String baseSourceName(String methodName)
     {
         int branchSuffix = methodName.indexOf("$branches$");
-        return branchSuffix >= 0 ? methodName.substring(0, branchSuffix) : methodName;
+        int tailSuffix = methodName.indexOf("$tail$");
+        int cut = branchSuffix < 0 ? tailSuffix : (tailSuffix < 0 ? branchSuffix : Math.min(branchSuffix, tailSuffix));
+        return cut >= 0 ? methodName.substring(0, cut) : methodName;
+    }
+
+    private static CodeBlock appendBlock(CodeBlock branch, CodeBlock tail)
+    {
+        ArrayList<Statement> combined = new ArrayList<>(branch.statements().size() + tail.statements().size());
+        combined.addAll(branch.statements());
+        combined.addAll(tail.statements());
+        return branch.withStatements(combined);
+    }
+
+    private static BytecodeExpression readCarrier(Variable carrier, ClassDesc type)
+    {
+        BytecodeExpression element = carrier.getElement(0);
+        if (type.isPrimitive() || type.equals(ConstantDescs.CD_Object)) {
+            return element;
+        }
+        return element.cast(type);
+    }
+
+    private static BytecodeExpression incrementCarrier(Variable carrier, ClassDesc type)
+    {
+        BytecodeExpression incremented = carrier.getElement(0).add(BytecodeExpressions.constantInt(1));
+        if (!type.equals(ConstantDescs.CD_int)) {
+            incremented = incremented.cast(type);
+        }
+        return carrier.setElement(0, incremented);
+    }
+
+    private static IfStatement rewriteOutCarriers(IfStatement ifStatement, Map<Variable, Variable> carriers)
+    {
+        return IfStatement.rewriteChain(
+                ifStatement,
+                condition -> rewriteOutCarriersExpression(condition, carriers),
+                block -> rewriteOutCarriersBlock(block, carriers));
+    }
+
+    private static CodeBlock rewriteOutCarriersBlock(CodeBlock block, Map<Variable, Variable> carriers)
+    {
+        if (block.isEmpty()) {
+            return block;
+        }
+        ArrayList<Statement> statements = new ArrayList<>(block.statements().size());
+        boolean changed = false;
+        for (Statement statement : block.statements()) {
+            Statement rewritten = rewriteOutCarriersStatement(statement, carriers);
+            statements.add(rewritten);
+            changed |= different(rewritten, statement);
+        }
+        return changed ? block.withStatements(statements) : block;
+    }
+
+    private static Statement rewriteOutCarriersStatement(Statement statement, Map<Variable, Variable> carriers)
+    {
+        return switch (statement) {
+            case BytecodeExpression expression -> rewriteOutCarriersExpression(expression, carriers);
+            case Statements.Expression expression -> {
+                BytecodeExpression rewritten = rewriteOutCarriersExpression(expression.expression(), carriers);
+                yield same(rewritten, expression.expression()) ? expression : new Statements.Expression(rewritten);
+            }
+            case Statements.InitializedDeclaration declaration -> {
+                BytecodeExpression initializer = rewriteOutCarriersExpression(declaration.initializer(), carriers);
+                yield same(initializer, declaration.initializer()) ? declaration : new Statements.InitializedDeclaration(declaration.variable(), initializer);
+            }
+            case CodeBlock block -> rewriteOutCarriersBlock(block, carriers);
+            case IfStatement value -> rewriteOutCarriers(value, carriers);
+            case Statements.Declaration _,
+                 Statements.Comment _,
+                 DoWhileLoop _,
+                 ForLoop _,
+                 LoopJump _,
+                 SwitchStatement _,
+                 TryCatch _,
+                 WhileLoop _,
+                 Statements.ConstructorInvocation _,
+                 Statements.Jump _,
+                 Statements.LabelBinding _ -> statement;
+        };
+    }
+
+    private static BytecodeExpression rewriteOutCarriersExpression(BytecodeExpression expression, Map<Variable, Variable> carriers)
+    {
+        return switch (expression) {
+            case LocalValue local -> {
+                if (local instanceof Variable variable) {
+                    Variable carrier = carriers.get(variable);
+                    if (carrier != null) {
+                        yield readCarrier(carrier, variable.type());
+                    }
+                }
+                yield local;
+            }
+            case SyntheticExpression synthetic -> {
+                ExpressionPlan plan = requireNonNull(synthetic.expansion(ExpansionContext.INSTANCE), "synthetic expansion is null");
+                CodeBlock setup = rewriteOutCarriersBlock(plan.setup(), carriers);
+                BytecodeExpression value = rewriteOutCarriersExpression(plan.value(), carriers);
+                yield same(setup, plan.setup()) && same(value, plan.value())
+                        ? synthetic
+                        : new StatementPlanner.PlannedSyntheticExpression(synthetic.type(), setup, value, synthetic.toString());
+            }
+            case CoreExpression core -> {
+                if (!core.mayReferenceLocals()) {
+                    yield core;
+                }
+                yield switch (core.node()) {
+                    case ExpressionNode.SetVariable set -> {
+                        BytecodeExpression value = rewriteOutCarriersExpression(set.value(), carriers);
+                        Variable carrier = carriers.get(set.variable());
+                        if (carrier != null) {
+                            yield carrier.setElement(0, value);
+                        }
+                        yield same(value, set.value()) ? core : new CoreExpression(new ExpressionNode.SetVariable(set.type(), set.variable(), value));
+                    }
+                    case ExpressionNode.Increment increment -> {
+                        Variable carrier = carriers.get(increment.variable());
+                        yield carrier != null ? incrementCarrier(carrier, increment.variable().type()) : core;
+                    }
+                    case ExpressionNode.Constant _,
+                         ExpressionNode.Binary _,
+                         ExpressionNode.Unary _,
+                         ExpressionNode.Cast _,
+                         ExpressionNode.InstanceOf _,
+                         ExpressionNode.InlineIf _,
+                         ExpressionNode.ArrayLength _,
+                         ExpressionNode.ArrayGet _,
+                         ExpressionNode.ArraySet _,
+                         ExpressionNode.NewArray _,
+                         ExpressionNode.FieldGet _,
+                         ExpressionNode.FieldSet _,
+                         ExpressionNode.Invoke _,
+                         ExpressionNode.NewInstance _,
+                         ExpressionNode.DynamicConstant _,
+                         ExpressionNode.BoundConstant _,
+                         ExpressionNode.PlaceholderConstant _,
+                         ExpressionNode.BoundMethodHandleInvocation _,
+                         ExpressionNode.PlaceholderHandleInvocation _,
+                         ExpressionNode.LinkedMethodInvocation _,
+                         ExpressionNode.InvokeDynamic _,
+                         ExpressionNode.Adapter _ -> {
+                        ExpressionNode rewritten = ExpressionPlanner.rewriteChildren(core.node(), child -> rewriteOutCarriersExpression(child, carriers));
+                        yield rewritten.equals(core.node()) ? core : new CoreExpression(rewritten);
+                    }
+                };
+            }
+        };
     }
 
     private enum ElseStatus
@@ -800,13 +1301,24 @@ final class BranchPlanner
         }
     }
 
+    private record HoistSink(Object scope, List<Statement> declarations) {}
+
+    private record BranchLocals(
+            LinkedHashSet<LocalValue> locals,
+            LinkedHashSet<Variable> redeclared,
+            Optional<Variable> receiver) {}
+
     private record BranchContext(
             int triggerBudget,
             List<Statement> liveAfter,
+            List<? extends LocalValue> liveAfterBody,
             Set<Variable> declaredOuter,
             Set<Variable> assignedBefore,
             boolean hasRawJumps,
+            boolean tailEligible,
+            Optional<HoistSink> hoistSink,
             int continuationDepth,
+            int tailCallHeight,
             int softDepthBudget)
     {
         private static BranchContext topLevel(int triggerBudget, boolean hasRawJumps, int continuationDepth, int softDepthBudget)
@@ -814,10 +1326,14 @@ final class BranchPlanner
             return new BranchContext(
                     triggerBudget,
                     List.of(),
+                    List.of(),
                     Set.of(),
                     Set.of(),
                     hasRawJumps,
+                    !hasRawJumps,
+                    Optional.empty(),
                     continuationDepth,
+                    0,
                     softDepthBudget);
         }
 
@@ -829,16 +1345,83 @@ final class BranchPlanner
             return new BranchContext(
                     triggerBudget,
                     liveAfter,
+                    liveAfterBody,
                     declaredOuter,
                     assignedBefore,
                     hasRawJumps,
+                    tailEligible,
+                    hoistSink,
                     continuationDepth,
+                    tailCallHeight,
+                    softDepthBudget);
+        }
+
+        private BranchContext forLoop(
+                int loopBudget,
+                List<LocalValue> loopLiveAfterBody,
+                Set<Variable> loopDeclared,
+                Set<Variable> loopAssigned,
+                Optional<HoistSink> activeSink)
+        {
+            return new BranchContext(
+                    loopBudget,
+                    List.of(),
+                    loopLiveAfterBody,
+                    loopDeclared,
+                    loopAssigned,
+                    hasRawJumps,
+                    false,
+                    activeSink,
+                    continuationDepth,
+                    0,
+                    softDepthBudget);
+        }
+
+        private BranchContext forTail(List<Statement> tailLiveAfter, int tailCallHeight, int softDepthBudget)
+        {
+            return new BranchContext(
+                    triggerBudget,
+                    tailLiveAfter,
+                    List.of(),
+                    declaredOuter,
+                    assignedBefore,
+                    hasRawJumps,
+                    false,
+                    hoistSink,
+                    continuationDepth,
+                    tailCallHeight,
+                    softDepthBudget);
+        }
+
+        private BranchContext withoutTail()
+        {
+            return withoutTail(declaredOuter, assignedBefore);
+        }
+
+        private BranchContext withoutTail(Set<Variable> declaredOuter, Set<Variable> assignedBefore)
+        {
+            return new BranchContext(
+                    triggerBudget,
+                    liveAfter,
+                    liveAfterBody,
+                    declaredOuter,
+                    assignedBefore,
+                    hasRawJumps,
+                    false,
+                    hoistSink,
+                    continuationDepth,
+                    0,
                     softDepthBudget);
         }
 
         private int hardDepth()
         {
-            return MAX_GENERATED_CALL_DEPTH - continuationDepth;
+            return hardDepthWithTail(tailCallHeight);
+        }
+
+        private int hardDepthWithTail(int extraTailHeight)
+        {
+            return MAX_GENERATED_CALL_DEPTH - continuationDepth - extraTailHeight;
         }
 
         private int softDepth()
@@ -846,11 +1429,6 @@ final class BranchPlanner
             return Math.min(hardDepth(), softDepthBudget);
         }
     }
-
-    private record BranchLocals(
-            LinkedHashSet<LocalValue> locals,
-            LinkedHashSet<Variable> redeclared,
-            Optional<Variable> receiver) {}
 
     private record BranchPlan(
             CodeBlock branch,

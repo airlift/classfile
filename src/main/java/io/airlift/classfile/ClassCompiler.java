@@ -46,6 +46,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -136,22 +137,24 @@ public final class ClassCompiler
     public CompiledClass compileClass(ClassModel definition)
     {
         requireNonNull(definition, "definition is null");
-        PlannedDefinition planned = plan(definition);
-        ClassModel physicalDefinition = planned.model();
-        LinkageContext linkage = new LinkageContext(target, List.of(physicalDefinition));
-        ClassFile classFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(linkage.hierarchyResolver()));
-        BindingCollector bindings = new BindingCollector();
-        EmittedClass emitted = emitClassfile(physicalDefinition, bindings, classFile, linkage, planned.lambdaImplementations());
-        if (hasLowerHardMethodLimit()) {
-            enforceHardMethodLimit(emitted.classInfo().orElseThrow());
-        }
-        return new CompiledClass(
-                target,
-                physicalDefinition.type(),
-                emitted.classfile(),
-                new RuntimeData(classData, bindings.values()),
-                emitted.classDataTypes(),
-                emitted.lambdaFactoryRequired());
+        return compileWithFallback(List.of(definition), (plannedDefinitions, _) -> {
+            PlannedDefinition planned = plannedDefinitions.getFirst();
+            ClassModel physicalDefinition = planned.model();
+            LinkageContext linkage = new LinkageContext(target, List.of(physicalDefinition));
+            ClassFile classFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(linkage.hierarchyResolver()));
+            BindingCollector bindings = new BindingCollector();
+            EmittedClass emitted = emitClassfile(physicalDefinition, bindings, classFile, linkage, planned.lambdaImplementations());
+            if (hasLowerHardMethodLimit()) {
+                enforceHardMethodLimit(emitted.classInfo().orElseThrow());
+            }
+            return new CompiledClass(
+                    target,
+                    physicalDefinition.type(),
+                    emitted.classfile(),
+                    new RuntimeData(classData, bindings.values()),
+                    emitted.classDataTypes(),
+                    emitted.lambdaFactoryRequired());
+        });
     }
 
     /// Compiles a primary logical model into a complete physical unit.
@@ -166,63 +169,113 @@ public final class ClassCompiler
     CompiledUnit compileUnit(ClassModel primary, List<ClassModel> auxiliaryClasses)
     {
         requireNonNull(primary, "primary is null");
-        auxiliaryClasses = List.copyOf(requireNonNull(auxiliaryClasses, "auxiliaryClasses is null"));
-        List<ClassModel> definitions;
-        if (auxiliaryClasses.isEmpty()) {
-            definitions = List.of(primary);
+        List<ClassModel> auxiliaries = List.copyOf(requireNonNull(auxiliaryClasses, "auxiliaryClasses is null"));
+        List<ClassModel> logicalDefinitions;
+        if (auxiliaries.isEmpty()) {
+            logicalDefinitions = List.of(primary);
         }
         else {
-            ArrayList<ClassModel> combined = new ArrayList<>(auxiliaryClasses.size() + 1);
-            combined.addAll(auxiliaryClasses);
+            ArrayList<ClassModel> combined = new ArrayList<>(auxiliaries.size() + 1);
+            combined.addAll(auxiliaries);
             combined.add(primary);
-            definitions = combined;
+            logicalDefinitions = combined;
         }
-
-        ArrayList<PlannedDefinition> plannedDefinitions = new ArrayList<>(definitions.size());
-        for (ClassModel definition : definitions) {
-            plannedDefinitions.add(plan(definition));
-        }
-
-        if (plannedDefinitions.size() == 1) {
-            PlannedDefinition only = plannedDefinitions.getFirst();
-            LinkageContext planningLinkage = new LinkageContext(target, List.of(only.model()));
-            LazyReservedTypes reservedTypes = new LazyReservedTypes(plannedDefinitions);
-            ClassSharder.Result sharded = ClassSharder.shard(only.model(), only.generatedMethods(), planningLinkage, reservedTypes);
-            if (sharded.auxiliaries().isEmpty() && same(sharded.primary(), only.model())) {
-                ClassFile classFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(planningLinkage.hierarchyResolver()));
-                BindingCollector bindings = new BindingCollector();
-                EmittedClass emitted = emitClassfile(
-                        only.model(),
-                        bindings,
-                        classFile,
-                        planningLinkage,
-                        only.lambdaImplementations());
-                if (hasLowerHardMethodLimit()) {
-                    enforceHardMethodLimit(emitted.classInfo().orElseThrow());
+        return compileWithFallback(logicalDefinitions, (plannedDefinitions, auxiliaryOwners) -> {
+            if (plannedDefinitions.size() == 1) {
+                PlannedDefinition only = plannedDefinitions.getFirst();
+                LinkageContext planningLinkage = new LinkageContext(target, List.of(only.model()));
+                LazyReservedTypes reservedTypes = new LazyReservedTypes(plannedDefinitions);
+                ClassSharder.Result sharded = ClassSharder.shard(only.model(), only.generatedMethods(), planningLinkage, reservedTypes);
+                if (sharded.auxiliaries().isEmpty() && same(sharded.primary(), only.model())) {
+                    ClassFile classFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(planningLinkage.hierarchyResolver()));
+                    BindingCollector bindings = new BindingCollector();
+                    EmittedClass emitted = emitClassfile(
+                            only.model(),
+                            bindings,
+                            classFile,
+                            planningLinkage,
+                            only.lambdaImplementations());
+                    if (hasLowerHardMethodLimit()) {
+                        enforceHardMethodLimit(emitted.classInfo().orElseThrow());
+                    }
+                    CompiledUnit.Artifact artifact = new CompiledUnit.Artifact(
+                            only.model().type(),
+                            emitted.classfile(),
+                            classData,
+                            bindings.bindings(),
+                            emitted.classDataTypes(),
+                            emitted.lambdaFactoryRequired(),
+                            emitted.classInfo());
+                    return new CompiledUnit(target, primary.type(), List.of(artifact), policy);
                 }
-                CompiledUnit.Artifact artifact = new CompiledUnit.Artifact(
-                        only.model().type(),
-                        emitted.classfile(),
-                        classData,
-                        bindings.bindings(),
-                        emitted.classDataTypes(),
-                        emitted.lambdaFactoryRequired(),
-                        emitted.classInfo());
-                return new CompiledUnit(target, primary.type(), List.of(artifact), policy);
+                ArrayList<ClassModel> physicalDefinitions = new ArrayList<>(sharded.auxiliaries().size() + 1);
+                for (ClassModel auxiliary : sharded.auxiliaries()) {
+                    reservedTypes.add(auxiliary.type());
+                    auxiliaryOwners.put(auxiliary.type(), only.model().type());
+                }
+                physicalDefinitions.addAll(sharded.auxiliaries());
+                physicalDefinitions.add(sharded.primary());
+                LinkageContext linkage = new LinkageContext(target, physicalDefinitions);
+                ClassFile classFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(linkage.hierarchyResolver()));
+                ArrayList<CompiledUnit.Artifact> artifacts = new ArrayList<>(physicalDefinitions.size());
+                for (ClassModel definition : physicalDefinitions) {
+                    BindingCollector bindings = new BindingCollector();
+                    Set<HiddenClassLinkage.MethodReference> lambdas = definition.type().equals(only.model().type())
+                            ? only.lambdaImplementations()
+                            : Set.of();
+                    EmittedClass emitted = emitClassfile(definition, bindings, classFile, linkage, lambdas);
+                    if (hasLowerHardMethodLimit()) {
+                        enforceHardMethodLimit(emitted.classInfo().orElseThrow());
+                    }
+                    artifacts.add(new CompiledUnit.Artifact(
+                            definition.type(),
+                            emitted.classfile(),
+                            classData,
+                            bindings.bindings(),
+                            emitted.classDataTypes(),
+                            emitted.lambdaFactoryRequired(),
+                            emitted.classInfo()));
+                }
+                return new CompiledUnit(target, primary.type(), artifacts, policy);
             }
-            ArrayList<ClassModel> physicalDefinitions = new ArrayList<>(sharded.auxiliaries().size() + 1);
-            sharded.auxiliaries().forEach(auxiliary -> reservedTypes.add(auxiliary.type()));
-            physicalDefinitions.addAll(sharded.auxiliaries());
-            physicalDefinitions.add(sharded.primary());
-            LinkageContext linkage = new LinkageContext(target, physicalDefinitions);
+
+            Map<ClassDesc, Set<HiddenClassLinkage.MethodReference>> lambdaImplementations = HashMap.newHashMap(plannedDefinitions.size());
+            ArrayList<ClassModel> plannedModels = new ArrayList<>(plannedDefinitions.size());
+            for (PlannedDefinition definition : plannedDefinitions) {
+                ClassModel model = definition.model();
+                lambdaImplementations.put(model.type(), definition.lambdaImplementations());
+                plannedModels.add(model);
+            }
+            LinkageContext planningLinkage = new LinkageContext(target, plannedModels);
+
+            ArrayList<ClassModel> physicalDefinitions = new ArrayList<>(plannedDefinitions.size());
+            LazyReservedTypes reservedTypes = new LazyReservedTypes(plannedDefinitions);
+            boolean layoutChanged = false;
+            for (PlannedDefinition definition : plannedDefinitions) {
+                ClassSharder.Result sharded = ClassSharder.shard(definition.model(), definition.generatedMethods(), planningLinkage, reservedTypes);
+                layoutChanged |= !sharded.auxiliaries().isEmpty() || different(sharded.primary(), definition.model());
+                for (ClassModel auxiliary : sharded.auxiliaries()) {
+                    reservedTypes.add(auxiliary.type());
+                    auxiliaryOwners.put(auxiliary.type(), definition.model().type());
+                }
+                physicalDefinitions.addAll(sharded.auxiliaries());
+                physicalDefinitions.add(sharded.primary());
+            }
+
+            LinkageContext linkage = layoutChanged ? new LinkageContext(target, physicalDefinitions) : planningLinkage;
             ClassFile classFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(linkage.hierarchyResolver()));
             ArrayList<CompiledUnit.Artifact> artifacts = new ArrayList<>(physicalDefinitions.size());
             for (ClassModel definition : physicalDefinitions) {
                 BindingCollector bindings = new BindingCollector();
-                Set<HiddenClassLinkage.MethodReference> lambdas = definition.type().equals(only.model().type())
-                        ? only.lambdaImplementations()
-                        : Set.of();
-                EmittedClass emitted = emitClassfile(definition, bindings, classFile, linkage, lambdas);
+                EmittedClass emitted = emitClassfile(
+                        definition,
+                        bindings,
+                        classFile,
+                        linkage,
+                        lambdaImplementations.getOrDefault(definition.type(), Set.of()));
+                if (hasLowerHardMethodLimit()) {
+                    enforceHardMethodLimit(emitted.classInfo().orElseThrow());
+                }
                 artifacts.add(new CompiledUnit.Artifact(
                         definition.type(),
                         emitted.classfile(),
@@ -232,70 +285,23 @@ public final class ClassCompiler
                         emitted.lambdaFactoryRequired(),
                         emitted.classInfo()));
             }
-            if (hasLowerHardMethodLimit()) {
-                for (CompiledUnit.Artifact artifact : artifacts) {
-                    enforceHardMethodLimit(artifact.classInfo().orElseThrow());
-                }
-            }
             return new CompiledUnit(target, primary.type(), artifacts, policy);
-        }
-
-        Map<ClassDesc, Set<HiddenClassLinkage.MethodReference>> lambdaImplementations = HashMap.newHashMap(plannedDefinitions.size());
-        ArrayList<ClassModel> plannedModels = new ArrayList<>(plannedDefinitions.size());
-        for (PlannedDefinition definition : plannedDefinitions) {
-            ClassModel model = definition.model();
-            lambdaImplementations.put(model.type(), definition.lambdaImplementations());
-            plannedModels.add(model);
-        }
-        LinkageContext planningLinkage = new LinkageContext(target, plannedModels);
-
-        ArrayList<ClassModel> physicalDefinitions = new ArrayList<>(definitions.size());
-        LazyReservedTypes reservedTypes = new LazyReservedTypes(plannedDefinitions);
-        boolean layoutChanged = false;
-        for (PlannedDefinition definition : plannedDefinitions) {
-            ClassSharder.Result sharded = ClassSharder.shard(definition.model(), definition.generatedMethods(), planningLinkage, reservedTypes);
-            layoutChanged |= !sharded.auxiliaries().isEmpty() || different(sharded.primary(), definition.model());
-            sharded.auxiliaries().forEach(auxiliary -> reservedTypes.add(auxiliary.type()));
-            physicalDefinitions.addAll(sharded.auxiliaries());
-            physicalDefinitions.add(sharded.primary());
-        }
-        definitions = physicalDefinitions;
-
-        LinkageContext linkage = layoutChanged ? new LinkageContext(target, definitions) : planningLinkage;
-        ClassFile classFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(linkage.hierarchyResolver()));
-        ArrayList<CompiledUnit.Artifact> artifacts = new ArrayList<>(definitions.size());
-        for (ClassModel definition : definitions) {
-            BindingCollector bindings = new BindingCollector();
-            EmittedClass emitted = emitClassfile(
-                    definition,
-                    bindings,
-                    classFile,
-                    linkage,
-                    lambdaImplementations.getOrDefault(definition.type(), Set.of()));
-            artifacts.add(new CompiledUnit.Artifact(
-                    definition.type(),
-                    emitted.classfile(),
-                    classData,
-                    bindings.bindings(),
-                    emitted.classDataTypes(),
-                    emitted.lambdaFactoryRequired(),
-                    emitted.classInfo()));
-        }
-        if (hasLowerHardMethodLimit()) {
-            for (CompiledUnit.Artifact artifact : artifacts) {
-                enforceHardMethodLimit(artifact.classInfo().orElseThrow());
-            }
-        }
-        return new CompiledUnit(target, primary.type(), artifacts, policy);
+        });
     }
 
-    private PlannedDefinition plan(ClassModel definition)
+    private PlannedDefinition planStatements(
+            ExpressionPlanner.Result expressions,
+            Map<StatementPlanner.MethodKey, StatementPlanner.MethodPlanningOptions> methodOptions)
     {
-        ExpressionPlanner.Result expressions = ExpressionPlanner.plan(definition, policy, target.hiddenClass());
         Set<String> expressionGenerated = expressions.generatedMethods().isEmpty()
                 ? Set.of()
                 : Set.copyOf(expressions.generatedMethods());
-        StatementPlanner.Result statements = StatementPlanner.plan(expressions.model(), policy, expressionGenerated, target.hiddenClass());
+        StatementPlanner.Result statements = StatementPlanner.plan(
+                expressions.model(),
+                policy,
+                expressionGenerated,
+                target.hiddenClass(),
+                methodOptions);
         Set<String> generatedMethods;
         if (statements.generatedMethods().isEmpty()) {
             generatedMethods = expressionGenerated;
@@ -308,13 +314,148 @@ public final class ClassCompiler
             combined.addAll(statements.generatedMethods());
             generatedMethods = Set.copyOf(combined);
         }
-        return new PlannedDefinition(statements.model(), generatedMethods, expressions.lambdaImplementations());
+        return new PlannedDefinition(
+                statements.model(),
+                generatedMethods,
+                expressions.lambdaImplementations(),
+                statements.loopCarrierMethods(),
+                statements.leadingOversizedMethods(),
+                statements.helperOwners());
     }
 
     private record PlannedDefinition(
             ClassModel model,
             Set<String> generatedMethods,
-            Set<HiddenClassLinkage.MethodReference> lambdaImplementations) {}
+            Set<HiddenClassLinkage.MethodReference> lambdaImplementations,
+            Set<StatementPlanner.MethodKey> loopCarrierMethods,
+            Set<StatementPlanner.MethodKey> leadingOversizedMethods,
+            Map<StatementPlanner.MethodKey, StatementPlanner.MethodKey> helperOwners) {}
+
+    /// Compiles explicitly authored nominal classes with shared runtime bindings.
+    ///
+    /// Symbolic references between the classes remain ordinary named class references. This form
+    /// does not introduce companion classes; use [ClassCompiler#compileUnit(ClassModel)] for
+    /// automatic physical class sharding.
+    public CompiledClassBundle compileClassBundle(List<ClassModel> definitions)
+    {
+        List<ClassModel> models = List.copyOf(requireNonNull(definitions, "definitions is null"));
+        if (models.isEmpty()) {
+            throw new IllegalArgumentException("definitions is empty");
+        }
+        return compileWithFallback(models, (plannedDefinitions, _) -> {
+            Map<ClassDesc, Set<HiddenClassLinkage.MethodReference>> lambdaImplementations = plannedDefinitions.stream()
+                    .collect(Collectors.toMap(
+                            definition -> definition.model().type(),
+                            PlannedDefinition::lambdaImplementations));
+            List<ClassModel> plannedModels = plannedDefinitions.stream()
+                    .map(PlannedDefinition::model)
+                    .toList();
+            LinkageContext linkage = new LinkageContext(target, plannedModels);
+            ClassFile classFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(linkage.hierarchyResolver()));
+
+            BindingCollector bindings = new BindingCollector();
+            LinkedHashMap<ClassDesc, byte[]> classfiles = new LinkedHashMap<>();
+            LinkedHashSet<ClassDesc> classDataTypes = new LinkedHashSet<>();
+            for (ClassModel definition : plannedModels) {
+                EmittedClass emitted = emitClassfile(
+                        definition,
+                        bindings,
+                        classFile,
+                        linkage,
+                        lambdaImplementations.get(definition.type()));
+                if (hasLowerHardMethodLimit()) {
+                    enforceHardMethodLimit(emitted.classInfo().orElseThrow());
+                }
+                classfiles.put(definition.type(), emitted.classfile());
+                classDataTypes.addAll(emitted.classDataTypes());
+            }
+            return new CompiledClassBundle(target, classfiles, new RuntimeData(classData, bindings.values()), classDataTypes);
+        });
+    }
+
+    // Retries planning only for the specific logical method that exceeds a hard method-code-size
+    // limit when that method used loop carriers or leading-oversized inlining.
+    private <T> T compileWithFallback(List<ClassModel> definitions, PhysicalEmitter<T> emitter)
+    {
+        int classCount = definitions.size();
+        ExpressionPlanner.Result[] expressionResults = new ExpressionPlanner.Result[classCount];
+        PlannedDefinition[] planned = new PlannedDefinition[classCount];
+        for (int index = 0; index < classCount; index++) {
+            ExpressionPlanner.Result expressions = ExpressionPlanner.plan(definitions.get(index), policy, target.hiddenClass());
+            expressionResults[index] = expressions;
+            planned[index] = planStatements(expressions, Map.of());
+        }
+
+        Map<ClassDesc, Integer> classIndexByType = Map.of();
+        List<Map<StatementPlanner.MethodKey, StatementPlanner.MethodPlanningOptions>> methodOptions = List.of();
+        Map<LogicalMethod, MethodRetryState> retryStates = Map.of();
+        while (true) {
+            AuxiliaryOwners auxiliaryOwners = new AuxiliaryOwners();
+            try {
+                return emitter.emit(List.of(planned), auxiliaryOwners);
+            }
+            catch (CompilationLimitException e) {
+                Optional<ClassLimits.MethodCodeLimit> exceeded = e.exceededMethod();
+                if (exceeded.isEmpty()) {
+                    throw e;
+                }
+                if (classIndexByType.isEmpty()) {
+                    classIndexByType = HashMap.newHashMap(classCount);
+                    ArrayList<Map<StatementPlanner.MethodKey, StatementPlanner.MethodPlanningOptions>> optionsList = new ArrayList<>(classCount);
+                    for (int index = 0; index < classCount; index++) {
+                        classIndexByType.put(definitions.get(index).type(), index);
+                        optionsList.add(new HashMap<>());
+                    }
+                    methodOptions = optionsList;
+                    retryStates = new HashMap<>();
+                }
+                ClassLimits.MethodCodeLimit limit = exceeded.orElseThrow();
+                ClassDesc logicalOwner = auxiliaryOwners.logicalOwner(limit.owner());
+                Integer classIndex = classIndexByType.get(logicalOwner);
+                if (classIndex == null) {
+                    throw e;
+                }
+                PlannedDefinition currentPlan = planned[classIndex];
+                StatementPlanner.MethodKey physicalKey = new StatementPlanner.MethodKey(limit.name(), limit.type());
+                StatementPlanner.MethodKey logicalKey = currentPlan.helperOwners().getOrDefault(physicalKey, physicalKey);
+                LogicalMethod targetMethod = new LogicalMethod(classIndex, logicalKey);
+                boolean usedCarriers = currentPlan.loopCarrierMethods().contains(logicalKey);
+                boolean usedLeading = currentPlan.leadingOversizedMethods().contains(logicalKey);
+                MethodRetryState state = retryStates.computeIfAbsent(targetMethod, _ -> new MethodRetryState(e, usedLeading));
+                Optional<StatementPlanner.MethodPlanningOptions> nextOptions = state.nextOptions(usedCarriers, usedLeading);
+                if (nextOptions.isEmpty()) {
+                    throw state.initialFailure();
+                }
+                Map<StatementPlanner.MethodKey, StatementPlanner.MethodPlanningOptions> classOptions = methodOptions.get(classIndex);
+                classOptions.put(logicalKey, nextOptions.orElseThrow());
+                planned[classIndex] = planStatements(expressionResults[classIndex], classOptions);
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface PhysicalEmitter<T>
+    {
+        T emit(List<PlannedDefinition> plannedDefinitions, AuxiliaryOwners auxiliaryOwners);
+    }
+
+    private static final class AuxiliaryOwners
+    {
+        private Map<ClassDesc, ClassDesc> owners = Map.of();
+
+        private void put(ClassDesc auxiliary, ClassDesc logicalOwner)
+        {
+            if (owners.isEmpty()) {
+                owners = new HashMap<>();
+            }
+            owners.put(auxiliary, logicalOwner);
+        }
+
+        private ClassDesc logicalOwner(ClassDesc owner)
+        {
+            return owners.getOrDefault(owner, owner);
+        }
+    }
 
     private static final class LazyReservedTypes
             implements Supplier<Set<ClassDesc>>
@@ -351,49 +492,51 @@ public final class ClassCompiler
         }
     }
 
-    /// Compiles explicitly authored nominal classes with shared runtime bindings.
-    ///
-    /// Symbolic references between the classes remain ordinary named class references. This form
-    /// does not introduce companion classes; use [ClassCompiler#compileUnit(ClassModel)] for
-    /// automatic physical class sharding.
-    public CompiledClassBundle compileClassBundle(List<ClassModel> definitions)
-    {
-        definitions = List.copyOf(requireNonNull(definitions, "definitions is null"));
-        if (definitions.isEmpty()) {
-            throw new IllegalArgumentException("definitions is empty");
-        }
-        List<PlannedDefinition> plannedDefinitions = definitions.stream()
-                .map(this::plan)
-                .toList();
-        Map<ClassDesc, Set<HiddenClassLinkage.MethodReference>> lambdaImplementations = plannedDefinitions.stream()
-                .collect(Collectors.toMap(
-                        definition -> definition.model().type(),
-                        PlannedDefinition::lambdaImplementations));
-        definitions = plannedDefinitions.stream()
-                .map(PlannedDefinition::model)
-                .toList();
-        LinkageContext linkage = new LinkageContext(target, definitions);
-        ClassFile classFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(linkage.hierarchyResolver()));
+    private record LogicalMethod(int classIndex, StatementPlanner.MethodKey method) {}
 
-        BindingCollector bindings = new BindingCollector();
-        LinkedHashMap<ClassDesc, byte[]> classfiles = new LinkedHashMap<>();
-        LinkedHashSet<ClassDesc> classDataTypes = new LinkedHashSet<>();
-        ArrayList<CompilationReport.ClassInfo> classInfos = new ArrayList<>(definitions.size());
-        for (ClassModel definition : definitions) {
-            EmittedClass emitted = emitClassfile(
-                    definition,
-                    bindings,
-                    classFile,
-                    linkage,
-                    lambdaImplementations.get(definition.type()));
-            classfiles.put(definition.type(), emitted.classfile());
-            classDataTypes.addAll(emitted.classDataTypes());
-            if (hasLowerHardMethodLimit()) {
-                classInfos.add(emitted.classInfo().orElseThrow());
-            }
+    private static final class MethodRetryState
+    {
+        private final CompilationLimitException initialFailure;
+        private final boolean initialLeading;
+        private final Set<StatementPlanner.MethodPlanningOptions> tried = new HashSet<>(Set.of(StatementPlanner.MethodPlanningOptions.DEFAULT));
+        private StatementPlanner.MethodPlanningOptions current = StatementPlanner.MethodPlanningOptions.DEFAULT;
+
+        private MethodRetryState(CompilationLimitException initialFailure, boolean initialLeading)
+        {
+            this.initialFailure = initialFailure;
+            this.initialLeading = initialLeading;
         }
-        classInfos.forEach(this::enforceHardMethodLimit);
-        return new CompiledClassBundle(target, classfiles, new RuntimeData(classData, bindings.values()), classDataTypes);
+
+        private CompilationLimitException initialFailure()
+        {
+            return initialFailure;
+        }
+
+        private Optional<StatementPlanner.MethodPlanningOptions> nextOptions(boolean usedCarriers, boolean usedLeading)
+        {
+            if (current.allowLoopCarriers() && usedCarriers) {
+                StatementPlanner.MethodPlanningOptions candidate = new StatementPlanner.MethodPlanningOptions(false, current.inlineLeadingOversized());
+                if (tried.add(candidate)) {
+                    current = candidate;
+                    return Optional.of(candidate);
+                }
+            }
+            if (current.inlineLeadingOversized() && usedLeading) {
+                StatementPlanner.MethodPlanningOptions candidate = new StatementPlanner.MethodPlanningOptions(current.allowLoopCarriers(), false);
+                if (tried.add(candidate)) {
+                    current = candidate;
+                    return Optional.of(candidate);
+                }
+            }
+            if (initialLeading) {
+                StatementPlanner.MethodPlanningOptions candidate = new StatementPlanner.MethodPlanningOptions(true, false);
+                if (tried.add(candidate)) {
+                    current = candidate;
+                    return Optional.of(candidate);
+                }
+            }
+            return Optional.empty();
+        }
     }
 
     private boolean hasLowerHardMethodLimit()
@@ -405,8 +548,10 @@ public final class ClassCompiler
     {
         for (CompilationReport.MethodInfo method : classInfo.methods()) {
             if (method.codeBytes() > policy.hardMethodCodeLimit()) {
-                throw new CompilationLimitException("Generated method %s.%s%s is %s bytes, above the configured %s-byte hard limit"
-                        .formatted(classInfo.type().displayName(), method.name(), method.type().descriptorString(), method.codeBytes(), policy.hardMethodCodeLimit()));
+                throw CompilationLimitException.forMethodCodeLimit(
+                        "Generated method %s.%s%s is %s bytes, above the configured %s-byte hard limit"
+                                .formatted(classInfo.type().displayName(), method.name(), method.type().descriptorString(), method.codeBytes(), policy.hardMethodCodeLimit()),
+                        new ClassLimits.MethodCodeLimit(classInfo.type(), method.name(), method.type()));
             }
         }
     }
@@ -490,8 +635,11 @@ public final class ClassCompiler
                     linkage,
                     lambdaBoundaryPadding));
         }
+        catch (CompilationException e) {
+            throw e;
+        }
         catch (RuntimeException e) {
-            Optional<CompilationLimitException> limit = ClassLimits.translate(definition.type(), e);
+            Optional<CompilationLimitException> limit = ClassLimits.translate(definition, e);
             if (limit.isPresent()) {
                 throw limit.orElseThrow();
             }
@@ -644,7 +792,16 @@ public final class ClassCompiler
                 }
                 if (method.hasBody()) {
                     int padding = lambdaBoundaryPadding.isEmpty() ? 0 : lambdaBoundaryPadding.getOrDefault(new HiddenClassLinkage.MethodReference(method.name(), method.methodType()), 0);
-                    methodBuilder.withCode(code -> emitMethod(definition, method, code, bindings, linkage, boundCallSiteEntries, padding));
+                    try {
+                        methodBuilder.withCode(code -> emitMethod(definition, method, code, bindings, linkage, boundCallSiteEntries, padding));
+                    }
+                    catch (RuntimeException e) {
+                        Optional<CompilationLimitException> limit = ClassLimits.translateMethod(definition.type(), method, e);
+                        if (limit.isPresent()) {
+                            throw limit.orElseThrow();
+                        }
+                        throw e;
+                    }
                 }
             });
         }

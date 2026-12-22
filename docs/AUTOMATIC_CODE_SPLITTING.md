@@ -347,15 +347,16 @@ secondary trigger is disabled for intentionally tiny policies whose sequence bud
 does not exceed twice `frequentInlineSize`. As with the other planner heuristics, the
 exact physical boundary is not a public contract.
 
-The planner scans the top-level statements in the method body. It splits eligible
-large `if/else` trees (see [Large If/Else Trees](#large-ifelse-trees)) and large
-top-level `switch` statements by key range (see
-[Large Switches](#large-switches)), and recognizes sequential
+The planner scans the top-level statements in the method body, and also splits eligible
+`if/else` trees inside loop bodies. At top level, it splits large
+`switch` statements by key range (see
+[Large Switches](#large-switches)), recognizes sequential
 expression regions, ordered early-boolean-return regions, and eligible nested
-`CodeBlock` regions. Other structured statements remain in place, although their
-nested expressions may already have been split by the expression pass. If the method
-is still above the budget afterwards, general continuations cut the remaining
-top-level body into helpers that are called in sequence or nested as a chain.
+`CodeBlock` regions, cuts remaining oversized top-level bodies with general
+continuations, and splits eligible large `if/else` trees (see
+[Large If/Else Trees](#large-ifelse-trees)). Other structured statements remain
+in place, although their nested expressions may already have been split by the
+expression pass.
 
 ### Sequential Expression Regions
 
@@ -501,7 +502,8 @@ A helper receives the parameters, the receiver, and the variables declared befor
 chunk that it reads before writing them. A variable that the chunk writes before
 reading is declared again inside the helper instead of passed. A cut is rejected when
 such a read-first variable may be unassigned. The planner treats a variable as
-assigned only when a top-level initializer or top-level assignment comes earlier in
+assigned when a top-level initializer, top-level assignment, or compound statement
+assigning it on every continuing path comes earlier in
 the code the caller actually keeps, including the assignments from segment calls.
 Cuts are also rejected when the method contains explicit labels or jumps, when a
 hidden class would need an owner-typed local or return type in a helper descriptor,
@@ -605,26 +607,42 @@ today only the outer switch is split.
 
 ### Large If/Else Trees
 
-A large `if/else` tree or flat `else-if` chain is split when its estimated size exceeds
-the method trigger budget. The planner flattens each `else-if` chain, extracts
-individually oversized branches first while leaving small leaf branches inline, and then
-partitions any remaining oversized chain into region-sized `$branches$` helpers chained
-through the trailing `else` (coarsening chunk sizes up to the hard estimate budget when
-needed, within the 256-helper continuation limit). When a chunk contains an
-unextractable arm (such as a `try` or loop), the planner isolates any clean trailing
-slice after the blocker, keeps the blocker arm inline, and continues extracting earlier
-chunks as prefix helpers (boolean-guarded when any moved arm can complete normally, or
-`void` and run unconditionally before the remainder when every moved arm returns or
-throws) or shrinking eligible individual arms around the blocker. When the enclosing method contains explicit labels or raw jumps, branch
-extraction falls back to read-only (zero-write) extraction of eligible arms and chunks.
+A large `if/else` tree or flat `else-if` chain — both at top level (including through
+straight-line nested `CodeBlock`s) and inside `for`, `while`, and `do`/`while` loops —
+is split when the enclosing method exceeds the trigger budget and the tree exceeds the
+region budget. The planner flattens
+each `else-if` chain, extracts individually oversized branches first while leaving small
+leaf branches inline, and then partitions any remaining oversized chain into
+region-sized `$branches$` helpers chained through the trailing `else` (coarsening chunk
+sizes up to the hard estimate budget when needed, within the shared 256-frame generated
+statement-helper call-depth limit). When a chunk contains an unextractable arm (such as
+a `try` or loop), the planner isolates any clean trailing slice after the blocker, keeps
+the blocker arm inline, and continues extracting earlier chunks as prefix helpers
+(boolean-guarded when any moved arm can complete normally, or `void` and run
+unconditionally before the remainder when every moved arm returns or throws) or
+shrinking eligible individual arms around the blocker. When the enclosing
+method contains explicit labels or raw jumps, branch extraction falls back to read-only
+(zero-write) extraction of eligible arms and chunks.
 
-Each extracted branch helper handles one of two shapes:
+Each extracted branch helper handles one of three shapes:
 
 - every path in the branch returns or throws; the call site returns the helper's result;
 - the branch completes normally and modifies at most one local variable read after the
   branch; the call site assigns the helper's return value (or calls a `void` helper when
   no modified local is live afterward). Locals written before they are read inside the
-  branch are redeclared inside the helper rather than passed in.
+  branch are redeclared inside the helper rather than passed in;
+- the branch modifies multiple live locals (such as SQL `(result, wasNull)` outputs), or
+  at top level mixes early returns with normal completion:
+  - at top level (including through straight-line nested `CodeBlock`s), the planner
+    appends the trailing suffix as an abrupt tail continuation (inlining tiny suffixes
+    and direct tail calls, or sharing a single `$tail$` helper within the shared
+    256-frame generated call-depth limit), carrying all outputs with zero allocations;
+  - inside `for`, `while`, and `do`/`while` loops when the method has no raw jumps (so
+    allocations can be hoisted outside the loop — one allocation per carrier per call),
+    the planner keeps one primary live modified local as the direct return value and
+    demotes additional live modified locals into typed 1-element out-array carriers
+    (`boolean[1]`, `long[1]`, ..., `Object[1]` for references). Mixed early returns are
+    only split via top-level tail continuations, not carriers.
 
 Branch extraction leaves a tree or branch whole when the method reassigns `this`, when
 the branch contains a loop, `switch`, `try`, explicit label, raw jump, or constructor
@@ -770,7 +788,7 @@ Generated method names are derived from the logical method:
 - `identical$conditions$1` for an early-boolean-return continuation helper;
 - `evaluate$continuation$1` for a trailing multi-output continuation helper;
 - `evaluate$segment$1` for a general continuation segment called in sequence;
-- `evaluate$tail$1` for a general tail continuation helper;
+- `evaluate$tail$1` for a general or `if`-branch tail continuation helper;
 - `evaluate$blocks$1` for a scoped-block helper;
 - `evaluate$branches$1` for an extracted `if` branch;
 - `evaluate$switch$1` for a key-range switch helper or dispatcher.
@@ -856,7 +874,10 @@ A sequential statement or non-trailing scoped-block helper carries at most one
 modified local value back to its caller. A region followed by more code that reads
 several of its modified locals is not moved by itself. A general tail continuation
 can still move it together with everything after it, because nothing needs to come
-back to the caller except the method's result.
+back to the caller except the method's result. Oversized `if/else` trees with multiple
+live modified locals are handled directly via tail continuations at top level or
+loop-hoisted 1-element out-array carriers inside hoistable loops (see Large If/Else
+Trees).
 
 ### Indivisible Control Flow
 
@@ -864,8 +885,9 @@ Whole loops, exception regions, and switches are extracted only into general tai
 continuations, and only when they are top-level statements of the method body. Methods
 with explicit labels or jumps are not cut. A single loop or exception region is never
 divided, whereas an eligible top-level `switch` is split by key range (see Large
-Switches) and an eligible `if/else` tree is split into branch helpers (see Large If/Else
-Trees). Large expressions inside any structure can still split.
+Switches) and an eligible `if/else` tree — at top level or inside loops — is split into
+branch helpers (see Large If/Else Trees). Large expressions inside any structure can
+still split.
 
 ### Class Sharding Constraints
 
@@ -883,7 +905,16 @@ companion call replaces `invokestatic` with `ldc` or `ldc_w` of the bound
 
 Candidate selection uses estimates. Exact bytecode size depends on constant-pool
 layout, local indexes, branch widths, and instruction forms selected during emission.
-The compiler does not repeat planning after measuring the emitted bytecode.
+The compiler normally plans once before measuring emitted bytecode, with one narrow
+exception for hard method-code-size limits: if a method (or one of its generated
+helpers) exceeds 65,535 bytes or a lower configured `hardMethodCodeLimit` and that
+logical method used loop out-array carriers or leading-oversized inlining, the compiler
+re-plans only that logical method with those heuristics disabled (keeping all other
+methods and classes unchanged) and re-emits. Non-method-code-size limits such as
+constant-pool overflow fail immediately without retrying. When a method that used those
+heuristics still exceeds the limit after retrying, compilation pays up to the extra
+statement-planning and emission passes for that method before reporting the initial
+failure.
 
 If a method exceeds 65,535 bytes, the JDK builder rejects it during emission.
 The resulting `CompilationLimitException` carries the JDK's code-length error as its
@@ -929,6 +960,8 @@ The main executable splitting examples are:
 - `TestNestedBranchSplitting.testLargerSearchedCaseTreeWritingLocalSplitsAndShards`;
 - `TestNestedBranchSplitting.testSearchedCaseTreeWithEarlyReturnsSplits`;
 - `TestNestedBranchSplitting.testFlatSearchedCaseChainsSplit`;
+- `TestNestedBranchSplitting.testMultiOutputSearchedCaseTreeInlinesSmallTail`;
+- `TestNestedBranchSplitting.testMultiOutputSearchedCaseInsideForLoopSplitsAndHoistsCarrier`;
 - `TestScopedConditionSplitting.testScopedEarlyReturnConditionsSplit`;
 - `TestHiddenClassReceiverSplitting.testScopedConditionHelperUsesHiddenReceiver`.
 
@@ -950,11 +983,12 @@ part of the current splitting behavior.
 
 ### General Multiple-Output State Carriers
 
-For non-trailing regions, the compiler could synthesize a record or another state
-carrier when an otherwise useful region has several live outputs. This would extend
-statement extraction but could add allocation, field traffic, or scalar-replacement
-dependence. It should be introduced only with workload evidence and explicit
-performance testing.
+Multi-output `if/else` trees inside hoistable loops use 1-element typed out-array
+carriers hoisted outside the enclosing loop (one allocation per carrier). For general
+non-trailing statement regions outside loops, the compiler still does not synthesize
+records or other state carriers because doing so could add per-call allocation, field
+traffic, or scalar-replacement dependence; extending carriers beyond hoistable loops
+should wait for workload evidence and explicit performance testing.
 
 ### General Control-Flow Results
 
