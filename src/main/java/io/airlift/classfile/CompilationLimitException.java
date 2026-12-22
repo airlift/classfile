@@ -13,18 +13,53 @@
  */
 package io.airlift.classfile;
 
+import java.util.Optional;
+
+import static java.util.Objects.requireNonNull;
+
 /// Indicates that a class model exceeds a JVM classfile, compiler, or configured size or
 /// complexity limit.
 public class CompilationLimitException
         extends CompilationException
 {
+    private final transient Optional<ClassLimits.MethodCodeLimit> exceededMethod;
+
     public CompilationLimitException(String message)
     {
         super(message);
+        this.exceededMethod = Optional.empty();
     }
 
     public CompilationLimitException(String message, Throwable cause)
     {
         super(message, cause);
+        this.exceededMethod = Optional.empty();
+    }
+
+    private CompilationLimitException(String message, Optional<ClassLimits.MethodCodeLimit> exceededMethod)
+    {
+        super(message);
+        this.exceededMethod = exceededMethod;
+    }
+
+    private CompilationLimitException(String message, Throwable cause, Optional<ClassLimits.MethodCodeLimit> exceededMethod)
+    {
+        super(message, cause);
+        this.exceededMethod = exceededMethod;
+    }
+
+    static CompilationLimitException forMethodCodeLimit(String message, ClassLimits.MethodCodeLimit exceededMethod)
+    {
+        return new CompilationLimitException(message, Optional.of(requireNonNull(exceededMethod, "exceededMethod is null")));
+    }
+
+    static CompilationLimitException forMethodCodeLimit(String message, Throwable cause, ClassLimits.MethodCodeLimit exceededMethod)
+    {
+        return new CompilationLimitException(message, cause, Optional.of(requireNonNull(exceededMethod, "exceededMethod is null")));
+    }
+
+    Optional<ClassLimits.MethodCodeLimit> exceededMethod()
+    {
+        return exceededMethod;
     }
 }

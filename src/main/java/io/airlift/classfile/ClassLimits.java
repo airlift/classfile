@@ -16,6 +16,7 @@ package io.airlift.classfile;
 import java.lang.classfile.constantpool.ConstantPoolBuilder;
 import java.lang.classfile.constantpool.ConstantPoolException;
 import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
 import java.util.Optional;
 import java.util.OptionalInt;
 
@@ -85,6 +86,63 @@ final class ClassLimits
         return limitMessage(type, message)
                 .map(detail -> new CompilationLimitException(detail, exception));
     }
+
+    static Optional<CompilationLimitException> translate(ClassModel definition, RuntimeException exception)
+    {
+        if (!(exception instanceof IllegalArgumentException) || exception instanceof ConstantPoolException) {
+            return Optional.empty();
+        }
+        String message = exception.getMessage();
+        if (message == null) {
+            return Optional.empty();
+        }
+        OptionalInt codeLength = parseIntBetween(message, CODE_LENGTH_PREFIX, CODE_LENGTH_SUFFIX);
+        if (codeLength.isPresent() && codeLength.orElseThrow() > CompilationPolicy.JVM_METHOD_CODE_LIMIT) {
+            int methodIndex = message.indexOf(CODE_LENGTH_METHOD_MARKER);
+            if (methodIndex >= 0) {
+                String methodLabel = message.substring(methodIndex + CODE_LENGTH_METHOD_MARKER.length());
+                String detail = "Generated method %s.%s is %s bytes, above the JVM limit of %s bytes"
+                        .formatted(definition.type().displayName(), methodLabel, codeLength.orElseThrow(), CompilationPolicy.JVM_METHOD_CODE_LIMIT);
+                return Optional.of(findMethod(definition, methodLabel)
+                        .map(limit -> CompilationLimitException.forMethodCodeLimit(detail, exception, limit))
+                        .orElseGet(() -> new CompilationLimitException(detail, exception)));
+            }
+        }
+        return limitMessage(definition.type(), message)
+                .map(detail -> new CompilationLimitException(detail, exception));
+    }
+
+    static Optional<CompilationLimitException> translateMethod(ClassDesc owner, MethodDefinition.Model method, RuntimeException exception)
+    {
+        if (!(exception instanceof IllegalArgumentException) || exception instanceof ConstantPoolException) {
+            return Optional.empty();
+        }
+        String message = exception.getMessage();
+        if (message == null) {
+            return Optional.empty();
+        }
+        OptionalInt codeLength = parseIntBetween(message, CODE_LENGTH_PREFIX, CODE_LENGTH_SUFFIX);
+        if (codeLength.isPresent() && codeLength.orElseThrow() > CompilationPolicy.JVM_METHOD_CODE_LIMIT) {
+            String detail = limitMessage(owner, message)
+                    .orElseGet(() -> "Generated method %s.%s%s is %s bytes, above the JVM limit of %s bytes"
+                            .formatted(owner.displayName(), method.name(), method.methodType().displayDescriptor(), codeLength.orElseThrow(), CompilationPolicy.JVM_METHOD_CODE_LIMIT));
+            return Optional.of(CompilationLimitException.forMethodCodeLimit(detail, exception, new MethodCodeLimit(owner, method.name(), method.methodType())));
+        }
+        return Optional.empty();
+    }
+
+    private static Optional<MethodCodeLimit> findMethod(ClassModel definition, String methodLabel)
+    {
+        for (MethodDefinition.Model method : definition.methods()) {
+            if (methodLabel.equals(method.name() + method.methodType().displayDescriptor()) ||
+                    methodLabel.equals(method.name() + method.methodType().descriptorString())) {
+                return Optional.of(new MethodCodeLimit(definition.type(), method.name(), method.methodType()));
+            }
+        }
+        return Optional.empty();
+    }
+
+    record MethodCodeLimit(ClassDesc owner, String name, MethodTypeDesc type) {}
 
     private static Optional<String> limitMessage(ClassDesc type, String message)
     {

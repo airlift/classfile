@@ -893,8 +893,11 @@ classes that were not present in the logical model. The compiler performs:
   the method's result;
 - key-range splitting of large `int` switches whose cases all return or throw, or
   that complete normally without writing earlier locals;
-- splitting of large `if/else` trees and flat `else-if` chains into branch helpers when
-  extracted branches return or throw on every path or modify at most one live local;
+- splitting of large `if/else` trees and flat `else-if` chains into branch helpers:
+  single modified locals and uniform early returns apply both at top level and inside
+  loops; mixed early returns and multi-output trees split via zero-allocation tail
+  continuations at top level; and normally completing multi-output trees inside
+  hoistable loops split using loop-hoisted 1-element typed array carriers;
 - static extraction of constructor expressions both before receiver initialization
   and after it; completed-model validation prevents pre-initialization receiver capture;
 - readable helper naming derived from the logical method and descriptions;
@@ -926,9 +929,10 @@ boundaries:
 - **Method parameters are not packed.** JVM parameter/local-slot limits are validated
   directly. A method taking 500 arguments is invalid and remains the author's problem.
 - **Statement extraction carries at most one live local result.** A region producing
-  several values needed later is left in place, unless a general continuation moves
-  it together with the rest of the method. Generated record or state carriers
-  are deliberately not synthesized.
+  several values needed later is left in place, unless a continuation moves it together
+  with the rest of the method, or an oversized multi-output `if/else` tree sits inside a
+  hoistable loop (where 1-element typed array carriers are allocated once before the
+  loop). General records or unhoisted state carriers are deliberately not synthesized.
 - **Complex control flow may pin a region.** Loops, exception regions, non-local
   transfers, receiver-sensitive constructor code, and caller-sensitive operations
   are moved only when the compiler can prove equivalent Java behavior.
